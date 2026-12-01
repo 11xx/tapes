@@ -1414,11 +1414,15 @@ fn backends_reading(read_bytes: u64) -> Vec<Box<dyn Backend>> {
     backends.push(Box::new(
         pi::PiBackend::from_store(store(NativeHarness::Pi)).with_read_bytes(read_bytes),
     ));
-    if let Some(store) = store(NativeHarness::Antigravity) {
-        backends.push(Box::new(antigravity::AntigravityBackend::from_store(
-            store, read_bytes,
-        )));
-    }
+    backends.extend(
+        discovery
+            .stores()
+            .iter()
+            .filter(|store| store.harness() == NativeHarness::Antigravity)
+            .cloned()
+            .map(|store| antigravity::AntigravityBackend::from_store(store, read_bytes))
+            .map(|backend| Box::new(backend) as Box<dyn Backend>),
+    );
     backends
 }
 

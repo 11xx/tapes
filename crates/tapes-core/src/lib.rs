@@ -580,7 +580,9 @@ pub(crate) fn list_scoped(
     let mut selected_harness_counts = HashMap::<String, usize>::new();
     if filters.search.is_some() {
         for backend in backends.iter().filter(|backend| {
-            harness.is_none_or(|name| backend.harness() == name) && backend.available()
+            harness.is_none_or(|name| backend.harness() == name)
+                && backend.available()
+                && backend.shares_session_ids()
         }) {
             *selected_harness_counts
                 .entry(backend.harness().to_owned())
@@ -604,6 +606,7 @@ pub(crate) fn list_scoped(
             return None;
         }
         let projections = (filters.search.is_some()
+            && backend.shares_session_ids()
             && selected_harness_counts
                 .get(backend.harness())
                 .is_some_and(|count| *count > 1))
@@ -985,6 +988,9 @@ pub fn capture_with_backends(
         anyhow::bail!("capture state is available only for native recordings");
     }
     let store_path_class = match session.harness() {
+        "antigravity" if session.source.representation == "antigravity-cli-transcript" => {
+            "antigravity-cli-transcript"
+        }
         "antigravity" => "antigravity-acp-transcript",
         "claude" => "claude-project-jsonl",
         "codex" => "codex-session-jsonl",

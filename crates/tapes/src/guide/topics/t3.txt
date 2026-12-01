@@ -36,19 +36,25 @@ T3 CODE THREADS
   --native-store refuse a link and --t3, and do not look a bare id up.
 
 
-ANTIGRAVITY ACP
+ANTIGRAVITY ACP AND CLI
   tapes list --global --t3 --harness antigravity
+  tapes list --global --harness antigravity
   tapes show <native-id> --harness antigravity --full
   tapes workset <native-id> --harness antigravity --bundle <directory>
 
-  The provider profile is under
-  userdata/providers/antigravity/<profile>/antigravity-acp in the T3 home.
-  conversations/<id>.db corroborates the UUID in trajectory_meta.cascade_id.
-  The native transcript is brain/<id>/.system_generated/logs/transcript_full.jsonl.
+  T3-managed profiles live under
+  userdata/providers/antigravity/<profile>/antigravity-acp in the T3 home;
+  standalone CLI sessions live under $GEMINI_HOME/antigravity-cli or
+  ~/.gemini/antigravity-cli (when running inside an isolated T3 ACP profile,
+  tapes ignores the T3-injected GEMINI_HOME and still reads
+  ~/.gemini/antigravity-cli). Both layouts store
+  conversations/<id>.db (corroborating the UUID in trajectory_meta.cascade_id)
+  and brain/<id>/.system_generated/logs/transcript_full.jsonl.
   The short transcript and chunks are alternate projections of that recording.
   Identity discovery needs the conversation database. Transcript pickup also
   needs the native JSONL, and fails explicitly if it is unavailable. Multiple
-  profile databases for the same id refuse selection.
+  profile databases or duplicate copies across T3 and CLI stores refuse
+  selection.
 
   The reader keeps visible messages, reasoning, tool calls, generic tool
   results, model selections and native token usage. Recognized trailing effort

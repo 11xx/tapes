@@ -1,4 +1,6 @@
-use crate::{CandidatePage, DiscoveryError, Harness, IdentityBasis, NativeSession};
+use crate::{
+    CandidatePage, DiscoveryError, Harness, IdentityBasis, NativeSession, NativeStoreKind,
+};
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, ReadDir};
@@ -16,6 +18,16 @@ fn profiles(home: &Path) -> PathBuf {
 
 pub(crate) fn available(home: &Path) -> bool {
     !matches!(fs::symlink_metadata(profiles(home)), Err(error) if error.kind() == io::ErrorKind::NotFound)
+}
+
+pub(crate) fn available_cli(root: &Path) -> bool {
+    match fs::symlink_metadata(root) {
+        Ok(info) if info.is_dir() => {
+            !matches!(fs::symlink_metadata(root.join("conversations")), Err(error) if error.kind() == io::ErrorKind::NotFound)
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+        Ok(_) | Err(_) => true,
+    }
 }
 
 fn session_id(id: &str) -> bool {
@@ -100,7 +112,12 @@ fn conversation_dirs(
     })
 }
 
-fn inspect(home: &Path, database: &Path, id: &str) -> Result<NativeSession, DiscoveryError> {
+fn inspect(
+    store_coordinate: String,
+    store_kind: NativeStoreKind,
+    database: &Path,
+    id: &str,
+) -> Result<NativeSession, DiscoveryError> {
     let coordinate = database.display().to_string();
     let invalid = |reason| DiscoveryError::InvalidMetadata {
         coordinate: coordinate.clone(),
@@ -151,12 +168,13 @@ fn inspect(home: &Path, database: &Path, id: &str) -> Result<NativeSession, Disc
             found: found.to_owned(),
         });
     }
-    Ok(NativeSession::file(
+    Ok(NativeSession::file_with_kind(
         id.to_owned(),
         Harness::Antigravity,
-        format!("antigravity:{}", home.display()),
+        store_coordinate,
         database.to_owned(),
         IdentityBasis::Database,
+        store_kind,
     ))
 }
 
@@ -189,37 +207,75 @@ pub(crate) fn locate(home: &Path, id: &str) -> Result<Option<NativeSession>, Dis
             )),
         }
     })?;
-    found.map(|path| inspect(home, &path, id)).transpose()
+    let store_coordinate = format!("antigravity:{}", home.display());
+    found
+        .map(|path| inspect(store_coordinate, NativeStoreKind::AntigravityAcp, &path, id))
+        .transpose()
 }
 
-pub(crate) fn candidates(home: &Path, limit: usize, prefix: Option<&str>) -> CandidatePage {
-    let mut page = CandidatePage::empty();
-    let mut matches = BTreeMap::<String, Option<PathBuf>>::new();
-    let limit = limit.min(MAX_CANDIDATES);
-    let walked = conversation_dirs(home, &mut page.visited_entries, |dir, entries, visited| {
-        each_entry(dir, entries, visited, |path, _| {
-            let Some(id) = path
-                .file_name()
-                .and_then(OsStr::to_str)
-                .and_then(|name| name.strip_suffix(".db"))
-                .filter(|id| session_id(id) && prefix.is_none_or(|prefix| id.starts_with(prefix)))
-            else {
-                return Ok(());
-            };
-            if let Some(existing) = matches.get_mut(id) {
-                *existing = None;
-            } else {
-                matches.insert(id.to_owned(), Some(path.to_owned()));
-            }
-            Ok(())
-        })
-    });
-    if let Err(error) = walked {
-        page.complete = false;
-        page.failures.push(error);
-        // An unvisited profile can hold a second copy of any candidate.
-        return page;
+pub(crate) fn locate_cli(root: &Path, id: &str) -> Result<Option<NativeSession>, DiscoveryError> {
+    if !session_id(id) {
+        return Ok(None);
     }
+    if directory(root)?.is_none() {
+        return Ok(None);
+    }
+    let conversations = root.join("conversations");
+    if directory(&conversations)?.is_none() {
+        return Ok(None);
+    }
+    let path = conversations.join(format!("{id}.db"));
+    match fs::symlink_metadata(&path) {
+        Ok(_) => inspect(
+            format!("antigravity-cli:{}", root.display()),
+            NativeStoreKind::AntigravityCli,
+            &path,
+            id,
+        )
+        .map(Some),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(DiscoveryError::io(
+            path.display().to_string(),
+            "locate database",
+            &error,
+        )),
+    }
+}
+
+fn collect_conversation_matches(
+    dir: &Path,
+    entries: ReadDir,
+    visited: &mut usize,
+    prefix: Option<&str>,
+    matches: &mut BTreeMap<String, Option<PathBuf>>,
+) -> Result<(), DiscoveryError> {
+    each_entry(dir, entries, visited, |path, _| {
+        let Some(id) = path
+            .file_name()
+            .and_then(OsStr::to_str)
+            .and_then(|name| name.strip_suffix(".db"))
+            .filter(|id| session_id(id) && prefix.is_none_or(|prefix| id.starts_with(prefix)))
+        else {
+            return Ok(());
+        };
+        if let Some(existing) = matches.get_mut(id) {
+            *existing = None;
+        } else {
+            matches.insert(id.to_owned(), Some(path.to_owned()));
+        }
+        Ok(())
+    })
+}
+
+fn finish_candidates(
+    mut page: CandidatePage,
+    matches: BTreeMap<String, Option<PathBuf>>,
+    limit: usize,
+    store_coordinate: &str,
+    store_kind: NativeStoreKind,
+    timeout_coordinate: PathBuf,
+    on_duplicate: impl Fn() -> DiscoveryError,
+) -> CandidatePage {
     let mut ordered: Vec<(String, Option<PathBuf>, std::time::SystemTime)> = matches
         .into_iter()
         .map(|(id, path)| {
@@ -241,13 +297,16 @@ pub(crate) fn candidates(home: &Path, limit: usize, prefix: Option<&str>) -> Can
         if started.elapsed() >= Duration::from_secs(10) {
             page.complete = false;
             page.failures.push(DiscoveryError::BoundExhausted {
-                coordinate: profiles(home).display().to_string(),
+                coordinate: timeout_coordinate.display().to_string(),
                 bound: "Antigravity metadata page time",
             });
             break;
         }
         page.scanned += 1;
-        match path.map_or_else(|| Err(duplicate(home)), |path| inspect(home, &path, &id)) {
+        match path.map_or_else(
+            || Err(on_duplicate()),
+            |path| inspect(store_coordinate.to_owned(), store_kind, &path, &id),
+        ) {
             Ok(record) => page.records.push(record),
             Err(error) => {
                 page.complete = false;
@@ -257,4 +316,67 @@ pub(crate) fn candidates(home: &Path, limit: usize, prefix: Option<&str>) -> Can
         }
     }
     page
+}
+
+pub(crate) fn candidates(home: &Path, limit: usize, prefix: Option<&str>) -> CandidatePage {
+    let mut page = CandidatePage::empty();
+    let mut matches = BTreeMap::<String, Option<PathBuf>>::new();
+    let limit = limit.min(MAX_CANDIDATES);
+    let walked = conversation_dirs(home, &mut page.visited_entries, |dir, entries, visited| {
+        collect_conversation_matches(dir, entries, visited, prefix, &mut matches)
+    });
+    if let Err(error) = walked {
+        page.complete = false;
+        page.failures.push(error);
+        // An unvisited profile can hold a second copy of any candidate.
+        return page;
+    }
+    finish_candidates(
+        page,
+        matches,
+        limit,
+        &format!("antigravity:{}", home.display()),
+        NativeStoreKind::AntigravityAcp,
+        profiles(home),
+        || duplicate(home),
+    )
+}
+
+pub(crate) fn candidates_cli(root: &Path, limit: usize, prefix: Option<&str>) -> CandidatePage {
+    let mut page = CandidatePage::empty();
+    let mut matches = BTreeMap::<String, Option<PathBuf>>::new();
+    let limit = limit.min(MAX_CANDIDATES);
+    let conversations = root.join("conversations");
+    let walked = directory(root).and_then(|root_dir| {
+        if root_dir.is_none() {
+            return Ok(());
+        }
+        let Some(entries) = directory(&conversations)? else {
+            return Ok(());
+        };
+        collect_conversation_matches(
+            &conversations,
+            entries,
+            &mut page.visited_entries,
+            prefix,
+            &mut matches,
+        )
+    });
+    if let Err(error) = walked {
+        page.complete = false;
+        page.failures.push(error);
+        return page;
+    }
+    finish_candidates(
+        page,
+        matches,
+        limit,
+        &format!("antigravity-cli:{}", root.display()),
+        NativeStoreKind::AntigravityCli,
+        conversations,
+        || DiscoveryError::InvalidMetadata {
+            coordinate: root.display().to_string(),
+            reason: "ambiguous Antigravity identity in conversation store",
+        },
+    )
 }

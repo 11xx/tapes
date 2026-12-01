@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
-use agent_tapes_discovery::{NativeSession, NativeStore};
+use agent_tapes_discovery::{NativeSession, NativeStore, NativeStoreKind};
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
@@ -67,6 +67,10 @@ impl AntigravityBackend {
         Self::from_store(NativeStore::antigravity(t3_home), DEFAULT_READ_BYTES)
     }
 
+    pub fn new_cli(root: impl Into<PathBuf>) -> Self {
+        Self::from_store(NativeStore::antigravity_cli(root), DEFAULT_READ_BYTES)
+    }
+
     pub(super) fn from_store(store: NativeStore, read_bytes: u64) -> Self {
         Self {
             store,
@@ -87,7 +91,11 @@ impl AntigravityBackend {
 
     fn source(&self, path: &Path, database: &Path) -> SourceDescriptor {
         let mut source = SourceDescriptor::installed(HARNESS, path.display().to_string());
-        source.representation = "antigravity-acp-transcript".to_owned();
+        source.representation = match self.store.kind() {
+            NativeStoreKind::AntigravityCli => "antigravity-cli-transcript",
+            _ => "antigravity-acp-transcript",
+        }
+        .to_owned();
         if self.native_root.is_some() {
             source.kind = SourceKind::ExplicitNativeStore;
         }
@@ -227,7 +235,7 @@ impl AntigravityBackend {
     }
 
     fn t3_notes(&self, id: &str) -> Vec<String> {
-        if self.native_root.is_some() {
+        if self.native_root.is_some() || self.store.kind() != NativeStoreKind::AntigravityAcp {
             return Vec::new();
         }
         let Some(root) = self.store.root() else {
@@ -246,6 +254,10 @@ impl AntigravityBackend {
 impl Backend for AntigravityBackend {
     fn harness(&self) -> &'static str {
         HARNESS
+    }
+
+    fn store_label(&self) -> Option<&str> {
+        self.store.store_label()
     }
 
     fn accounting_bases(&self) -> &'static [AccountingBasis] {

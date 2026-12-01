@@ -407,10 +407,12 @@ struct InputArgs {
     )]
     native_store: Option<String>,
     /// Harness configuration root: Claude reads PATH/projects; Codex and Pi read
-    /// PATH/sessions; Antigravity reads PATH/userdata/providers/antigravity. No
-    /// harness environment is read or changed. `self` resolves only within this
-    /// store; --latest and --title default to this store unless --here,
-    /// --project, or --global gives a scope. No live state is attached.
+    /// PATH/sessions; Antigravity reads a T3 home (PATH/userdata/providers/antigravity),
+    /// an antigravity-cli root (PATH/conversations), or a GEMINI_HOME parent
+    /// (PATH/antigravity-cli/conversations). No harness environment is read or
+    /// changed. `self` resolves only within this store; --latest and --title
+    /// default to this store unless --here, --project, or --global gives a
+    /// scope. No live state is attached.
     #[arg(long, value_name = "PATH", requires = "native_store")]
     native_root: Option<PathBuf>,
     /// Select this exact native recording instead of enumerating the root.
@@ -496,10 +498,10 @@ impl InputArgs {
         let store = match (self.native_store.as_deref(), self.native_file.as_ref()) {
             (Some("antigravity"), Some(_)) => {
                 return Err(anyhow!(
-                    "Antigravity reads a T3 home directory containing conversation databases and transcripts; --native-file is unsupported for antigravity"
+                    "Antigravity reads a T3 home or antigravity-cli directory containing conversation databases and transcripts; --native-file is unsupported for antigravity"
                 ));
             }
-            (Some("antigravity"), None) => NativeStore::antigravity(root),
+            (Some("antigravity"), None) => antigravity_native_store(root)?,
             (Some("claude"), Some(path)) => NativeStore::claude_file(path),
             (Some("codex"), Some(path)) => NativeStore::codex_file(path),
             (Some("pi"), Some(path)) => NativeStore::pi_file(path),
@@ -543,6 +545,42 @@ impl InputArgs {
             ));
         }
         Ok(())
+    }
+}
+
+fn antigravity_native_store(root: &Path) -> Result<agent_tapes_core::NativeStore> {
+    use agent_tapes_core::NativeStore;
+    use std::io::ErrorKind;
+
+    match std::fs::symlink_metadata(root) {
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            return Ok(NativeStore::antigravity(root))
+        }
+        Ok(meta) if !meta.is_dir() => return Ok(NativeStore::antigravity_cli(root)),
+        Err(_) => return Ok(NativeStore::antigravity_cli(root)),
+        Ok(_) => {}
+    }
+
+    let present = |path: PathBuf| match std::fs::symlink_metadata(path) {
+        Ok(_) => true,
+        Err(error) => !matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory),
+    };
+    let has_t3 = present(root.join("userdata/providers/antigravity"));
+    let has_direct = present(root.join("conversations"));
+    let has_gemini_home = present(root.join("antigravity-cli"));
+    let layouts = usize::from(has_t3) + usize::from(has_direct) + usize::from(has_gemini_home);
+    if layouts > 1 {
+        return Err(anyhow!(
+            "ambiguous Antigravity native root {}: contains multiple store layouts; pass the specific T3 home or antigravity-cli directory",
+            root.display()
+        ));
+    }
+    if has_direct {
+        Ok(NativeStore::antigravity_cli(root))
+    } else if has_gemini_home {
+        Ok(NativeStore::antigravity_cli(root.join("antigravity-cli")))
+    } else {
+        Ok(NativeStore::antigravity(root))
     }
 }
 
@@ -654,7 +692,7 @@ fn price_table(
 #[derive(Args, Clone, Copy, Debug, Default)]
 struct ReadArgs {
     /// Read at most this much from the end of each installed Claude, Codex,
-    /// Pi, or T3-managed Antigravity recording [default: 4MiB], between 64KiB and 1GiB. The window is
+    /// Pi, or Antigravity recording [default: 4MiB], between 64KiB and 1GiB. The window is
     /// held in memory whole. Supplied inputs keep their own byte budgets.
     #[arg(long, value_name = "BYTES")]
     read_bytes: Option<ByteSize>,
@@ -1753,7 +1791,7 @@ enum Command {
         /// Stream the whole recording record by record instead of its bounded
         /// tail, naming every child reference and parent fact it holds, with
         /// memory following the references kept rather than the file.
-        /// Installed Claude, Codex, Pi, OpenCode, and T3-managed Antigravity sessions.
+        /// Installed Claude, Codex, Pi, OpenCode, and Antigravity sessions.
         #[arg(long, conflicts_with = "read_bytes")]
         full: bool,
         /// Render the versioned tapes-lineage/5 object as JSON.

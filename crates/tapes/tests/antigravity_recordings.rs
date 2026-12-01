@@ -1307,3 +1307,323 @@ per_million = { uncached_input = 3.0, cache_read = 0.0, cache_write_5m = 0.0, ca
         "{high:#}"
     );
 }
+
+const CLI_ID: &str = "c0000000-0000-4000-8000-000000000001";
+const CLI_CHILD: &str = "c0000000-0000-4000-8000-000000000002";
+
+fn write_cli_session(
+    cli_root: &Path,
+    id: &str,
+    workspace: Option<&Path>,
+    transcript: &str,
+) -> PathBuf {
+    let db = cli_root.join("conversations").join(format!("{id}.db"));
+    sqlite(
+        &db,
+        &format!(
+            "CREATE TABLE trajectory_meta (trajectory_id TEXT PRIMARY KEY, cascade_id TEXT, trajectory_type INTEGER, source INTEGER);
+             INSERT INTO trajectory_meta VALUES ('d0000000-0000-4000-8000-000000000001','{id}',4,17);"
+        ),
+    );
+    if let Some(workspace) = workspace {
+        let uri = format!("file://{}", workspace.display());
+        let mut inner = Vec::new();
+        encode_bytes_field(1, uri.as_bytes(), &mut inner);
+        let mut blob = Vec::new();
+        encode_bytes_field(1, &inner, &mut blob);
+        sqlite(
+            &db,
+            &format!(
+                "CREATE TABLE trajectory_metadata_blob (id TEXT PRIMARY KEY, data BLOB);
+                 INSERT INTO trajectory_metadata_blob VALUES ('main', X'{}');",
+                hex_upper(&blob)
+            ),
+        );
+    }
+    let logs = cli_root.join(format!("brain/{id}/.system_generated/logs"));
+    fs::create_dir_all(&logs).unwrap();
+    fs::write(logs.join("transcript_full.jsonl"), transcript).unwrap();
+    db
+}
+
+/// Standalone `agy` CLI recordings under `$HOME/.gemini/antigravity-cli` and
+/// `$GEMINI_HOME/antigravity-cli` are discovered alongside T3 ACP recordings,
+/// remain isolated from T3 state/notes, respect the T3 `GEMINI_HOME` guard,
+/// work via `--native-store antigravity --native-root`, and refuse duplicates.
+#[test]
+fn standalone_antigravity_cli_store_coexists_with_t3_and_respects_env_guard() {
+    let Some(f) = Fixture::new() else { return };
+    let cli_root = f.0.path().join("home/.gemini/antigravity-cli");
+    let workspace = f.0.path().join("cli-project");
+    fs::create_dir_all(&workspace).unwrap();
+    let transcript = concat!(
+        r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-02-01T12:00:00Z","content":"Reply with standalone OK."}"#,
+        "\n",
+        r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-02-01T12:00:01Z","model":"gemini-4-neon-low","input_tokens":500,"cache_read_tokens":100,"output_tokens":25,"content":"standalone-cli-sentinel"}"#,
+        "\n",
+    );
+    write_cli_session(&cli_root, CLI_ID, Some(&workspace), transcript);
+
+    // 1. Direct Discovery API distinguishes AntigravityAcp vs AntigravityCli.
+    let discovery = Discovery::new([
+        NativeStore::antigravity(f.0.path()),
+        NativeStore::antigravity_cli(&cli_root),
+    ]);
+    let cli_identity = discovery.resolve(CLI_ID).unwrap();
+    assert_eq!(cli_identity.id(), CLI_ID);
+    assert_eq!(cli_identity.harness(), Harness::Antigravity);
+    assert_eq!(cli_identity.store_kind(), NativeStoreKind::AntigravityCli);
+    assert_eq!(cli_identity.identity_basis(), Some(IdentityBasis::Database));
+    assert_eq!(discovery.resolve("c000").unwrap(), cli_identity);
+    let t3_identity = discovery.resolve(ID).unwrap();
+    assert_eq!(t3_identity.store_kind(), NativeStoreKind::AntigravityAcp);
+
+    // 2. Installed CLI listing returns BOTH T3 ACP and standalone CLI sessions,
+    //    even when running with T3's isolated GEMINI_HOME + AGY_ACP_FORCE_FILE_STORAGE!
+    let t3_injected_gemini =
+        f.0.path()
+            .join("userdata/providers/antigravity")
+            .join(PROFILE);
+    let run_with_t3_env = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_tapes"))
+            .env("HOME", f.0.path().join("home"))
+            .env("T3CODE_HOME", f.0.path())
+            .env("GEMINI_HOME", &t3_injected_gemini)
+            .env("AGY_ACP_FORCE_FILE_STORAGE", "1")
+            .env(
+                "ANTIGRAVITY_APP_DATA_DIR",
+                t3_injected_gemini.join("antigravity-acp"),
+            )
+            .env("CODEX_HOME", f.0.path().join("codex"))
+            .env("CLAUDE_CONFIG_DIR", f.0.path().join("claude"))
+            .env("PI_CODING_AGENT_SESSION_DIR", f.0.path().join("pi"))
+            .env_remove("PI_SESSION_FILE")
+            .env("XDG_DATA_HOME", f.0.path().join("data"))
+            .env("TAPES_OFFLINE", "1")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    let both: Value = serde_json::from_str(success(&run_with_t3_env(&[
+        "list",
+        "--global",
+        "--harness",
+        "antigravity",
+        "--json",
+    ])))
+    .unwrap();
+    let ids: Vec<&str> = both["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| s["id"].as_str())
+        .collect();
+    assert!(ids.contains(&ID), "missing T3 session: {ids:?}");
+    assert!(ids.contains(&CLI_ID), "missing CLI session: {ids:?}");
+
+    // `--t3` keeps only T3-linked sessions and excludes standalone CLI sessions.
+    let t3_only: Value = serde_json::from_str(success(&run_with_t3_env(&[
+        "list",
+        "--global",
+        "--t3",
+        "--harness",
+        "antigravity",
+        "--json",
+    ])))
+    .unwrap();
+    let t3_ids: Vec<&str> = t3_only["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| s["id"].as_str())
+        .collect();
+    assert_eq!(t3_ids, vec![ID]);
+
+    // `--search` across both independent Antigravity stores matches cleanly without
+    // emitting bogus duplicate-projection warnings.
+    let searched: Value = serde_json::from_str(success(&run_with_t3_env(&[
+        "list",
+        "--global",
+        "--harness",
+        "antigravity",
+        "--search",
+        "standalone-cli-sentinel",
+        "--json",
+    ])))
+    .unwrap();
+    assert_eq!(searched["sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(searched["sessions"][0]["id"], CLI_ID);
+    assert!(searched["unsearched"].as_array().is_none_or(Vec::is_empty));
+
+    // `--project` scopes standalone CLI recordings via trajectory_metadata_blob.
+    let scoped: Value = serde_json::from_str(success(&run_with_t3_env(&[
+        "list",
+        "--project",
+        workspace.to_str().unwrap(),
+        "--harness",
+        "antigravity",
+        "--json",
+    ])))
+    .unwrap();
+    assert_eq!(scoped["sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(scoped["sessions"][0]["id"], CLI_ID);
+
+    // `show` and `capture` report antigravity-cli-transcript and attach no T3 turn notes.
+    let shown: Value = serde_json::from_str(success(&run_with_t3_env(&[
+        "show",
+        CLI_ID,
+        "--harness",
+        "antigravity",
+        "--full",
+        "--json",
+    ])))
+    .unwrap();
+    assert_eq!(shown["session"]["id"], CLI_ID);
+    assert_eq!(shown["session"]["model"]["id"], "gemini-4-neon");
+    assert_eq!(shown["session"]["model"]["variant"], "low");
+    assert_eq!(
+        shown["session"]["source"]["representation"],
+        "antigravity-cli-transcript"
+    );
+    assert!(shown["notes"].as_array().is_none_or(Vec::is_empty));
+
+    let captured: Value = serde_json::from_str(success(&run_with_t3_env(&[
+        "capture",
+        CLI_ID,
+        "--harness",
+        "antigravity",
+        "--json",
+    ])))
+    .unwrap();
+    assert_eq!(captured["store_path_class"], "antigravity-cli-transcript");
+
+    // 3. Clean `GEMINI_HOME` without T3 markers selects `$GEMINI_HOME/antigravity-cli`.
+    let custom_gemini = f.0.path().join("custom-gemini");
+    let custom_id = "c0000000-0000-4000-8000-000000000099";
+    write_cli_session(
+        &custom_gemini.join("antigravity-cli"),
+        custom_id,
+        None,
+        transcript,
+    );
+    let custom_out = Command::new(env!("CARGO_BIN_EXE_tapes"))
+        .env("HOME", f.0.path().join("home"))
+        .env("T3CODE_HOME", f.0.path().join("absent-t3"))
+        .env("GEMINI_HOME", &custom_gemini)
+        .env_remove("AGY_ACP_FORCE_FILE_STORAGE")
+        .env_remove("ANTIGRAVITY_APP_DATA_DIR")
+        .env("CODEX_HOME", f.0.path().join("absent-codex"))
+        .env("CLAUDE_CONFIG_DIR", f.0.path().join("absent-claude"))
+        .env("PI_CODING_AGENT_SESSION_DIR", f.0.path().join("absent-pi"))
+        .env_remove("PI_SESSION_FILE")
+        .env("XDG_DATA_HOME", f.0.path().join("absent-data"))
+        .env("TAPES_OFFLINE", "1")
+        .args(["list", "--global"])
+        .output()
+        .unwrap();
+    let custom_text = success(&custom_out);
+    assert!(custom_text.contains(custom_id), "{custom_text}");
+    assert!(
+        custom_text.contains("Unavailable: claude, codex, opencode, pi"),
+        "standalone CLI store should make antigravity available: {custom_text}"
+    );
+    assert!(!custom_text.contains(CLI_ID));
+
+    // 4. Explicit `--native-store antigravity --native-root` accepts both a direct
+    //    `antigravity-cli` root and a `GEMINI_HOME` parent, and rejects mixed roots.
+    for root in [&cli_root, &f.0.path().join("home/.gemini")] {
+        let native: Value = serde_json::from_str(success(&run_with_t3_env(&[
+            "list",
+            "--native-store",
+            "antigravity",
+            "--native-root",
+            root.to_str().unwrap(),
+            "--json",
+        ])))
+        .unwrap();
+        assert_eq!(native["sessions"].as_array().unwrap().len(), 1);
+        assert_eq!(native["sessions"][0]["id"], CLI_ID);
+        assert_eq!(
+            native["sessions"][0]["source"]["kind"],
+            "explicit-native-store"
+        );
+    }
+
+    let mixed_root = f.0.path().join("mixed-root");
+    fs::create_dir_all(mixed_root.join("userdata/providers/antigravity")).unwrap();
+    fs::create_dir_all(mixed_root.join("conversations")).unwrap();
+    let mixed = run_with_t3_env(&[
+        "list",
+        "--native-store",
+        "antigravity",
+        "--native-root",
+        mixed_root.to_str().unwrap(),
+    ]);
+    assert!(!mixed.status.success());
+    assert!(String::from_utf8_lossy(&mixed.stderr).contains("ambiguous Antigravity native root"));
+
+    // 5. Detached child lineage works in standalone CLI stores too.
+    let cli_parent_db = cli_root.join(format!("conversations/{CLI_ID}.db"));
+    sqlite(
+        &cli_parent_db,
+        "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, step_format INTEGER, step_payload BLOB);
+         INSERT INTO steps VALUES (2,132,0,X'2A1D221B0A0863616C6C5F313233120F696E766F6B655F7375626167656E74');",
+    );
+    write_cli_session(&cli_root, CLI_CHILD, Some(&workspace), transcript);
+    let subagents = cli_root.join(format!("brain/{CLI_ID}/.system_generated/subagents"));
+    fs::create_dir_all(&subagents).unwrap();
+    fs::write(
+        subagents.join(format!("{CLI_CHILD}.json")),
+        format!(r#"{{"conversationId":"{CLI_CHILD}","spawnStepIndex":2}}"#),
+    )
+    .unwrap();
+    let child_inbox = cli_root.join(format!("brain/{CLI_CHILD}/.system_generated/messages"));
+    fs::create_dir_all(&child_inbox).unwrap();
+    fs::write(
+        child_inbox.join("launch.json"),
+        format!(
+            r#"{{"sender":"{CLI_ID}","sourceMetadata":{{"tool":{{"conversationId":"{CLI_ID}","toolCall":{{"id":"call_123","name":"invoke_subagent"}}}}}}}}"#
+        ),
+    )
+    .unwrap();
+    let lineage: Value = serde_json::from_str(success(&run_with_t3_env(&[
+        "lineage",
+        CLI_ID,
+        "--harness",
+        "antigravity",
+        "--json",
+    ])))
+    .unwrap();
+    assert_eq!(lineage["lineage"]["children"][0]["session_id"], CLI_CHILD);
+
+    // 6. Symlinked standalone CLI conversations directory is refused.
+    let symlink_cli = f.0.path().join("symlink-cli");
+    fs::create_dir_all(&symlink_cli).unwrap();
+    std::os::unix::fs::symlink(
+        cli_root.join("conversations"),
+        symlink_cli.join("conversations"),
+    )
+    .unwrap();
+    let symlink_err = Discovery::new([NativeStore::antigravity_cli(&symlink_cli)])
+        .resolve(CLI_ID)
+        .unwrap_err();
+    assert!(
+        symlink_err
+            .to_string()
+            .contains("expected a native directory"),
+        "{symlink_err}"
+    );
+
+    // 7. Duplicate session UUID across T3 ACP and standalone CLI refuses selection.
+    write_cli_session(&cli_root, ID, None, transcript);
+    let dup_err = discovery.resolve(ID).unwrap_err();
+    assert!(dup_err.to_string().contains("ambiguous"), "{dup_err}");
+    let dup_cli = run_with_t3_env(&["show", ID, "--harness", "antigravity", "--json"]);
+    assert!(!dup_cli.status.success());
+    assert!(
+        String::from_utf8_lossy(&dup_cli.stderr).contains("ambiguous"),
+        "{}",
+        String::from_utf8_lossy(&dup_cli.stderr)
+    );
+}
