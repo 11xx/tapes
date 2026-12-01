@@ -431,8 +431,9 @@ struct InputArgs {
     #[arg(long = "input", value_name = "PATH")]
     input: Vec<PathBuf>,
     /// Detect the supplied representation structurally, or require the named
-    /// representation explicitly. Explicit producer labels are marked as
-    /// declared; ambiguous auto-detection leaves producer provenance absent.
+    /// representation explicitly (`chatgpt-exporter` accepts JSON, Markdown,
+    /// and HTML exports). Explicit producer labels are marked as declared;
+    /// ambiguous auto-detection leaves producer provenance absent.
     #[arg(long, value_enum, default_value_t = InputFormatArg::Auto)]
     input_format: InputFormatArg,
     /// Record the caller's scope label as declared source metadata.
@@ -441,10 +442,10 @@ struct InputArgs {
     /// Maximum compressed or source bytes inspected across supplied inputs.
     #[arg(long, default_value_t = ByteSize::new(DEFAULT_SCAN_BYTES), value_name = "BYTES")]
     scan_bytes: ByteSize,
-    /// Maximum uncompressed JSON bytes inspected across supplied inputs.
+    /// Maximum uncompressed bytes inspected across supplied inputs.
     #[arg(long, default_value_t = ByteSize::new(DEFAULT_DECODED_BYTES), value_name = "BYTES")]
     decoded_bytes: ByteSize,
-    /// Maximum one JSON record or ZIP member decoded into memory.
+    /// Maximum one record or archive member decoded into memory.
     #[arg(long, default_value_t = ByteSize::new(DEFAULT_RECORD_BYTES), value_name = "BYTES")]
     record_bytes: ByteSize,
     /// Maximum serialized transcript response retained for a supplied input.

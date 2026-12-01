@@ -22,8 +22,61 @@ READ A SUPPLIED EXPORT
   conversation without a native ID is a gap rather than an invented identity.
   Exact titles are allowed; `--latest` is not, because supplied
   exports do not establish a global newest session. A build without `zip`
-  keeps plain JSON files and directories available and reports how to enable
+  keeps plain files and directories available and reports how to enable
   the feature when a ZIP path is supplied.
+
+  CHATGPT EXPORTER FORMATS
+  `auto` and `--input-format chatgpt-exporter` accept three ChatGPT Exporter
+  representations across single files, directories, and ZIP archives:
+  - Official JSON (`mapping` single or multi-part JSON): lossless primary
+    format retaining the conversation graph, tools, reasoning, attachments,
+    canvas documents, citations, and inline visual/widget data.
+  - Markdown (`.md`): YAML frontmatter (`source`, `title`, `model`,
+    `create_time`, `update_time`), `#### You:` / `#### ChatGPT:` and
+    prompt-headings (`**You:**` / `**ChatGPT:**`) turns, `<time>` timestamps,
+    `<details>` thinking blocks, `- 📎` attachments, and image references.
+  - HTML (`.html`): matched strictly on ChatGPT Exporter's `conversation-item`
+    and `conversation-content` structure so official OpenAI `chat.html` files
+    and unrelated HTML pages are skipped under `auto`. Reads header and
+    metadata tables, `<details class="thinking">` blocks, attachments, images,
+    and formatted prose/code.
+
+  For Markdown and HTML exports, the native conversation ID is taken only from
+  a ChatGPT `source` URL (`/c/<id>`, `/g/.../c/<id>`, `/share/<id>`). Exports
+  written without a `source` URL record a `missing-native-id` gap instead of
+  synthesizing an ID from the filename. Unrelated `.md` and `.html` files in a
+  directory or archive are ignored under `auto`. Declared `--input-format
+  openai` and `--input-format perplexity` never fall back to Markdown or HTML.
+
+  ChatGPT Exporter's TavernAI/SillyTavern (`.tavern.jsonl`), Oobabooga
+  (`.ooba.json`), plain text, and PNG screenshot outputs are intentionally not
+  read: Tavern and Ooba omit native conversation IDs and drop tool, reasoning,
+  and structured visual evidence, while plain text and PNG are unstructured or
+  rasterized.
+
+  OPENAI AND CHATGPT MAPPING ELEMENTS
+  OpenAI and ChatGPT Exporter JSON `mapping` graphs normalize all verified
+  content types (`text`, `multimodal_text`, `thoughts`, `reasoning_recap`,
+  `code`, `execution_output`, `tether_browsing_display`, `tether_quote`,
+  `computer_output`, `system_error`, `user_editable_context`,
+  `model_editable_context`) and media pointers (image, audio, video, and
+  real-time audio/video). Tool invocations (assistant messages targeting a tool
+  `recipient`) and `tool` role responses emit `TurnKind::Tool` with paired
+  `ToolEvent` records so `tapes events` and `.trace.md` name every tool call
+  while `--exchange` and `.context.md` stay focused on visible conversation.
+  Turns marked `is_visually_hidden_from_conversation` classify as
+  `TurnKind::Ambient` and do not duplicate into `--exchange`, `.context.md`, or
+  top-level conversation artifacts.
+
+  Inline DIL/GenUI markup and message metadata are projected without leaving raw
+  tags or private-use citation tokens in prose: `<svg>` diagrams (including
+  bounded `{#each}` loops and JSX SVG attributes) expand into standalone SVG
+  artifacts and fenced `svg` blocks; `<Chart>`, `<WritingBlock>`, `<AsyncImage>`,
+  `<radio-group>` / interactive controls, `map_widget`, `ask_user_input`,
+  `image_v2`, `video_result`, `metadata.attachments`, `metadata.canvas`
+  (replayed along the canonical branch), `metadata.invoked_resource`,
+  `metadata.search_result_groups`, and `<Cite>` / `content_references` links
+  are preserved as readable prose and structured artifacts.
 
   A native OpenAI container with a root `export_manifest.json` selects only the
   declared conversation shards, library metadata, and declared library `.dat`
@@ -53,8 +106,9 @@ READ A SUPPLIED EXPORT
   possible. A partial scan never becomes a not-found claim. Referenced files,
   media, and ZIP members are not opened or extracted, except that
   export --evidence copies the conversation record's span and each associated
-  report's member verbatim into <bundle>.evidence/, named by SHA-256, with a
-  manifest of where every byte came from; unsupported history-page and
+  report's member verbatim into <bundle>.evidence/, named by SHA-256 (keeping
+  `.md` or `.html` for Markdown and HTML exports and `.json` for JSON records),
+  with a manifest of where every byte came from; unsupported history-page and
   child-qualified reads refuse a supplied export explicitly.
   Mapping inputs retain bounded graph nodes and edges beside the selected path;
   associated reports retain bounded bodies and citation spans as artifacts,

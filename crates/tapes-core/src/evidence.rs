@@ -289,6 +289,28 @@ impl Source {
             Source::Zip { .. } => true,
         }
     }
+
+    /// Extension used for the verbatim record copy beside `manifest.json`.
+    /// Markdown and HTML exports keep their native extension; JSON and
+    /// unextended records stay `.json`.
+    fn record_extension(&self) -> &'static str {
+        let name = match self {
+            Source::File(path) => path.as_path(),
+            Source::Directory { path, .. } => path.as_path(),
+            #[cfg(feature = "zip")]
+            Source::Zip { member, .. } => Path::new(member),
+        };
+        match name
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("md" | "markdown") => "md",
+            Some("html" | "htm") => "html",
+            _ => "json",
+        }
+    }
 }
 
 /// Resolve where a projection's record bytes are to be read from. The read
@@ -400,7 +422,8 @@ fn copy_record(
             "the record's bytes no longer match the digest the read recorded ({digest}); the input changed"
         ));
     }
-    let file = format!("sha256-{sha256}.json");
+    let extension = source.record_extension();
+    let file = format!("sha256-{sha256}.{extension}");
     write_atomically(directory, &file, &bytes)?;
     Ok(EvidenceFile {
         role: EvidenceRole::Record,

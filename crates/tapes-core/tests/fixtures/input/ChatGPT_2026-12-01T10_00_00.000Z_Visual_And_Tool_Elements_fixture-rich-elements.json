@@ -1,0 +1,373 @@
+[
+  {
+    "title": "Visual And Tool Elements",
+    "create_time": 1796119200.0,
+    "update_time": 1796119500.0,
+    "conversation_id": "fixture-rich-elements",
+    "id": "fixture-rich-elements",
+    "default_model_slug": "gpt-6-2-thinking",
+    "current_node": "n15",
+    "mapping": {
+      "root": {
+        "id": "root",
+        "parent": null,
+        "children": ["n0"],
+        "message": null
+      },
+      "n0": {
+        "id": "n0",
+        "parent": "root",
+        "children": ["n1"],
+        "message": {
+          "id": "m-user-ctx",
+          "author": { "role": "user" },
+          "create_time": 1796119200.0,
+          "content": {
+            "content_type": "user_editable_context",
+            "user_profile": "Systems engineer",
+            "user_instructions": "Be concise"
+          },
+          "metadata": { "is_visually_hidden_from_conversation": true }
+        }
+      },
+      "n1": {
+        "id": "n1",
+        "parent": "n0",
+        "children": ["n2"],
+        "message": {
+          "id": "m-user-1",
+          "author": { "role": "user" },
+          "create_time": 1796119201.0,
+          "content": {
+            "content_type": "multimodal_text",
+            "parts": [
+              "Compare orchestration modes and show visuals.",
+              {
+                "content_type": "video_container_asset_pointer",
+                "asset_pointer": "sediment://video-01",
+                "format": "mp4"
+              }
+            ]
+          },
+          "metadata": {
+            "attachments": [
+              {
+                "id": "file-spec-1",
+                "name": "architecture.pdf",
+                "mime_type": "application/pdf",
+                "size": 4096
+              }
+            ]
+          }
+        }
+      },
+      "n2": {
+        "id": "n2",
+        "parent": "n1",
+        "children": ["n3"],
+        "message": {
+          "id": "m-thoughts",
+          "author": { "role": "assistant" },
+          "create_time": 1796119202.0,
+          "content": {
+            "content_type": "thoughts",
+            "thoughts": [
+              { "summary": "Planning", "content": "Check docs and build diagrams." }
+            ]
+          },
+          "metadata": { "model_slug": "gpt-6-2-thinking", "thinking_effort": "high" }
+        }
+      },
+      "n3": {
+        "id": "n3",
+        "parent": "n2",
+        "children": ["n4"],
+        "message": {
+          "id": "m-web-call",
+          "author": { "role": "assistant" },
+          "recipient": "web.run",
+          "create_time": 1796119203.0,
+          "status": "finished_successfully",
+          "content": {
+            "content_type": "code",
+            "language": "json",
+            "text": "{\"search_query\":[{\"q\":\"orchestration spec\"}]}"
+          },
+          "metadata": {}
+        }
+      },
+      "n4": {
+        "id": "n4",
+        "parent": "n3",
+        "children": ["n5"],
+        "message": {
+          "id": "m-web-result",
+          "author": { "role": "tool", "name": "web.run" },
+          "create_time": 1796119204.0,
+          "status": "finished_successfully",
+          "content": { "content_type": "text", "parts": [""] },
+          "metadata": {
+            "search_result_groups": [
+              {
+                "domain": "docs.example.test",
+                "entries": [
+                  {
+                    "title": "Orchestration Spec",
+                    "url": "https://docs.example.test/spec",
+                    "snippet": "Official specification"
+                  }
+                ]
+              }
+            ]
+          }
+        }
+      },
+      "n5": {
+        "id": "n5",
+        "parent": "n4",
+        "children": ["n6"],
+        "message": {
+          "id": "m-py-call",
+          "author": { "role": "assistant" },
+          "recipient": "python",
+          "create_time": 1796119205.0,
+          "status": "finished_successfully",
+          "content": {
+            "content_type": "code",
+            "language": "python",
+            "text": "print(2 + 2)"
+          },
+          "metadata": {}
+        }
+      },
+      "n6": {
+        "id": "n6",
+        "parent": "n5",
+        "children": ["n7"],
+        "message": {
+          "id": "m-py-out",
+          "author": { "role": "tool", "name": "python" },
+          "create_time": 1796119206.0,
+          "status": "finished_successfully",
+          "content": {
+            "content_type": "execution_output",
+            "text": "4"
+          },
+          "metadata": {
+            "aggregate_result": {
+              "messages": [
+                {
+                  "message_type": "image",
+                  "image_url": "sediment://plot-01"
+                }
+              ]
+            }
+          }
+        }
+      },
+      "n7": {
+        "id": "n7",
+        "parent": "n6",
+        "children": ["n8"],
+        "message": {
+          "id": "m-browse",
+          "author": { "role": "tool", "name": "browser" },
+          "create_time": 1796119207.0,
+          "content": {
+            "content_type": "tether_browsing_display",
+            "result": "Spec page excerpt"
+          },
+          "metadata": {
+            "_cite_metadata": {
+              "metadata_list": [
+                { "title": "Spec Page", "url": "https://docs.example.test/spec" }
+              ]
+            }
+          }
+        }
+      },
+      "n8": {
+        "id": "n8",
+        "parent": "n7",
+        "children": ["n9"],
+        "message": {
+          "id": "m-quote",
+          "author": { "role": "tool", "name": "browser" },
+          "create_time": 1796119208.0,
+          "content": {
+            "content_type": "tether_quote",
+            "url": "https://docs.example.test/spec",
+            "title": "Spec Quote",
+            "text": "Quoted requirement."
+          },
+          "metadata": {}
+        }
+      },
+      "n9": {
+        "id": "n9",
+        "parent": "n8",
+        "children": ["n10"],
+        "message": {
+          "id": "m-computer",
+          "author": { "role": "tool", "name": "computer" },
+          "create_time": 1796119209.0,
+          "content": {
+            "content_type": "computer_output",
+            "screenshot": { "asset_pointer": "sediment://screen-01" },
+            "state": { "url": "https://docs.example.test/spec", "title": "Docs" }
+          },
+          "metadata": {}
+        }
+      },
+      "n10": {
+        "id": "n10",
+        "parent": "n9",
+        "children": ["n11"],
+        "message": {
+          "id": "m-syserr",
+          "author": { "role": "tool", "name": "api_tool.call_tool" },
+          "create_time": 1796119210.0,
+          "content": {
+            "content_type": "system_error",
+            "name": "ToolTimeout",
+            "text": "Upstream timed out"
+          },
+          "metadata": {
+            "invoked_resource": { "uri": "file:///workspace/README.md" }
+          }
+        }
+      },
+      "n11": {
+        "id": "n11",
+        "parent": "n10",
+        "children": ["n12"],
+        "message": {
+          "id": "m-canvas-create",
+          "author": { "role": "assistant" },
+          "recipient": "canmore.create_textdoc",
+          "create_time": 1796119211.0,
+          "content": {
+            "content_type": "code",
+            "text": "{\"name\":\"Design Notes\",\"type\":\"document\",\"content\":\"Draft v1\"}"
+          },
+          "metadata": {}
+        }
+      },
+      "n12": {
+        "id": "n12",
+        "parent": "n11",
+        "children": ["n13"],
+        "message": {
+          "id": "m-canvas-res",
+          "author": { "role": "tool", "name": "canmore.create_textdoc" },
+          "create_time": 1796119212.0,
+          "content": { "content_type": "text", "parts": ["Created textdoc"] },
+          "metadata": {
+            "canvas": {
+              "textdoc_id": "doc-1",
+              "title": "Design Notes",
+              "textdoc_type": "document",
+              "version": 1
+            }
+          }
+        }
+      },
+      "n13": {
+        "id": "n13",
+        "parent": "n12",
+        "children": ["n14"],
+        "message": {
+          "id": "m-recap",
+          "author": { "role": "assistant" },
+          "create_time": 1796119213.0,
+          "content": {
+            "content_type": "reasoning_recap",
+            "content": "Thought for 11 seconds"
+          },
+          "metadata": {}
+        }
+      },
+      "n14": {
+        "id": "n14",
+        "parent": "n13",
+        "children": ["n15"],
+        "message": {
+          "id": "m-final",
+          "author": { "role": "assistant" },
+          "create_time": 1796119214.0,
+          "content": {
+            "content_type": "text",
+            "parts": [
+              "# Summary\n\nConfirmed by the spec. <Cite ref=\"turn1view0\"/>\n\n<box border radius=\"lg\" padding={3} gap={2}>\n  <text weight=\"medium\" size=\"sm\">Worker Grid</text>\n  <svg viewBox=\"0 0 340 120\" width=\"100%\">\n    {#each [10,120,230] as x,i}\n      <rect x={x} y=\"20\" width=\"96\" height=\"40\" rx=\"6\" fillOpacity=\".12\" strokeWidth={1.5}/>\n      <text x={x+48} y=\"45\" fontSize=\"11\" textAnchor=\"middle\">Node {i+1}</text>\n    {/each}\n  </svg>\n  <caption>Expanded diagram.</caption>\n</box>\n\n<Chart content={{\"chartType\":\"bar\",\"xKey\":\"name\",\"series\":[{\"dataKey\":\"score\",\"label\":\"Score\"}],\"data\":[{\"name\":\"A\",\"score\":90},{\"name\":\"B\",\"score\":75}]}}/>\n\n<WritingBlock id=\"wb-1\" subject=\"Policy Excerpt\">## Policy\n\nAll calls must stay bounded.</WritingBlock>\n\n<AsyncImage query=\"Reference diagram\"/>\n\n<radio-group><radio value=\"opt1\">Option One</radio><radio value=\"opt2\">Option Two</radio></radio-group>\n\n```rust\npub fn keep_generics(v: Option<Vec<String>>) -> usize { v.map_or(0, |x| x.len()) }\n```\n\n\ue200genui\ue202{\"map_widget\":{\"points\":[{\"name\":\"HQ\",\"address\":\"100 Main St\"}]}}\ue201\n\ue200genui\ue202{\"ask_user_input\":{\"questions\":[{\"question\":\"Which runtime?\",\"options\":[\"Local\",\"Remote\"]}]}}\ue201"
+            ]
+          },
+          "metadata": {
+            "resolved_model_slug": "gpt-6-2-thinking",
+            "thinking_effort": "max",
+            "model_dil_v2": {
+              "appData": {
+                "opGenui": {
+                  "componentResults": {
+                    "c1": {
+                      "state": {
+                        "items": [
+                          {
+                            "ref_id": "turn1view0",
+                            "source_label": "Orchestration Spec",
+                            "url": "https://docs.example.test/spec"
+                          }
+                        ]
+                      }
+                    },
+                    "img-1": {
+                      "state": {
+                        "image_fit": "cover",
+                        "images": [
+                          {
+                            "content_url": "https://images.example.test/diagram.png",
+                            "url": "https://docs.example.test/diagram"
+                          }
+                        ]
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "content_references": [
+              {
+                "matched_text": "\ue200genui\ue202{\"map_widget\":{\"points\":[{\"name\":\"HQ\",\"address\":\"100 Main St\"}]}}\ue201",
+                "type": "client_defined_widget",
+                "data": { "widget_type": "map_widget" }
+              },
+              {
+                "matched_text": "\ue200genui\ue202{\"ask_user_input\":{\"questions\":[{\"question\":\"Which runtime?\",\"options\":[\"Local\",\"Remote\"]}]}}\ue201",
+                "type": "client_defined_widget",
+                "data": { "widget_type": "ask_user_input" }
+              }
+            ]
+          }
+        }
+      },
+      "n15": {
+        "id": "n15",
+        "parent": "n14",
+        "children": [],
+        "message": {
+          "id": "m-hidden-dup",
+          "author": { "role": "assistant" },
+          "create_time": 1796119215.0,
+          "content": {
+            "content_type": "text",
+            "parts": [
+              "<svg viewBox=\"0 0 100 100\"><rect x=\"0\" y=\"0\" width=\"100\" height=\"100\"/></svg>\nDuplicate hidden tail."
+            ]
+          },
+          "metadata": {
+            "is_visually_hidden_from_conversation": true
+          }
+        }
+      }
+    }
+  }
+]

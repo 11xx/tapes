@@ -5,6 +5,10 @@
 //! never extracts an archive, creates an index, opens referenced artifacts, or
 //! falls back to installed stores.
 
+mod dil;
+mod exporter;
+mod openai;
+
 use std::cell::Cell;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -28,11 +32,11 @@ use crate::content::{
 };
 use crate::lineage::Lineage;
 use crate::model::{
-    ByteSpan, ConversationEdge, ConversationGraph, ConversationNode, EmptyTextTailReason,
-    EntryMetadata, KindDeclaration, Model, ReadEvidence, ReadRange, ReadRangeKind, RecordRef, Role,
-    ScopeAuthority, Session, SessionMetadata, SourceBound, SourceDescriptor, SourceLocation,
-    SourceScope, TerminalObservation, TextTailEvidence, Transcript, TranscriptEvidence, Truncation,
-    Turn, TurnKind, TurnSelection, UserDefault,
+    ByteSpan, ConversationGraph, EmptyTextTailReason, EntryMetadata, KindDeclaration, Model,
+    ReadEvidence, ReadRange, ReadRangeKind, RecordRef, Role, ScopeAuthority, Session,
+    SessionMetadata, SourceBound, SourceDescriptor, SourceLocation, SourceScope,
+    TerminalObservation, TextTailEvidence, Transcript, TranscriptEvidence, Truncation, Turn,
+    TurnKind, TurnSelection, UserDefault,
 };
 
 pub const DEFAULT_SCAN_BYTES: u64 = 512 * 1024 * 1024;
@@ -1738,34 +1742,10 @@ fn parse_record_spanning(
         });
         return Ok(());
     };
-    let ordinal = occurrences.len();
-    let Some((
-        id,
-        title,
-        started_at,
-        last_activity_at,
-        directory,
-        model,
-        metadata,
-        turns,
-        graph,
-        mut notes,
-    )) = normalize_value(&value, format)?
-    else {
+    let Some(record) = normalize_value(&value, format)? else {
         gaps.push(crate::model::ReadGap {
             span,
             reason: "unsupported-record-shape".to_owned(),
-        });
-        return Ok(());
-    };
-    let Some(id) = id else {
-        diagnostics.push(format!(
-            "{locator}: conversation record at {}..{} has no native conversation id",
-            span.start, span.end
-        ));
-        gaps.push(crate::model::ReadGap {
-            span,
-            reason: MISSING_NATIVE_ID.to_owned(),
         });
         return Ok(());
     };
@@ -1782,6 +1762,71 @@ fn parse_record_spanning(
             Some("Perplexity export"),
         ),
         InputFormat::Auto => unreachable!(),
+    };
+    record_to_occurrence(
+        record,
+        format,
+        source_origin,
+        representation,
+        identified_producer,
+        span,
+        digest,
+        locator,
+        member,
+        container,
+        source_length,
+        revision,
+        options,
+        occurrences,
+        diagnostics,
+        gaps,
+    );
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_to_occurrence(
+    record: NormalizedRecord,
+    format: InputFormat,
+    source_origin: &'static str,
+    representation: &'static str,
+    identified_producer: Option<&'static str>,
+    span: ByteSpan,
+    digest: &str,
+    locator: &str,
+    member: Option<&str>,
+    container: Option<&Path>,
+    source_length: u64,
+    revision: String,
+    options: &InputOptions,
+    occurrences: &mut Vec<InputOccurrence>,
+    diagnostics: &mut Vec<String>,
+    gaps: &mut Vec<crate::model::ReadGap>,
+) {
+    let NormalizedRecord {
+        id,
+        title,
+        started_at,
+        last_activity_at,
+        directory,
+        model,
+        metadata,
+        mut turns,
+        mut artifacts,
+        mut graph,
+        mut notes,
+    } = record;
+    let ordinal = occurrences.len();
+    let Some(id) = id else {
+        diagnostics.push(format!(
+            "{locator}: conversation record at {}..{} has no native conversation id",
+            span.start, span.end
+        ));
+        gaps.push(crate::model::ReadGap {
+            span,
+            reason: MISSING_NATIVE_ID.to_owned(),
+        });
+        return;
     };
     let (producer, producer_authority) = if options.format == InputFormat::Auto {
         (None, None)
@@ -1807,7 +1852,6 @@ fn parse_record_spanning(
         container: container.map(|path| path.display().to_string()),
     });
     let source_domain = format!("{source_origin}:{locator}:{}", member.unwrap_or("root"));
-    let mut turns = turns;
     for (turn_index, turn) in turns.iter_mut().enumerate() {
         let reference = RecordRef {
             domain: source_domain.clone(),
@@ -1826,7 +1870,6 @@ fn parse_record_spanning(
             part.set_record_ref_part(reference.clone(), content_part_index);
         }
     }
-    let mut graph = graph;
     if let Some(graph) = graph.as_mut() {
         for (node_index, node) in graph.nodes.iter_mut().enumerate() {
             let Some(message) = node.message.as_mut() else {
@@ -1849,6 +1892,25 @@ fn parse_record_spanning(
                 part.set_record_ref_part(reference.clone(), content_part_index);
             }
         }
+    }
+    for (artifact_index, artifact) in artifacts.iter_mut().enumerate() {
+        let existing_pointer = artifact
+            .source
+            .as_ref()
+            .and_then(|reference| reference.pointer.clone());
+        let existing_native_id = artifact
+            .source
+            .as_ref()
+            .and_then(|reference| reference.native_id.clone());
+        artifact.source = Some(RecordRef {
+            domain: source_domain.clone(),
+            revision: Some(revision.clone()),
+            span: Some(span),
+            native_id: existing_native_id,
+            part_index: artifact_index,
+            content_part_index: None,
+            pointer: existing_pointer,
+        });
     }
     let session = Session {
         id,
@@ -1902,7 +1964,7 @@ fn parse_record_spanning(
     occurrences.push(InputOccurrence {
         session,
         turns,
-        artifacts: Vec::new(),
+        artifacts,
         graph,
         evidence,
         terminal: None,
@@ -1913,278 +1975,34 @@ fn parse_record_spanning(
         ordinal,
         collection_gaps: 0,
     });
-    Ok(())
 }
 
-type NormalizedConversation = Option<(
-    Option<String>,
-    Option<String>,
-    Option<DateTime<Utc>>,
-    Option<DateTime<Utc>>,
-    Option<PathBuf>,
-    Option<Model>,
-    Option<SessionMetadata>,
-    Vec<Turn>,
-    Option<ConversationGraph>,
-    Vec<String>,
-)>;
+pub(super) struct NormalizedRecord {
+    pub(super) id: Option<String>,
+    pub(super) title: Option<String>,
+    pub(super) started_at: Option<DateTime<Utc>>,
+    pub(super) last_activity_at: Option<DateTime<Utc>>,
+    pub(super) directory: Option<PathBuf>,
+    pub(super) model: Option<Model>,
+    pub(super) metadata: Option<SessionMetadata>,
+    pub(super) turns: Vec<Turn>,
+    pub(super) artifacts: Vec<ArtifactReference>,
+    pub(super) graph: Option<ConversationGraph>,
+    pub(super) notes: Vec<String>,
+}
 
-fn normalize_value(value: &Value, format: InputFormat) -> Result<NormalizedConversation> {
+fn normalize_value(value: &Value, format: InputFormat) -> Result<Option<NormalizedRecord>> {
     match format {
-        InputFormat::Openai => normalize_openai(value),
+        InputFormat::Openai => openai::normalize_mapping(value),
         InputFormat::ChatgptExporter => normalize_chatgpt_exporter(value),
         InputFormat::Perplexity => normalize_perplexity(value),
         InputFormat::Auto => unreachable!(),
     }
 }
 
-fn normalize_openai(value: &Value) -> Result<NormalizedConversation> {
-    normalize_mapping(value)
-}
-
-fn normalize_mapping(value: &Value) -> Result<NormalizedConversation> {
-    if !value.is_object() {
-        return Ok(None);
-    }
-    let id = value["conversation_id"]
-        .as_str()
-        .or_else(|| value["id"].as_str())
-        .map(str::to_owned);
-    let title = value["title"]
-        .as_str()
-        .filter(|title| !title.is_empty())
-        .map(str::to_owned);
-    let started_at = timestamp_value(&value["create_time"]);
-    let last_activity_at = timestamp_value(&value["update_time"]);
-    let directory = value["metadata"]["cwd"].as_str().map(PathBuf::from);
-    let model = value["default_model_slug"].as_str().map(|id| Model {
-        id: id.to_owned(),
-        variant: None,
-    });
-    let Some(mapping) = value["mapping"].as_object() else {
-        return Ok(None);
-    };
-    let mut notes = Vec::new();
-    let (graph, selected_path) =
-        normalize_mapping_graph(mapping, value["current_node"].as_str(), &mut notes);
-    let mut turns = Vec::new();
-    for (index, node_id) in selected_path.iter().enumerate() {
-        let Some(node) = graph.nodes.iter().find(|node| node.id == *node_id) else {
-            continue;
-        };
-        let Some(mut turn) = node.message.clone() else {
-            continue;
-        };
-        turn.ordinal = index;
-        turns.push(turn);
-    }
-    Ok(Some((
-        id,
-        title,
-        started_at,
-        last_activity_at,
-        directory,
-        model,
-        None,
-        turns,
-        Some(graph),
-        notes,
-    )))
-}
-
 const MAX_GRAPH_NODES: usize = 4096;
 const MAX_GRAPH_EDGES: usize = 8192;
 const MAX_CANONICAL_PATH: usize = 4096;
-
-fn normalize_mapping_graph(
-    mapping: &serde_json::Map<String, Value>,
-    current: Option<&str>,
-    notes: &mut Vec<String>,
-) -> (ConversationGraph, Vec<String>) {
-    let selected_path = canonical_path(mapping, current, notes);
-    let mut ids = mapping.keys().cloned().collect::<Vec<_>>();
-    ids.sort();
-    let mut retained_ids = selected_path.clone();
-    retained_ids.truncate(MAX_GRAPH_NODES);
-    for id in &ids {
-        if retained_ids.len() >= MAX_GRAPH_NODES {
-            break;
-        }
-        if !retained_ids.contains(id) {
-            retained_ids.push(id.clone());
-        }
-    }
-
-    let nodes = retained_ids
-        .iter()
-        .enumerate()
-        .map(|(index, id)| {
-            let value = &mapping[id];
-            let message = value
-                .get("message")
-                .filter(|message| !message.is_null())
-                .and_then(|message| mapping_message(message, id, index, notes));
-            ConversationNode {
-                id: id.clone(),
-                parent: value
-                    .get("parent")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
-                message,
-            }
-        })
-        .collect::<Vec<_>>();
-
-    let mut edge_pairs = Vec::new();
-    for id in &ids {
-        let value = &mapping[id];
-        if let Some(parent) = value.get("parent").and_then(Value::as_str) {
-            edge_pairs.push((parent.to_owned(), id.clone()));
-        }
-        if let Some(children) = value.get("children").and_then(Value::as_array) {
-            edge_pairs.extend(
-                children
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(|child| (id.clone(), child.to_owned())),
-            );
-        }
-    }
-    edge_pairs.sort();
-    edge_pairs.dedup();
-    let omitted_edges = edge_pairs.len().saturating_sub(MAX_GRAPH_EDGES);
-    let edges = edge_pairs
-        .into_iter()
-        .take(MAX_GRAPH_EDGES)
-        .map(|(parent, child)| ConversationEdge { parent, child })
-        .collect();
-    let omitted_nodes = mapping.len().saturating_sub(nodes.len());
-    if omitted_nodes > 0 {
-        notes.push(format!(
-            "conversation mapping retained {}/{} nodes; {omitted_nodes} fell outside the graph bound",
-            nodes.len(),
-            mapping.len()
-        ));
-    }
-    if omitted_edges > 0 {
-        notes.push(format!(
-            "conversation mapping retained {} edges; {omitted_edges} fell outside the graph bound",
-            MAX_GRAPH_EDGES
-        ));
-    }
-    (
-        ConversationGraph {
-            current_node: current.map(str::to_owned),
-            selected_path: selected_path.clone(),
-            nodes,
-            edges,
-            omitted_nodes,
-            omitted_edges,
-        },
-        selected_path,
-    )
-}
-
-fn canonical_path(
-    mapping: &serde_json::Map<String, Value>,
-    current: Option<&str>,
-    notes: &mut Vec<String>,
-) -> Vec<String> {
-    let Some(current) = current else {
-        notes.push("canonical branch is unknown because current_node is absent".to_owned());
-        return Vec::new();
-    };
-    let mut ids = Vec::new();
-    let mut seen = HashSet::new();
-    let mut current = Some(current);
-    while let Some(node_id) = current {
-        if !seen.insert(node_id) {
-            notes.push("conversation mapping cycle stopped canonical traversal".to_owned());
-            break;
-        }
-        if ids.len() >= MAX_CANONICAL_PATH {
-            notes.push(format!(
-                "canonical traversal stopped at path bound {MAX_CANONICAL_PATH}"
-            ));
-            break;
-        }
-        let Some(node) = mapping.get(node_id) else {
-            notes.push(format!(
-                "canonical traversal stopped at a dangling node {node_id}"
-            ));
-            break;
-        };
-        ids.push(node_id.to_owned());
-        current = node.get("parent").and_then(Value::as_str);
-    }
-    ids.reverse();
-    ids
-}
-
-fn mapping_message(
-    message: &Value,
-    node_id: &str,
-    index: usize,
-    notes: &mut Vec<String>,
-) -> Option<Turn> {
-    let Some(role) = role_from_str(
-        message
-            .get("author")
-            .and_then(|author| author.get("role"))
-            .and_then(Value::as_str),
-    ) else {
-        notes.push(format!("node {node_id} has an unknown author role"));
-        return None;
-    };
-    let role = record_role(message, role);
-    let (parts, coverage) = message_parts(message);
-    let text = content::project_text(&parts);
-    if text.is_empty() && parts.is_empty() {
-        return None;
-    }
-    let native_id = message.get("id").and_then(Value::as_str).map(str::to_owned);
-    let kind = imported_kind(&role);
-    Some(Turn {
-        origin: None,
-        text_truncated: None,
-        text_chars: None,
-        context_event: None,
-        model: None,
-        role,
-        kind,
-        text,
-        ts: message.get("create_time").and_then(timestamp_value),
-        ordinal: index,
-        native_id: native_id.clone(),
-        request_turn_id: message
-            .get("metadata")
-            .and_then(|metadata| metadata.get("turn_id"))
-            .and_then(Value::as_str)
-            .or_else(|| message.get("turn_id").and_then(Value::as_str))
-            .map(str::to_owned),
-        metadata: None,
-        record_ref: Some(RecordRef {
-            domain: "input-pending".to_owned(),
-            revision: None,
-            span: None,
-            native_id,
-            part_index: index,
-            content_part_index: None,
-            pointer: Some(format!("/mapping/{node_id}/message")),
-        }),
-        channel: message
-            .get("channel")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-        recipient: message
-            .get("recipient")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-        parts,
-        coverage: Some(coverage),
-        tool: None,
-    })
-}
 
 fn imported_kind(role: &Role) -> TurnKind {
     if *role == Role::User {
@@ -2194,9 +2012,9 @@ fn imported_kind(role: &Role) -> TurnKind {
     }
 }
 
-fn normalize_chatgpt_exporter(value: &Value) -> Result<NormalizedConversation> {
+fn normalize_chatgpt_exporter(value: &Value) -> Result<Option<NormalizedRecord>> {
     if value["mapping"].is_object() {
-        return normalize_mapping(value);
+        return openai::normalize_mapping(value);
     }
     let object = value.as_object();
     let explicit_messages = object
@@ -2282,7 +2100,7 @@ fn normalize_chatgpt_exporter(value: &Value) -> Result<NormalizedConversation> {
         };
         recognized_message = true;
         let role = record_role(message, role);
-        let (parts, coverage) = message_parts(message);
+        let (parts, coverage) = openai::message_parts(message);
         let text = content::project_text(&parts);
         if text.is_empty() && parts.is_empty() {
             continue;
@@ -2327,21 +2145,22 @@ fn normalize_chatgpt_exporter(value: &Value) -> Result<NormalizedConversation> {
     if !recognized_message && !messages.is_empty() {
         return Ok(None);
     }
-    Ok(Some((
+    Ok(Some(NormalizedRecord {
         id,
         title,
         started_at,
         last_activity_at,
         directory,
         model,
-        None,
+        metadata: None,
         turns,
-        None,
+        artifacts: Vec::new(),
+        graph: None,
         notes,
-    )))
+    }))
 }
 
-fn normalize_perplexity(value: &Value) -> Result<NormalizedConversation> {
+fn normalize_perplexity(value: &Value) -> Result<Option<NormalizedRecord>> {
     let Some(object) = value.as_object() else {
         return Ok(None);
     };
@@ -2409,22 +2228,23 @@ fn normalize_perplexity(value: &Value) -> Result<NormalizedConversation> {
             ));
         }
     }
-    Ok(Some((
-        Some(id.to_owned()),
-        object
+    Ok(Some(NormalizedRecord {
+        id: Some(id.to_owned()),
+        title: object
             .get("context_title")
             .and_then(Value::as_str)
             .filter(|title| !title.is_empty())
             .map(str::to_owned),
         started_at,
         last_activity_at,
-        None,
-        None,
+        directory: None,
+        model: None,
         metadata,
         turns,
-        None,
+        artifacts: Vec::new(),
+        graph: None,
         notes,
-    )))
+    }))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2568,109 +2388,14 @@ fn timestamp_with_note(
     parsed
 }
 
-fn message_parts(message: &Value) -> (Vec<ContentPart>, ContentCoverage) {
-    let content_value = message.get("content").unwrap_or(&Value::Null);
-    if let Some(text) = content_value.as_str() {
-        return (
-            vec![content::text_part(text, "message.content", "text")],
-            ContentCoverage {
-                carrier: ContentCarrier::DirectPart,
-                availability: ContentAvailability::RetainedBody,
-                retained_parts: 1,
-                omitted_parts: 0,
-                omitted_reason: None,
-            },
-        );
-    }
-    let content_type = content_type(message);
-    if let Some(retained) = reasoning_parts(content_value, content_type) {
-        return retained;
-    }
-    let parts_value = content_value
-        .get("parts")
-        .or_else(|| message.get("parts"))
-        .unwrap_or(content_value);
-    if parts_value.is_array() {
-        return content::parts_from_array(parts_value, "message.content.parts");
-    }
-    (
-        vec![ContentPart::Unknown {
-            native_kind: content_type.unwrap_or("unknown").to_owned(),
-            descriptor: content::bounded_shape(message),
-            source_field: "message.content".to_owned(),
-            record_ref: None,
-        }],
-        ContentCoverage {
-            carrier: ContentCarrier::DirectPart,
-            availability: ContentAvailability::Unknown,
-            retained_parts: 1,
-            omitted_parts: 0,
-            omitted_reason: Some("content shape was not recognized".to_owned()),
-        },
-    )
-}
-
 /// OpenAI records reasoning as `thoughts` and `reasoning_recap` messages under
 /// the assistant author, so the content type rather than the author names
 /// the role.
 fn record_role(message: &Value, role: Role) -> Role {
-    match content_type(message) {
+    match openai::content_type(message) {
         Some("thoughts" | "reasoning_recap") => Role::Reasoning,
         _ => role,
     }
-}
-
-/// A message's content type, named on its content object or on the message.
-fn content_type(message: &Value) -> Option<&str> {
-    message["content"]["content_type"]
-        .as_str()
-        .or_else(|| message["content_type"].as_str())
-}
-
-/// Reasoning records hold their text outside `parts`: `thoughts` as a list of
-/// summary and content pairs, `reasoning_recap` as one `content` string.
-fn reasoning_parts(
-    content_value: &Value,
-    content_type: Option<&str>,
-) -> Option<(Vec<ContentPart>, ContentCoverage)> {
-    let native_kind = content_type?;
-    let fields: Vec<(String, &str)> = match native_kind {
-        "thoughts" => content_value["thoughts"]
-            .as_array()?
-            .iter()
-            .enumerate()
-            .flat_map(|(index, thought)| {
-                ["summary", "content"].into_iter().filter_map(move |field| {
-                    thought[field]
-                        .as_str()
-                        .filter(|text| !text.is_empty())
-                        .map(|text| (format!("message.content.thoughts[{index}].{field}"), text))
-                })
-            })
-            .collect(),
-        "reasoning_recap" => vec![(
-            "message.content.content".to_owned(),
-            content_value["content"].as_str()?,
-        )],
-        _ => return None,
-    };
-    if fields.is_empty() {
-        return None;
-    }
-    let parts = fields
-        .iter()
-        .take(content::MAX_CONTENT_PARTS)
-        .map(|(field, text)| content::text_part(*text, field, native_kind))
-        .collect::<Vec<_>>();
-    let omitted_parts = fields.len() - parts.len();
-    let coverage = ContentCoverage {
-        carrier: ContentCarrier::DirectPart,
-        availability: ContentAvailability::RetainedBody,
-        retained_parts: parts.len(),
-        omitted_parts,
-        omitted_reason: (omitted_parts > 0).then(|| "part-count-bound".to_owned()),
-    };
-    Some((parts, coverage))
 }
 
 fn role_from_str(role: Option<&str>) -> Option<Role> {
@@ -2859,6 +2584,27 @@ fn scan_directory(
                     discovery_incomplete,
                     None,
                 )?;
+            } else if matches!(
+                options.format,
+                InputFormat::Auto | InputFormat::ChatgptExporter
+            ) && (exporter::is_markdown_name(&member.name)
+                || exporter::is_html_name(&member.name))
+            {
+                scan_exporter_document_file(
+                    &member.path,
+                    Some(&member.name),
+                    Some(path),
+                    exporter::is_html_name(&member.name),
+                    true,
+                    options,
+                    budget,
+                    occurrences,
+                    diagnostics,
+                    scanned,
+                    scan_truncated,
+                    discovery_incomplete,
+                    collection_gaps,
+                )?;
             }
             if budget.exhausted() {
                 *scan_truncated = true;
@@ -2935,6 +2681,28 @@ fn scan_plain_file(
         path.display(),
         metadata_revision(&metadata)
     ));
+    let path_str = path.to_string_lossy();
+    if matches!(
+        options.format,
+        InputFormat::Auto | InputFormat::ChatgptExporter
+    ) && (exporter::is_markdown_name(&path_str) || exporter::is_html_name(&path_str))
+    {
+        return scan_exporter_document_file(
+            path,
+            None,
+            None,
+            exporter::is_html_name(&path_str),
+            false,
+            options,
+            budget,
+            occurrences,
+            diagnostics,
+            scanned,
+            scan_truncated,
+            discovery_incomplete,
+            collection_gaps,
+        );
+    }
     scan_file(
         path,
         None,
@@ -2948,6 +2716,236 @@ fn scan_plain_file(
         discovery_incomplete,
         collection_gaps,
     )
+}
+
+fn sniff_exporter_prefix<R: Read>(reader: &mut R, budget: &Budget) -> io::Result<Vec<u8>> {
+    let limit = (exporter::EXPORTER_SNIFF_BYTES as u64).min(budget.remaining_decoded());
+    let mut prefix = Vec::with_capacity(limit as usize);
+    let mut chunk = [0u8; 4096];
+    while (prefix.len() as u64) < limit {
+        let want = ((limit - prefix.len() as u64) as usize).min(chunk.len());
+        let read = reader.read(&mut chunk[..want])?;
+        if read == 0 {
+            break;
+        }
+        budget.charge_decoded(read as u64)?;
+        prefix.extend_from_slice(&chunk[..read]);
+    }
+    Ok(prefix)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_exporter_document_bytes(
+    bytes: &[u8],
+    is_html: bool,
+    from_container: bool,
+    locator: &str,
+    member: Option<&str>,
+    container: Option<&Path>,
+    source_length: u64,
+    revision: String,
+    options: &InputOptions,
+    occurrences: &mut Vec<InputOccurrence>,
+    diagnostics: &mut Vec<String>,
+    scanned: &mut usize,
+    gaps: &mut Vec<crate::model::ReadGap>,
+) {
+    let declared = options.format == InputFormat::ChatgptExporter;
+    let parsed = if is_html {
+        exporter::parse_html_document(bytes, declared)
+    } else {
+        exporter::parse_markdown_document(bytes, declared)
+    };
+    let span = ByteSpan {
+        start: 0,
+        end: bytes.len() as u64,
+    };
+    match parsed {
+        exporter::ExporterDocument::NotMatched => {
+            if !from_container {
+                *scanned += 1;
+                let kind = if is_html { "HTML" } else { "Markdown" };
+                diagnostics.push(format!(
+                    "{locator}: {kind} document is not a recognized ChatGPT Exporter export"
+                ));
+                gaps.push(crate::model::ReadGap {
+                    span,
+                    reason: "unsupported-record-shape".to_owned(),
+                });
+            }
+        }
+        exporter::ExporterDocument::Malformed(reason) => {
+            if !from_container || declared {
+                *scanned += 1;
+                diagnostics.push(format!("{locator}: {reason}"));
+                gaps.push(crate::model::ReadGap {
+                    span,
+                    reason: "malformed-record".to_owned(),
+                });
+            }
+        }
+        exporter::ExporterDocument::Parsed(record) => {
+            *scanned += 1;
+            let digest = sha256_hex(bytes);
+            let representation = if is_html {
+                "chatgpt-exporter-html"
+            } else {
+                "chatgpt-exporter-markdown"
+            };
+            record_to_occurrence(
+                *record,
+                InputFormat::ChatgptExporter,
+                "openai",
+                representation,
+                Some("ChatGPT Exporter"),
+                span,
+                &digest,
+                locator,
+                member,
+                container,
+                source_length,
+                revision,
+                options,
+                occurrences,
+                diagnostics,
+                gaps,
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_exporter_document_file(
+    path: &Path,
+    member: Option<&str>,
+    container: Option<&Path>,
+    is_html: bool,
+    from_container: bool,
+    options: &InputOptions,
+    budget: &Budget,
+    occurrences: &mut Vec<InputOccurrence>,
+    diagnostics: &mut Vec<String>,
+    scanned: &mut usize,
+    scan_truncated: &mut bool,
+    discovery_incomplete: &mut bool,
+    collection_gaps: &mut Vec<crate::model::ReadGap>,
+) -> Result<()> {
+    let file = crate::backend::open_regular_file(path)
+        .with_context(|| format!("open input {}", path.display()))?;
+    let metadata = file.metadata()?;
+    let size = metadata.len();
+    let revision = metadata_revision(&metadata);
+    let locator = path.display().to_string();
+    let first_occurrence = occurrences.len();
+    let diagnostic_start = diagnostics.len();
+    let mut gaps = Vec::new();
+    let mut reader = BudgetedSourceReader::new(file, budget);
+
+    if from_container && size > options.record_bytes {
+        let prefix = match sniff_exporter_prefix(&mut reader, budget) {
+            Ok(prefix) => prefix,
+            Err(error) if budget.exhausted() => {
+                *scan_truncated = true;
+                *discovery_incomplete = true;
+                diagnostics.push(format!("{locator}: input scan budget exhausted: {error}"));
+                let gap = crate::model::ReadGap {
+                    span: ByteSpan {
+                        start: 0,
+                        end: size,
+                    },
+                    reason: "input-budget".to_owned(),
+                };
+                if !collection_gaps.contains(&gap) {
+                    collection_gaps.push(gap);
+                }
+                return Ok(());
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let matches_exporter = if is_html {
+            exporter::looks_like_html_prefix(&prefix)
+        } else {
+            exporter::looks_like_markdown_prefix(&prefix)
+        };
+        if !matches_exporter {
+            return Ok(());
+        }
+        diagnostics.push(format!("{locator}: member exceeds --record-bytes"));
+        gaps.push(crate::model::ReadGap {
+            span: ByteSpan {
+                start: 0,
+                end: size,
+            },
+            reason: "record-bytes-bound".to_owned(),
+        });
+        *discovery_incomplete = true;
+        for gap in &gaps {
+            if !collection_gaps.contains(gap) {
+                collection_gaps.push(gap.clone());
+            }
+        }
+        return Ok(());
+    }
+
+    let read = read_member_bytes(
+        &mut reader,
+        &locator,
+        size,
+        options,
+        budget,
+        diagnostics,
+        &mut gaps,
+        options.record_bytes,
+        false,
+    );
+    match read {
+        Ok(Some(bytes)) => {
+            scan_exporter_document_bytes(
+                &bytes,
+                is_html,
+                from_container,
+                &locator,
+                member,
+                container,
+                size,
+                revision,
+                options,
+                occurrences,
+                diagnostics,
+                scanned,
+                &mut gaps,
+            );
+        }
+        Ok(None) => {}
+        Err(error) if budget.exhausted() => {
+            *scan_truncated = true;
+            diagnostics.push(format!("{locator}: input scan budget exhausted: {error}"));
+            gaps.push(crate::model::ReadGap {
+                span: ByteSpan {
+                    start: 0,
+                    end: size,
+                },
+                reason: "input-budget".to_owned(),
+            });
+        }
+        Err(error) => return Err(error),
+    }
+
+    if !gaps.is_empty() {
+        *discovery_incomplete = true;
+    }
+    for gap in &gaps {
+        if !collection_gaps.contains(gap) {
+            collection_gaps.push(gap.clone());
+        }
+    }
+    for occurrence in occurrences.iter_mut().skip(first_occurrence) {
+        occurrence.evidence.gaps.extend(gaps.iter().cloned());
+        occurrence
+            .notes
+            .extend(diagnostics[diagnostic_start..].iter().cloned());
+    }
+    Ok(())
 }
 
 #[cfg(feature = "zip")]
@@ -4151,11 +4149,195 @@ fn scan_raw_zip<R: Read + Seek>(
                 discovery_incomplete,
                 None,
             )?;
+        } else if matches!(
+            options.format,
+            InputFormat::Auto | InputFormat::ChatgptExporter
+        ) && (exporter::is_markdown_name(&member.name)
+            || exporter::is_html_name(&member.name))
+        {
+            scan_zip_exporter_document(
+                path,
+                member,
+                archive,
+                exporter::is_html_name(&member.name),
+                options,
+                budget,
+                occurrences,
+                diagnostics,
+                scanned,
+                scan_truncated,
+                discovery_incomplete,
+                collection_gaps,
+            )?;
         }
         if budget.exhausted() {
             *scan_truncated = true;
             break;
         }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+#[cfg(feature = "zip")]
+fn scan_zip_exporter_document<R: Read + Seek>(
+    path: &Path,
+    member: &ZipMemberMetadata,
+    archive: &mut ZipArchive<BudgetedSourceReader<'_, R>>,
+    is_html: bool,
+    options: &InputOptions,
+    budget: &Budget,
+    occurrences: &mut Vec<InputOccurrence>,
+    diagnostics: &mut Vec<String>,
+    scanned: &mut usize,
+    scan_truncated: &mut bool,
+    discovery_incomplete: &mut bool,
+    collection_gaps: &mut Vec<crate::model::ReadGap>,
+) -> Result<()> {
+    let first_occurrence = occurrences.len();
+    let diagnostic_start = diagnostics.len();
+    let mut gaps = Vec::new();
+    let revision = format!(
+        "zip-member:{}:{}:{}:{}",
+        member.name, member.size, member.compressed_size, member.crc32
+    );
+    let mut member_file = match archive.by_index(member.index) {
+        Ok(member_file) => member_file,
+        Err(error) => {
+            diagnostics.push(format!("{}: unreadable member: {error:#}", member.name));
+            let gap = crate::model::ReadGap {
+                span: ByteSpan {
+                    start: 0,
+                    end: member.size,
+                },
+                reason: format!("{}: unreadable member", member.name),
+            };
+            if !collection_gaps.contains(&gap) {
+                collection_gaps.push(gap);
+            }
+            *discovery_incomplete = true;
+            *scan_truncated = true;
+            return Ok(());
+        }
+    };
+
+    if member.size > options.record_bytes {
+        let prefix = match sniff_exporter_prefix(&mut member_file, budget) {
+            Ok(prefix) => prefix,
+            Err(error) if budget.exhausted() => {
+                *scan_truncated = true;
+                *discovery_incomplete = true;
+                diagnostics.push(format!(
+                    "{}: input byte budget exhausted: {error}",
+                    member.name
+                ));
+                let gap = crate::model::ReadGap {
+                    span: ByteSpan {
+                        start: 0,
+                        end: member.size,
+                    },
+                    reason: "input-budget".to_owned(),
+                };
+                if !collection_gaps.contains(&gap) {
+                    collection_gaps.push(gap);
+                }
+                return Ok(());
+            }
+            Err(_) => return Ok(()),
+        };
+        let matches_exporter = if is_html {
+            exporter::looks_like_html_prefix(&prefix)
+        } else {
+            exporter::looks_like_markdown_prefix(&prefix)
+        };
+        if !matches_exporter {
+            return Ok(());
+        }
+        diagnostics.push(format!("{}: member exceeds --record-bytes", member.name));
+        let gap = crate::model::ReadGap {
+            span: ByteSpan {
+                start: 0,
+                end: member.size,
+            },
+            reason: "record-bytes-bound".to_owned(),
+        };
+        if !collection_gaps.contains(&gap) {
+            collection_gaps.push(gap);
+        }
+        *discovery_incomplete = true;
+        return Ok(());
+    }
+
+    let read = read_member_bytes(
+        &mut member_file,
+        &member.name,
+        member.size,
+        options,
+        budget,
+        diagnostics,
+        &mut gaps,
+        options.record_bytes,
+        true,
+    );
+    match read {
+        Ok(Some(bytes)) => {
+            scan_exporter_document_bytes(
+                &bytes,
+                is_html,
+                true,
+                &path.display().to_string(),
+                Some(&member.name),
+                Some(path),
+                member.size,
+                revision,
+                options,
+                occurrences,
+                diagnostics,
+                scanned,
+                &mut gaps,
+            );
+        }
+        Ok(None) => {}
+        Err(error) if budget.exhausted() => {
+            *scan_truncated = true;
+            diagnostics.push(format!(
+                "{}: input byte budget exhausted: {error}",
+                member.name
+            ));
+            gaps.push(crate::model::ReadGap {
+                span: ByteSpan {
+                    start: 0,
+                    end: member.size,
+                },
+                reason: "input-budget".to_owned(),
+            });
+        }
+        Err(error) => {
+            *scan_truncated = true;
+            diagnostics.push(format!("{}: unreadable member: {error:#}", member.name));
+            gaps.push(crate::model::ReadGap {
+                span: ByteSpan {
+                    start: 0,
+                    end: member.size,
+                },
+                reason: format!("{}: unreadable member", member.name),
+            });
+        }
+    }
+
+    if !gaps.is_empty() {
+        *discovery_incomplete = true;
+    }
+    for gap in &gaps {
+        if !collection_gaps.contains(gap) {
+            collection_gaps.push(gap.clone());
+        }
+    }
+    for occurrence in occurrences.iter_mut().skip(first_occurrence) {
+        occurrence.evidence.gaps.extend(gaps.iter().cloned());
+        occurrence
+            .notes
+            .extend(diagnostics[diagnostic_start..].iter().cloned());
     }
     Ok(())
 }
@@ -4487,7 +4669,7 @@ fn read_associated_report<R: Read>(
     let (body, citations, omitted_citations, citation_traversal_incomplete, descriptor_truncated) =
         report_message
             .map(|message| {
-                let (parts, _) = message_parts(message);
+                let (parts, _) = openai::message_parts(message);
                 let body = parts.iter().any(|part| part.text().is_some()).then(|| {
                     content::bounded_text(&content::project_text(&parts), MAX_ARTIFACT_BODY_CHARS)
                 });

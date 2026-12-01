@@ -1172,3 +1172,386 @@ fn standalone_and_collection_records_export_matching_source_digests() {
         }
     }
 }
+
+fn input_fixture(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../tapes-core/tests/fixtures/input")
+        .join(name)
+}
+
+#[test]
+fn chatgpt_exporter_json_normalizes_all_elements_tools_visuals_and_hidden_turns() {
+    let root = TempRoot::new("chatgpt-exporter-rich-elements");
+    let fixture = input_fixture(
+        "ChatGPT_2026-12-01T10_00_00.000Z_Visual_And_Tool_Elements_fixture-rich-elements.json",
+    );
+
+    let mut show_args = input_args("show", &fixture);
+    show_args.splice(1..1, ["fixture-rich-elements".to_owned()]);
+    let shown = successful_json(run(&show_args));
+    assert_eq!(shown["content"]["unknown"], 0, "{shown}");
+    assert_eq!(shown["content"]["unsupported"], 0, "{shown}");
+
+    let turns = shown["turns"].as_array().unwrap();
+    let hidden = turns
+        .iter()
+        .find(|t| t["native_id"] == "m-hidden-dup")
+        .expect("hidden turn retained on full transcript");
+    assert_eq!(hidden["kind"], "ambient");
+
+    let final_turn = turns
+        .iter()
+        .find(|t| t["native_id"] == "m-final")
+        .expect("visible final assistant turn");
+    assert_eq!(final_turn["kind"], "assistant");
+    assert_eq!(final_turn["model"]["id"], "gpt-6-2-thinking");
+    assert_eq!(final_turn["model"]["variant"], "max");
+    let final_text = final_turn["text"].as_str().unwrap();
+    assert!(
+        final_text.contains("[Orchestration Spec](https://docs.example.test/spec)"),
+        "resolved <Cite> link missing: {final_text}"
+    );
+    assert!(
+        final_text.contains("```svg\n<svg ")
+            && final_text.contains("xmlns=\"http://www.w3.org/2000/svg\"")
+            && final_text.contains("Node 1")
+            && final_text.contains("Node 2")
+            && final_text.contains("Node 3"),
+        "expanded SVG diagram missing: {final_text}"
+    );
+    assert!(
+        final_text.contains("fill-opacity=\".12\"")
+            && final_text.contains("stroke-width=\"1.5\"")
+            && final_text.contains("font-size=\"11\"")
+            && final_text.contains("text-anchor=\"middle\""),
+        "normalized SVG attributes missing: {final_text}"
+    );
+    assert!(
+        final_text.contains("pub fn keep_generics(v: Option<Vec<String>>)"),
+        "fenced Rust generics must remain intact: {final_text}"
+    );
+    assert!(
+        final_text.contains("All calls must stay bounded."),
+        "WritingBlock excerpt missing: {final_text}"
+    );
+    assert!(
+        final_text.contains("Which runtime?"),
+        "ask_user_input projection missing: {final_text}"
+    );
+    assert!(
+        final_text.contains("HQ"),
+        "map_widget projection missing: {final_text}"
+    );
+    for raw_tag in [
+        "{#each",
+        "<Cite",
+        "<box",
+        "<Chart",
+        "<WritingBlock",
+        "<AsyncImage",
+        "\u{e200}",
+    ] {
+        assert!(
+            !final_text.contains(raw_tag),
+            "leftover raw marker {raw_tag:?} in final text"
+        );
+    }
+
+    // Visually hidden duplicate turn does not duplicate its SVG into top-level artifacts.
+    let artifacts = shown["artifacts"].as_array().unwrap();
+    let svg_artifacts: Vec<&Value> = artifacts.iter().filter(|a| a["kind"] == "svg").collect();
+    assert_eq!(svg_artifacts.len(), 1, "{artifacts:?}");
+    let svg_body = svg_artifacts[0]["body"]["text"].as_str().unwrap();
+    assert!(svg_body.contains("Node 3") && !svg_body.contains("{#each"));
+    let art_kinds: Vec<&str> = artifacts
+        .iter()
+        .filter_map(|a| a["kind"].as_str())
+        .collect();
+    for expected in [
+        "openai-attachment",
+        "tether-quote",
+        "computer-state",
+        "openai-canvas",
+        "svg",
+        "chart",
+        "writing-block",
+        "image",
+    ] {
+        assert!(
+            art_kinds.contains(&expected),
+            "expected artifact kind {expected} in {art_kinds:?}"
+        );
+    }
+
+    // --exchange excludes tool calls, reasoning, and visually hidden ambient duplicates.
+    let mut exchange_args = input_args("show", &fixture);
+    exchange_args.splice(
+        1..1,
+        ["fixture-rich-elements".to_owned(), "--exchange".to_owned()],
+    );
+    let exchange = successful_json(run(&exchange_args));
+    let exchange_turns = exchange["turns"].as_array().unwrap();
+    assert_eq!(exchange_turns.len(), 2, "{exchange_turns:?}");
+    assert_eq!(exchange_turns[0]["native_id"], "m-user-1");
+    assert_eq!(exchange_turns[1]["native_id"], "m-final");
+
+    // events pairs tool calls and results with named tools.
+    let mut event_args = input_args("events", &fixture);
+    event_args.splice(1..1, ["fixture-rich-elements".to_owned()]);
+    let events = successful_json(run(&event_args));
+    assert!(
+        events["pairs"]["complete"].as_u64().unwrap() >= 3,
+        "{events}"
+    );
+    let event_names: Vec<&str> = events["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e["name"].as_str())
+        .collect();
+    assert!(event_names.contains(&"web.run"), "{event_names:?}");
+    assert!(event_names.contains(&"python"), "{event_names:?}");
+    assert!(
+        event_names.contains(&"canmore.create_textdoc"),
+        "{event_names:?}"
+    );
+
+    // Bundle + evidence export keeps .context.md clean and names every tool in .trace.md.
+    let bundle = root.path().join("bundle");
+    let exported = run(&[
+        "export".to_owned(),
+        "fixture-rich-elements".to_owned(),
+        "--input".to_owned(),
+        fixture.display().to_string(),
+        "--bundle".to_owned(),
+        bundle.display().to_string(),
+        "--evidence".to_owned(),
+    ]);
+    assert!(
+        exported.status.success(),
+        "{}",
+        String::from_utf8_lossy(&exported.stderr)
+    );
+    let mut context_body = String::new();
+    let mut trace_body = String::new();
+    for entry in fs::read_dir(&bundle).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_string_lossy();
+        if name.ends_with(".context.md") {
+            context_body = fs::read_to_string(&path).unwrap();
+        } else if name.ends_with(".trace.md") {
+            trace_body = fs::read_to_string(&path).unwrap();
+        }
+    }
+    assert!(!context_body.contains("Duplicate hidden tail."));
+    assert!(!context_body.contains("print(2 + 2)"));
+    assert!(context_body.contains("```svg"));
+    assert!(!trace_body.contains("## tool: unnamed"));
+    assert!(trace_body.contains("## tool: web.run"));
+}
+
+#[test]
+fn chatgpt_exporter_markdown_and_html_preserve_identity_evidence_and_ignore_unrelated_docs() {
+    let root = TempRoot::new("chatgpt-exporter-md-html");
+    let md_fixture =
+        input_fixture("ChatGPT_2026-12-01T10_05_00.000Z_Markdown_Export_fixture-md-export.md");
+    let html_fixture =
+        input_fixture("ChatGPT_2026-12-01T10_10_00.000Z_HTML_Export_fixture-html-export.html");
+
+    // Standalone Markdown and HTML reads and verbatim --evidence extensions.
+    for (fixture, id, expected_repr, expected_ext, expected_text) in [
+        (
+            &md_fixture,
+            "fixture-md-export",
+            "chatgpt-exporter-markdown",
+            ".md",
+            "Example header inside a code fence stays part of the assistant turn.",
+        ),
+        (
+            &html_fixture,
+            "fixture-html-export",
+            "chatgpt-exporter-html",
+            ".html",
+            "fn check(x: Option<u32>) -> u32 { x.unwrap_or(0) }",
+        ),
+    ] {
+        let mut show_args = input_args("show", fixture);
+        show_args.splice(1..1, [id.to_owned()]);
+        let shown = successful_json(run(&show_args));
+        assert_eq!(shown["session"]["id"], id);
+        assert_eq!(shown["session"]["source"]["representation"], expected_repr);
+        assert_eq!(shown["session"]["model"]["id"], "gpt-5-6-thinking");
+        let turns = shown["turns"].as_array().unwrap();
+        assert_eq!(turns.len(), 3, "{turns:?}");
+        assert_eq!(turns[0]["kind"], "operator");
+        assert_eq!(turns[1]["kind"], "reasoning");
+        assert_eq!(turns[2]["kind"], "assistant");
+        assert!(
+            turns[2]["text"].as_str().unwrap().contains(expected_text),
+            "{}",
+            turns[2]["text"]
+        );
+
+        let bundle = root.path().join(format!("bundle-{id}"));
+        let exported = run(&[
+            "export".to_owned(),
+            id.to_owned(),
+            "--input".to_owned(),
+            fixture.display().to_string(),
+            "--bundle".to_owned(),
+            bundle.display().to_string(),
+            "--evidence".to_owned(),
+        ]);
+        assert!(
+            exported.status.success(),
+            "{}",
+            String::from_utf8_lossy(&exported.stderr)
+        );
+        let json_path = fs::read_dir(&bundle)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.extension().is_some_and(|ext| ext == "json"))
+            .unwrap();
+        let evidence = json_path.with_extension("evidence");
+        let manifest: Value =
+            serde_json::from_slice(&fs::read(evidence.join("manifest.json")).unwrap()).unwrap();
+        assert_eq!(manifest["gaps"], json!([]));
+        let copied_name = manifest["files"][0]["file"].as_str().unwrap();
+        assert!(copied_name.ends_with(expected_ext), "{copied_name}");
+        assert_eq!(
+            fs::read(evidence.join(copied_name)).unwrap(),
+            fs::read(fixture).unwrap()
+        );
+
+        // Declared --input-format openai never falls back to Markdown or HTML.
+        let refused = run(&with(
+            input_args("list", fixture),
+            &["--input-format", "openai"],
+        ));
+        assert!(!refused.status.success());
+    }
+
+    // Mixed directory: unrelated README.md and OpenAI chat.html are silently ignored under auto.
+    let mixed = root.path().join("mixed");
+    fs::create_dir(&mixed).unwrap();
+    fs::copy(&md_fixture, mixed.join("export.md")).unwrap();
+    fs::copy(&html_fixture, mixed.join("export.html")).unwrap();
+    fs::write(
+        mixed.join("README.md"),
+        "# Project Notes\n\nOrdinary documentation file.\n",
+    )
+    .unwrap();
+    fs::write(
+        mixed.join("chat.html"),
+        "<!DOCTYPE html><html><body><div id=\"root\"></div><script>var jsonData = [];</script></body></html>",
+    )
+    .unwrap();
+    let listed = successful_json(run(&input_args("list", &mixed)));
+    let mut ids = listed_ids(&listed);
+    ids.sort();
+    assert_eq!(ids, ["fixture-html-export", "fixture-md-export"]);
+    assert_eq!(listed["unsearched"], json!([]));
+
+    // Prompt-headings mode parses without leaking synthetic `# Prompt` titles.
+    let prompt_md = root.path().join("prompt-headings.md");
+    fs::write(
+        &prompt_md,
+        "---\ntitle: Prompt Mode\nsource: https://chat.openai.com/share/share-42\nmodel:  (bidi)\n---\n\n# Prompt Mode\n\n# Question one\n\n**You:**\n\nPing\n\n**ChatGPT:**\n\nPong\n\n# Question two\n\n**You:**\n\nDone\n\n**ChatGPT:**\n\nYes\n",
+    )
+    .unwrap();
+    let mut prompt_show = input_args("show", &prompt_md);
+    prompt_show.splice(1..1, ["share-42".to_owned()]);
+    let prompt_shown = successful_json(run(&prompt_show));
+    assert_eq!(prompt_shown["session"]["model"]["id"], "bidi");
+    let prompt_turns = prompt_shown["turns"].as_array().unwrap();
+    assert_eq!(prompt_turns.len(), 4);
+    assert_eq!(prompt_turns[1]["text"], "Pong");
+    assert_eq!(prompt_turns[2]["text"], "Done");
+
+    // Missing `source` URL produces an explicit missing-native-id gap, never a filename ID.
+    let no_id_md = root.path().join("no-source.md");
+    fs::write(
+        &no_id_md,
+        "# No ID\n\n#### You:\n\nHi\n\n#### ChatGPT:\n\nHello\n",
+    )
+    .unwrap();
+    let rejected = run(&input_args("list", &no_id_md));
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("no native conversation id"));
+}
+
+#[cfg(feature = "zip")]
+#[test]
+fn chatgpt_exporter_markdown_and_html_zip_archives_skip_oversized_unrelated_html() {
+    let root = TempRoot::new("chatgpt-exporter-zip-md-html");
+    let md_bytes = fs::read(input_fixture(
+        "ChatGPT_2026-12-01T10_05_00.000Z_Markdown_Export_fixture-md-export.md",
+    ))
+    .unwrap();
+    let html_bytes = fs::read(input_fixture(
+        "ChatGPT_2026-12-01T10_10_00.000Z_HTML_Export_fixture-html-export.html",
+    ))
+    .unwrap();
+    let zip_path = root.path().join("chatgpt-exporter-bundle.zip");
+    {
+        let file = fs::File::create(&zip_path).unwrap();
+        let mut archive = zip::ZipWriter::new(file);
+        let options = zip::write::SimpleFileOptions::default();
+        archive.start_file("export.md", options).unwrap();
+        archive.write_all(&md_bytes).unwrap();
+        archive.start_file("assets/diagram.png", options).unwrap();
+        archive.write_all(b"\x89PNG\r\n\x1a\n").unwrap();
+        archive.start_file("export.html", options).unwrap();
+        archive.write_all(&html_bytes).unwrap();
+        // Oversized official OpenAI chat.html (> 4 KiB record-bytes bound used below).
+        archive.start_file("chat.html", options).unwrap();
+        archive
+            .write_all(
+                format!(
+                    "<!DOCTYPE html><html><body><script>var jsonData = \"{}\";</script></body></html>",
+                    "x".repeat(8192)
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        archive.finish().unwrap();
+    }
+
+    let listed = successful_json(run(&with(
+        input_args("list", &zip_path),
+        &["--record-bytes", "4096"],
+    )));
+    let mut ids = listed_ids(&listed);
+    ids.sort();
+    assert_eq!(ids, ["fixture-html-export", "fixture-md-export"]);
+    assert_eq!(listed["unsearched"], json!([]));
+    assert_eq!(listed["scan_truncated"], false);
+
+    let bundle = root.path().join("bundle");
+    let exported = run(&[
+        "export".to_owned(),
+        "fixture-md-export".to_owned(),
+        "--input".to_owned(),
+        zip_path.display().to_string(),
+        "--bundle".to_owned(),
+        bundle.display().to_string(),
+        "--evidence".to_owned(),
+    ]);
+    assert!(
+        exported.status.success(),
+        "{}",
+        String::from_utf8_lossy(&exported.stderr)
+    );
+    let json_path = fs::read_dir(&bundle)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.extension().is_some_and(|ext| ext == "json"))
+        .unwrap();
+    let evidence = json_path.with_extension("evidence");
+    let manifest: Value =
+        serde_json::from_slice(&fs::read(evidence.join("manifest.json")).unwrap()).unwrap();
+    assert_eq!(manifest["gaps"], json!([]));
+    let copied = manifest["files"][0]["file"].as_str().unwrap();
+    assert!(copied.ends_with(".md"), "{copied}");
+    assert_eq!(fs::read(evidence.join(copied)).unwrap(), md_bytes);
+}

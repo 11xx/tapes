@@ -496,15 +496,26 @@ pub fn parts_from_array(value: &Value, source_field: &str) -> (Vec<ContentPart>,
             | "output_image"
             | "audio"
             | "image_asset_pointer"
-            | "audio_asset_pointer" => Some(artifact_part(part, &field, native_kind, true)),
-            // A real-time voice part wraps its audio pointer; the part itself
-            // carries no reference of its own.
+            | "audio_asset_pointer"
+            | "video_container_asset_pointer" => {
+                Some(artifact_part(part, &field, native_kind, true))
+            }
+            // A real-time voice/video part wraps its audio or video pointer; the
+            // part itself carries no reference of its own.
             "real_time_user_audio_video_asset_pointer" => Some(
                 match part
                     .get("audio_asset_pointer")
                     .filter(|value| value.is_object())
-                {
-                    Some(audio) => artifact_part(audio, &field, native_kind, true),
+                    .or_else(|| {
+                        part.get("video_container_asset_pointer")
+                            .filter(|value| value.is_object())
+                    })
+                    .or_else(|| {
+                        part.get("frames_asset_pointers")
+                            .and_then(Value::as_array)
+                            .and_then(|frames| frames.iter().find(|value| value.is_object()))
+                    }) {
+                    Some(media) => artifact_part(media, &field, native_kind, true),
                     None => unknown_part(part, &field, native_kind),
                 },
             ),
