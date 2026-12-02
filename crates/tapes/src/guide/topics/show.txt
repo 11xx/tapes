@@ -5,7 +5,7 @@ PROBE BEFORE EXPORTING
   tapes show <id> --exchange     Operator and assistant turns only, timestamps and ordinals kept; the name for --only operator,assistant.
   tapes show <id> --only operator --origin person  Operator turns with recorded person origin.
   tapes show <id> --omit tool    Every turn but tool calls and results; --only and --omit take kind labels, and export takes both.
-  tapes show <id> --full         Every turn of a Claude, Codex, Pi, or OpenCode session, streamed past the read bounds; --json streams it too.
+  tapes show <id> --full         Every turn of an Antigravity, Claude, Codex, Pi, or OpenCode session, streamed past the read bounds; --json streams it too.
   tapes events <id> --json       Typed tool calls, results, pairs, and content parts.
   tapes capture <id> --json      The recording's store class and custody state.
   tapes usage <id> --json        Tokens, cost, quota observations, and turn counts.
@@ -123,7 +123,7 @@ PROBE BEFORE EXPORTING
   fails the command.
 
   Every turn carries an `ordinal`, its zero-based place in the session's
-  normalized sequence. On a file-backed session (claude, codex, pi) it is kept
+  normalized sequence. On a file-backed session (antigravity, claude, codex, pi) it is kept
   under any window: `--tail 1` returns the turn with the last ordinal, and the
   window names the range it holds. On an OpenCode API session the read is
   paged, so a window that stopped fetching (`omitted_exact: false`) numbers

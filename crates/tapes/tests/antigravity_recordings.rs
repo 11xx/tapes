@@ -1627,3 +1627,768 @@ fn standalone_antigravity_cli_store_coexists_with_t3_and_respects_env_guard() {
         String::from_utf8_lossy(&dup_cli.stderr)
     );
 }
+
+fn encode_tool_call_step(call_id: &str, tool_name: &str) -> Vec<u8> {
+    let mut call = Vec::new();
+    encode_bytes_field(1, call_id.as_bytes(), &mut call);
+    encode_bytes_field(2, tool_name.as_bytes(), &mut call);
+    let mut metadata = Vec::new();
+    encode_bytes_field(4, &call, &mut metadata);
+    let mut step = Vec::new();
+    encode_bytes_field(5, &metadata, &mut step);
+    step
+}
+
+/// `tapes read` (and `Recording::from_session`) resolves Antigravity recordings
+/// through their corroborated database, pages `transcript_full.jsonl` across
+/// multi-part records, kinds, bounds, pending appends, oversized refusals,
+/// T3 links, standalone CLI stores, and `--native-store antigravity`, while
+/// rejecting symlinks and reporting deleted files on resume as `replaced`.
+#[test]
+fn antigravity_read_pages_positions_kinds_tools_and_stores() {
+    use agent_tapes_core::backend::antigravity::AntigravityBackend;
+    use agent_tapes_core::backend::Backend;
+    use agent_tapes_core::recording::{Kind, Limits, Recording};
+    use std::fs::OpenOptions;
+
+    let Some(f) = Fixture::new() else { return };
+
+    // 1. Filtered `--kind user,assistant` over installed T3 ACP discovery.
+    let filtered: Value = serde_json::from_str(success(&f.run(&[
+        "read",
+        ID,
+        "--head",
+        "--kind",
+        "user,assistant",
+        "--json",
+    ])))
+    .unwrap();
+    assert_eq!(filtered["schema"], "tapes-recording-page/1");
+    assert_eq!(filtered["recording"], ID);
+    assert_eq!(filtered["harness"], "antigravity");
+    assert_eq!(filtered["malformed_records"], 1);
+    let items = filtered["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2, "{filtered}");
+    assert_eq!(items[0]["kind"], "user");
+    assert_eq!(items[0]["role"], "user");
+    assert_eq!(items[0]["text"], "Check the sample workspace.");
+    assert_eq!(items[0]["ts"], "2026-01-01T10:00:00Z");
+    assert_eq!(items[0]["native_id"], "0");
+    assert_eq!(items[0]["message_id"], "0");
+    assert!(items[0].get("parent_id").is_none());
+    assert_eq!(items[1]["kind"], "assistant");
+    assert_eq!(items[1]["role"], "assistant");
+    assert_eq!(items[1]["text"], "The sample printed correctly.");
+    assert_eq!(items[1]["ts"], "2026-01-01T10:00:03Z");
+    assert_eq!(items[1]["native_id"], "3");
+    assert_eq!(items[1]["message_id"], "3");
+    assert_eq!(
+        items[1]["model"],
+        serde_json::json!({"id": "gemini-4-neon", "variant": "high"})
+    );
+
+    // 2. Unfiltered `--head` exposes reasoning, tool calls, generic tool
+    //    results (with normalized step status), and error notices, while
+    //    declining SYSTEM_MESSAGE records.
+    let all: Value =
+        serde_json::from_str(success(&f.run(&["read", ID, "--head", "--json"]))).unwrap();
+    let all_items = all["items"].as_array().unwrap();
+    let kinds: Vec<&str> = all_items
+        .iter()
+        .map(|i| i["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        kinds,
+        vec![
+            "user",
+            "reasoning",
+            "tool-call",
+            "tool-result",
+            "assistant",
+            "tool-result",
+            "notice",
+            "tool-result",
+        ],
+        "{all}"
+    );
+    // Multi-part step 1 shares native_id & message_id and splits model effort.
+    assert_eq!(all_items[1]["text"], "Inspect the example.");
+    assert_eq!(all_items[1]["native_id"], "1");
+    assert_eq!(all_items[1]["message_id"], "1");
+    assert_eq!(all_items[2]["native_id"], "1");
+    assert_eq!(all_items[2]["message_id"], "1");
+    assert_eq!(all_items[2]["tool"]["name"], "run_command");
+    assert_eq!(
+        all_items[2]["tool"]["arguments"]["CommandLine"],
+        "printf sample"
+    );
+    assert!(all_items[2]["tool"].get("status").is_none());
+    assert!(all_items[2].get("call_id").is_none());
+    assert_eq!(
+        all_items[2]["model"],
+        serde_json::json!({"id": "gemini-4-neon", "variant": "high"})
+    );
+    // Generic tool results map DONE/ERROR/RUNNING and keep full content.
+    assert_eq!(all_items[3]["tool"]["status"], "completed");
+    assert!(all_items[3]["tool"]["output"]
+        .as_str()
+        .unwrap()
+        .contains("Command output:\nsample"));
+    assert_eq!(all_items[3]["content"]["status"], "DONE");
+    assert_eq!(all_items[5]["tool"]["status"], "failed");
+    assert_eq!(all_items[6]["kind"], "notice");
+    assert_eq!(all_items[6]["text"], "The sample tool did not finish.");
+    assert_eq!(all_items[6]["native_id"], "4");
+    assert_eq!(all_items[6]["message_id"], "4");
+    assert_eq!(all_items[7]["tool"]["status"], "running");
+    assert!(!all.to_string().contains("system-payload-must-not-appear"));
+
+    // 3. Internal multi-part positions meet across `--before`, `--after`,
+    //    `--from-offset`, and `--bound`.
+    let tail2: Value =
+        serde_json::from_str(success(&f.run(&["read", ID, "--items", "2", "--json"]))).unwrap();
+    assert_eq!(tail2["items"][0]["kind"], "notice");
+    assert_eq!(tail2["items"][1]["kind"], "tool-result");
+    let before2: Value = serde_json::from_str(success(&f.run(&[
+        "read",
+        ID,
+        "--before",
+        tail2["start"].as_str().unwrap(),
+        "--items",
+        "2",
+        "--json",
+    ])))
+    .unwrap();
+    assert_eq!(before2["items"][0]["kind"], "assistant");
+    assert_eq!(before2["items"][1]["kind"], "tool-result");
+    let span: Value = serde_json::from_str(success(&f.run(&[
+        "read",
+        ID,
+        "--from-offset",
+        "0",
+        "--bound",
+        all_items[2]["start"].as_str().unwrap(),
+        "--json",
+    ])))
+    .unwrap();
+    assert_eq!(span["stop"], "bound");
+    assert_eq!(span["end"], all_items[2]["start"]);
+    assert_eq!(span["items"].as_array().unwrap().len(), 2);
+
+    // 4. Oversized refusal carries needed/start/end and allows skipping.
+    let oversized_out = f.run(&["read", ID, "--head", "--bytes", "10", "--json"]);
+    assert!(!oversized_out.status.success());
+    let oversized: Value = serde_json::from_slice(&oversized_out.stdout).unwrap();
+    assert_eq!(oversized["schema"], "tapes-recording-error/1");
+    assert_eq!(oversized["refusal"]["kind"], "oversized");
+    assert!(oversized["refusal"]["needed"].as_u64().unwrap() > 10);
+
+    // 5. T3 thread link rewrites and reads Antigravity recordings.
+    let via_t3: Value = serde_json::from_str(success(&f.run(&[
+        "read",
+        "t3-thread://v1/switch-thread",
+        "--head",
+        "--kind",
+        "assistant",
+        "--json",
+    ])))
+    .unwrap();
+    assert_eq!(via_t3["recording"], ID);
+    assert_eq!(via_t3["items"][0]["text"], "The sample printed correctly.");
+
+    // 6. Library `Recording::from_session` works on Antigravity sessions.
+    let session = AntigravityBackend::new(f.0.path())
+        .locate(ID)
+        .unwrap()
+        .unwrap();
+    let page = Recording::from_session(&session)
+        .unwrap()
+        .head(&Limits::default().with_kinds(vec![Kind::User, Kind::Assistant]))
+        .unwrap();
+    assert_eq!(page.items.len(), 2);
+    assert_eq!(page.items[1].text, "The sample printed correctly.");
+
+    // 7. Pending uncommitted append defers until newline, then publishes once.
+    let transcript_path = f.profile(PROFILE).join(format!(
+        "brain/{ID}/.system_generated/logs/transcript_full.jsonl"
+    ));
+    let uncommitted = r#"{"step_index":7,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-01-01T10:00:07Z","model":"gemini-4-neon-xhigh","content":"Appended after newline."}"#;
+    {
+        let mut file = OpenOptions::new()
+            .append(true)
+            .open(&transcript_path)
+            .unwrap();
+        file.write_all(uncommitted.as_bytes()).unwrap();
+    }
+    let pending: Value = serde_json::from_str(success(&f.run(&[
+        "read",
+        ID,
+        "--after",
+        all["end"].as_str().unwrap(),
+        "--json",
+    ])))
+    .unwrap();
+    assert!(pending["items"].as_array().unwrap().is_empty());
+    assert_eq!(pending["pending_bytes"], uncommitted.len() as u64);
+    assert_eq!(pending["stop"], "pending");
+    {
+        let mut file = OpenOptions::new()
+            .append(true)
+            .open(&transcript_path)
+            .unwrap();
+        file.write_all(b"\n").unwrap();
+    }
+    let committed: Value = serde_json::from_str(success(&f.run(&[
+        "read",
+        ID,
+        "--after",
+        pending["end"].as_str().unwrap(),
+        "--json",
+    ])))
+    .unwrap();
+    assert_eq!(committed["items"][0]["text"], "Appended after newline.");
+    assert_eq!(committed["items"][0]["model"]["variant"], "xhigh");
+
+    // 8. Standalone `antigravity-cli` store works via installed discovery and
+    //    via explicit `--native-store antigravity --native-root` (T3 home,
+    //    direct CLI root, and GEMINI_HOME parent), while `--native-file` refuses.
+    let cli_root = f.0.path().join("home/.gemini/antigravity-cli");
+    let cli_transcript = concat!(
+        r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-02-01T12:00:00Z","content":"CLI user prompt."}"#,
+        "\n",
+        r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-02-01T12:00:01Z","model":"gemini-4-neon-low","content":"CLI assistant reply."}"#,
+        "\n",
+    );
+    write_cli_session(&cli_root, CLI_ID, None, cli_transcript);
+    let cli_installed: Value = serde_json::from_str(success(&f.run(&[
+        "read",
+        CLI_ID,
+        "--head",
+        "--kind",
+        "user,assistant",
+        "--json",
+    ])))
+    .unwrap();
+    assert_eq!(cli_installed["recording"], CLI_ID);
+    assert_eq!(cli_installed["items"][1]["text"], "CLI assistant reply.");
+    for (root, target_id, expected_text) in [
+        (f.0.path(), ID, "The sample printed correctly."),
+        (&cli_root, CLI_ID, "CLI assistant reply."),
+        (
+            &f.0.path().join("home/.gemini"),
+            CLI_ID,
+            "CLI assistant reply.",
+        ),
+    ] {
+        let explicit: Value = serde_json::from_str(success(&f.run(&[
+            "read",
+            target_id,
+            "--native-store",
+            "antigravity",
+            "--native-root",
+            root.to_str().unwrap(),
+            "--head",
+            "--kind",
+            "assistant",
+            "--json",
+        ])))
+        .unwrap();
+        assert_eq!(explicit["items"][0]["text"], expected_text);
+    }
+    let bad_file = f.run(&[
+        "read",
+        CLI_ID,
+        "--native-store",
+        "antigravity",
+        "--native-root",
+        cli_root.to_str().unwrap(),
+        "--native-file",
+        transcript_path.to_str().unwrap(),
+        "--json",
+    ]);
+    assert!(!bad_file.status.success());
+    let bad_file_json: Value = serde_json::from_slice(&bad_file.stdout).unwrap();
+    assert_eq!(bad_file_json["refusal"]["kind"], "invalid-input");
+    assert!(bad_file_json["refusal"]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("--native-file is unsupported for antigravity"));
+
+    // 9. Deleting the transcript after obtaining a position reports `replaced`
+    //    on resume, and a symlinked brain directory refuses as `unavailable`.
+    fs::remove_file(&transcript_path).unwrap();
+    let deleted = f.run(&[
+        "read",
+        ID,
+        "--after",
+        committed["end"].as_str().unwrap(),
+        "--json",
+    ]);
+    assert!(!deleted.status.success());
+    let deleted_json: Value = serde_json::from_slice(&deleted.stdout).unwrap();
+    assert_eq!(deleted_json["refusal"]["kind"], "replaced");
+
+    let brain_dir = cli_root.join("brain");
+    let external_brain = f.0.path().join("external-brain");
+    fs::rename(&brain_dir, &external_brain).unwrap();
+    std::os::unix::fs::symlink(&external_brain, &brain_dir).unwrap();
+    let symlinked = f.run(&["read", CLI_ID, "--json"]);
+    assert!(!symlinked.status.success());
+    let symlinked_json: Value = serde_json::from_slice(&symlinked.stdout).unwrap();
+    assert_eq!(symlinked_json["refusal"]["kind"], "unavailable");
+    assert!(symlinked_json["refusal"]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("not a native directory"));
+}
+
+/// Parallel `invoke_subagent` calls in one turn share the batch's trailing
+/// `spawnStepIndex`. `stats`, `lineage`, `workset`, and projected T3 child
+/// links corroborate every child within the contiguous `step_type = 132` batch
+/// ending at `spawnStepIndex`, while rejecting cross-turn claims and corrupt
+/// spawn anchors.
+#[test]
+fn parallel_detached_subagents_match_within_contiguous_spawn_batch() {
+    let Some(f) = Fixture::new() else { return };
+    let child_a = "a0000000-0000-4000-8000-000000000011";
+    let child_b = "a0000000-0000-4000-8000-000000000012";
+    let child_c = "a0000000-0000-4000-8000-000000000013";
+    let rogue = "a0000000-0000-4000-8000-000000000014";
+    let profile = f.profile(PROFILE);
+    let descriptors = profile.join(format!("brain/{ID}/.system_generated/subagents"));
+    fs::create_dir_all(&descriptors).unwrap();
+
+    // Parent DB has an earlier turn invoke at idx 1, a non-132 planner step at
+    // idx 2, and a 3-way parallel invoke batch at idx 3, 4, 5.
+    let parent_db = profile.join(format!("conversations/{ID}.db"));
+    sqlite(
+        &parent_db,
+        &format!(
+            "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, step_format INTEGER, step_payload BLOB);
+             INSERT INTO steps VALUES (1,132,0,X'{}');
+             INSERT INTO steps VALUES (2,15,0,X'01');
+             INSERT INTO steps VALUES (3,132,0,X'{}');
+             INSERT INTO steps VALUES (4,132,0,X'{}');
+             INSERT INTO steps VALUES (5,132,0,X'{}');",
+            hex_upper(&encode_tool_call_step("call_earlier", "invoke_subagent")),
+            hex_upper(&encode_tool_call_step("call_par_1", "invoke_subagent")),
+            hex_upper(&encode_tool_call_step("call_par_2", "invoke_subagent")),
+            hex_upper(&encode_tool_call_step("call_par_3", "invoke_subagent")),
+        ),
+    );
+
+    let add_child = |cid: &str, call_id: &str, spawn_step: u64| {
+        f.database(PROFILE, cid, cid);
+        let child_sys = profile.join(format!("brain/{cid}/.system_generated"));
+        fs::create_dir_all(child_sys.join("messages")).unwrap();
+        fs::create_dir_all(child_sys.join("logs")).unwrap();
+        fs::write(
+            child_sys.join("logs/transcript_full.jsonl"),
+            include_bytes!("fixtures/antigravity/transcript_full.jsonl"),
+        )
+        .unwrap();
+        fs::write(
+            child_sys.join("messages/launch.json"),
+            format!(
+                r#"{{"sender":"{ID}","sourceMetadata":{{"tool":{{"conversationId":"{ID}","toolCall":{{"id":"{call_id}","name":"invoke_subagent"}}}}}}}}"#
+            ),
+        )
+        .unwrap();
+        fs::write(
+            descriptors.join(format!("{cid}.json")),
+            format!(r#"{{"conversationId":"{cid}","spawnStepIndex":{spawn_step}}}"#),
+        )
+        .unwrap();
+    };
+    // All three parallel children record the batch's trailing index (5).
+    add_child(child_a, "call_par_1", 5);
+    add_child(child_b, "call_par_2", 5);
+    add_child(child_c, "call_par_3", 5);
+
+    // 1. `lineage`, `lineage --full`, `stats`, and `stats --full` all succeed
+    //    and report all three children deterministically.
+    for args in [
+        vec!["lineage", ID, "--harness", "antigravity", "--json"],
+        vec![
+            "lineage",
+            ID,
+            "--harness",
+            "antigravity",
+            "--full",
+            "--json",
+        ],
+    ] {
+        let out: Value = serde_json::from_str(success(&f.run(&args))).unwrap();
+        let ids: Vec<&str> = out["lineage"]["children"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["session_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, vec![child_a, child_b, child_c], "{out}");
+    }
+    for args in [
+        vec![
+            "stats",
+            ID,
+            "--harness",
+            "antigravity",
+            "--offline",
+            "--json",
+        ],
+        vec![
+            "stats",
+            ID,
+            "--harness",
+            "antigravity",
+            "--full",
+            "--offline",
+            "--json",
+        ],
+    ] {
+        let out: Value = serde_json::from_str(success(&f.run(&args))).unwrap();
+        assert_eq!(out["lineage"]["children"], 3, "{out}");
+        assert_eq!(out["lineage"]["resolved"], 3, "{out}");
+    }
+
+    // 2. `workset` includes the parent and all three parallel detached children.
+    let bundle = f.0.path().join("parallel-workset");
+    success(&f.run(&[
+        "workset",
+        ID,
+        "--harness",
+        "antigravity",
+        "--bundle",
+        bundle.to_str().unwrap(),
+    ]));
+    let manifest: Value =
+        serde_json::from_slice(&fs::read(bundle.join("workset.json")).unwrap()).unwrap();
+    assert_eq!(
+        manifest["sources"].as_array().unwrap().len(),
+        4,
+        "{manifest}"
+    );
+
+    // 3. Projected T3 child link for the earliest child (`idx = 3`,
+    //    `spawnStepIndex = 5`) resolves for both `show` and `read`.
+    let state = f.0.path().join("userdata/statev2.sqlite");
+    sqlite(
+        &state,
+        r#"UPDATE orchestration_v2_projection_provider_threads
+           SET provider_instance_id='agy' WHERE provider_thread_id='pt-example-acp';
+           CREATE TABLE orchestration_v2_projection_runs (
+             run_id TEXT PRIMARY KEY, thread_id TEXT, provider_thread_id TEXT, provider_instance_id TEXT
+           );
+           INSERT INTO orchestration_v2_projection_runs VALUES ('run-par','switch-thread','pt-example-acp','agy');
+           CREATE TABLE orchestration_v2_projection_run_attempts (
+             thread_id TEXT, run_id TEXT, root_node_id TEXT, provider_thread_id TEXT, provider_instance_id TEXT
+           );
+           INSERT INTO orchestration_v2_projection_run_attempts VALUES ('switch-thread','run-par','node-par','pt-example-acp','agy');
+           INSERT INTO orchestration_v2_projection_threads
+             (thread_id, project_id, title, default_provider, runtime_mode, interaction_mode, created_at, updated_at, payload_json)
+             VALUES ('projected-par-1','p','Parallel Child 1','antigravity','m','i','2026-01-01','2026-01-10','{}');
+           INSERT INTO orchestration_v2_projection_subagents
+             (subagent_id, thread_id, run_id, parent_node_id, provider, child_thread_id, origin, status, updated_at, payload_json, driver, provider_instance_id)
+             VALUES ('node-par-1','switch-thread','run-par','node-par','antigravity','projected-par-1','provider_native','completed','2026-01-10',
+               '{"nativeTaskRef":{"driver":"antigravity","nativeId":"call_par_1","strength":"strong"}}','antigravity','agy');"#,
+    );
+    let shown_child: Value = serde_json::from_str(success(&f.run(&[
+        "show",
+        "t3-thread://v1/projected-par-1",
+        "--json",
+    ])))
+    .unwrap();
+    assert_eq!(shown_child["session"]["id"], child_a);
+    let read_child: Value = serde_json::from_str(success(&f.run(&[
+        "read",
+        "t3-thread://v1/projected-par-1",
+        "--head",
+        "--kind",
+        "assistant",
+        "--json",
+    ])))
+    .unwrap();
+    assert_eq!(read_child["recording"], child_a);
+
+    // 4. Negative: a child citing `call_earlier` (idx 1, separated from step 5
+    //    by planner step 2) must NOT match across the turn boundary.
+    add_child(rogue, "call_earlier", 5);
+    let cross_turn = f.run(&["stats", ID, "--harness", "antigravity", "--offline"]);
+    assert!(!cross_turn.status.success());
+    assert!(
+        String::from_utf8_lossy(&cross_turn.stderr)
+            .contains("Antigravity child launch does not match the parent database spawn step"),
+        "{}",
+        String::from_utf8_lossy(&cross_turn.stderr)
+    );
+    fs::remove_file(descriptors.join(format!("{rogue}.json"))).unwrap();
+
+    // 5. Negative: corrupting the anchor step `idx = 5` rejects the batch.
+    sqlite(
+        &parent_db,
+        "UPDATE steps SET step_payload=X'00' WHERE idx=5;",
+    );
+    let corrupt_anchor = f.run(&["lineage", ID, "--harness", "antigravity"]);
+    assert!(!corrupt_anchor.status.success());
+
+    // 6. Parallel detached children also work in standalone `antigravity-cli` stores.
+    let cli_root = f.0.path().join("home/.gemini/antigravity-cli");
+    let cli_child_b = "c0000000-0000-4000-8000-000000000003";
+    let transcript = include_str!("fixtures/antigravity/transcript_full.jsonl");
+    let cli_parent_db = write_cli_session(&cli_root, CLI_ID, None, transcript);
+    sqlite(
+        &cli_parent_db,
+        &format!(
+            "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, step_format INTEGER, step_payload BLOB);
+             INSERT INTO steps VALUES (10,132,0,X'{}');
+             INSERT INTO steps VALUES (11,132,0,X'{}');",
+            hex_upper(&encode_tool_call_step("cli_call_1", "invoke_subagent")),
+            hex_upper(&encode_tool_call_step("cli_call_2", "invoke_subagent")),
+        ),
+    );
+    let cli_subs = cli_root.join(format!("brain/{CLI_ID}/.system_generated/subagents"));
+    fs::create_dir_all(&cli_subs).unwrap();
+    for (cid, call_id) in [(CLI_CHILD, "cli_call_1"), (cli_child_b, "cli_call_2")] {
+        write_cli_session(&cli_root, cid, None, transcript);
+        let inbox = cli_root.join(format!("brain/{cid}/.system_generated/messages"));
+        fs::create_dir_all(&inbox).unwrap();
+        fs::write(
+            inbox.join("launch.json"),
+            format!(
+                r#"{{"sender":"{CLI_ID}","sourceMetadata":{{"tool":{{"conversationId":"{CLI_ID}","toolCall":{{"id":"{call_id}","name":"invoke_subagent"}}}}}}}}"#
+            ),
+        )
+        .unwrap();
+        fs::write(
+            cli_subs.join(format!("{cid}.json")),
+            format!(r#"{{"conversationId":"{cid}","spawnStepIndex":11}}"#),
+        )
+        .unwrap();
+    }
+    let cli_stats: Value = serde_json::from_str(success(&f.run(&[
+        "stats",
+        CLI_ID,
+        "--harness",
+        "antigravity",
+        "--offline",
+        "--json",
+    ])))
+    .unwrap();
+    assert_eq!(cli_stats["lineage"]["children"], 2, "{cli_stats}");
+    assert_eq!(cli_stats["lineage"]["resolved"], 2, "{cli_stats}");
+}
+
+/// An Antigravity conversation database with zero rows in `steps` and no
+/// `transcript_full.jsonl` is reported as a named unavailability in `list`
+/// (exit 0) and as an explicit `conversation has no recorded steps` failure
+/// in `show`, `read`, `events`, and `stats`; a step-bearing database missing
+/// `transcript_full.jsonl` reports that distinct fact instead.
+#[test]
+fn zero_step_antigravity_database_reports_named_unavailability() {
+    let Some(f) = Fixture::new() else { return };
+    let empty_id = "a0000000-0000-4000-8000-000000000021";
+    let missing_steps_id = "a0000000-0000-4000-8000-000000000022";
+
+    let empty_db = f.database(PROFILE, empty_id, empty_id);
+    sqlite(
+        &empty_db,
+        "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, step_format INTEGER, step_payload BLOB);",
+    );
+    fs::create_dir_all(f.profile(PROFILE).join(format!("brain/{empty_id}/scratch"))).unwrap();
+
+    let with_steps_db = f.database(PROFILE, missing_steps_id, missing_steps_id);
+    sqlite(
+        &with_steps_db,
+        "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, step_format INTEGER, step_payload BLOB);
+         INSERT INTO steps VALUES (0, 15, 0, X'01');",
+    );
+
+    // `list` exits 0 and explains both absent transcripts cleanly.
+    let listed: Value = serde_json::from_str(success(&f.run(&[
+        "list",
+        "--global",
+        "--harness",
+        "antigravity",
+        "--json",
+    ])))
+    .unwrap();
+    assert_eq!(listed["sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["sessions"][0]["id"], ID);
+    let unreadable: Vec<&str> = listed["unreadable"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        unreadable.iter().any(|msg| msg.contains(empty_id)
+            && msg.contains("Antigravity transcript unavailable")
+            && msg.contains("conversation has no recorded steps")),
+        "{unreadable:?}"
+    );
+    assert!(
+        unreadable.iter().any(|msg| msg.contains(missing_steps_id)
+            && msg.contains("Antigravity transcript unavailable")
+            && msg.contains(
+                "conversation database has recorded steps, but transcript_full.jsonl is absent"
+            )),
+        "{unreadable:?}"
+    );
+
+    // `read --json` returns structured `unavailable` refusal (never
+    // `invalid recording identity header`) for both cases.
+    for (sid, expected_phrase) in [
+        (empty_id, "conversation has no recorded steps"),
+        (
+            missing_steps_id,
+            "conversation database has recorded steps, but transcript_full.jsonl is absent",
+        ),
+    ] {
+        let out = f.run(&["read", sid, "--json"]);
+        assert!(!out.status.success());
+        let err: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(err["schema"], "tapes-recording-error/1");
+        assert_eq!(err["refusal"]["kind"], "unavailable");
+        assert_eq!(err["retryable"], false);
+        let reason = err["refusal"]["reason"].as_str().unwrap();
+        assert!(
+            reason.contains("Antigravity transcript unavailable"),
+            "{err}"
+        );
+        assert!(reason.contains(expected_phrase), "{err}");
+        assert!(
+            !reason.contains("invalid recording identity header"),
+            "{err}"
+        );
+
+        for cmd in [
+            vec!["show", sid, "--harness", "antigravity", "--json"],
+            vec!["events", sid, "--harness", "antigravity", "--json"],
+            vec![
+                "stats",
+                sid,
+                "--harness",
+                "antigravity",
+                "--offline",
+                "--json",
+            ],
+        ] {
+            let res = f.run(&cmd);
+            assert!(!res.status.success(), "{cmd:?}");
+            let stderr = String::from_utf8_lossy(&res.stderr);
+            assert!(
+                stderr.contains("Antigravity transcript unavailable"),
+                "{stderr}"
+            );
+            assert!(stderr.contains(expected_phrase), "{stderr}");
+        }
+    }
+
+    // Standalone `antigravity-cli` zero-step database reports the same fact.
+    let cli_root = f.0.path().join("home/.gemini/antigravity-cli");
+    let cli_empty_id = "c0000000-0000-4000-8000-000000000021";
+    let cli_db = cli_root
+        .join("conversations")
+        .join(format!("{cli_empty_id}.db"));
+    sqlite(
+        &cli_db,
+        &format!(
+            "CREATE TABLE trajectory_meta (trajectory_id TEXT PRIMARY KEY, cascade_id TEXT, trajectory_type INTEGER, source INTEGER);
+             INSERT INTO trajectory_meta VALUES ('d0000000-0000-4000-8000-000000000021','{cli_empty_id}',4,17);
+             CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, step_format INTEGER, step_payload BLOB);"
+        ),
+    );
+    let cli_read = f.run(&["read", cli_empty_id, "--json"]);
+    assert!(!cli_read.status.success());
+    let cli_err: Value = serde_json::from_slice(&cli_read.stdout).unwrap();
+    assert_eq!(cli_err["refusal"]["kind"], "unavailable");
+    assert!(cli_err["refusal"]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("conversation has no recorded steps"));
+}
+
+/// Sibling sweep: `show --full`, `events --full`, `export --full`, `usage --full`,
+/// and `brief` all succeed on Antigravity T3 ACP and standalone CLI recordings.
+#[test]
+fn antigravity_full_commands_and_siblings_succeed_on_acp_and_cli_stores() {
+    let Some(f) = Fixture::new() else { return };
+    let cli_root = f.0.path().join("home/.gemini/antigravity-cli");
+    write_cli_session(
+        &cli_root,
+        CLI_ID,
+        None,
+        include_str!("fixtures/antigravity/transcript_full.jsonl"),
+    );
+
+    for sid in [ID, CLI_ID] {
+        let shown: Value = serde_json::from_str(success(&f.run(&[
+            "show",
+            sid,
+            "--harness",
+            "antigravity",
+            "--full",
+            "--only",
+            "operator,assistant",
+            "--offline",
+            "--json",
+        ])))
+        .unwrap();
+        assert_eq!(shown["truncated"], false);
+        assert_eq!(shown["turns"].as_array().unwrap().len(), 2);
+
+        let events: Value = serde_json::from_str(success(&f.run(&[
+            "events",
+            sid,
+            "--harness",
+            "antigravity",
+            "--full",
+            "--json",
+        ])))
+        .unwrap();
+        assert_eq!(events["truncated"], false);
+        let evs = events["events"].as_array().unwrap();
+        assert!(evs
+            .iter()
+            .any(|e| e["kind"] == "tool-call" && e["name"] == "run_command"));
+        assert!(evs.iter().any(|e| e["kind"] == "tool-result"));
+
+        let usage: Value = serde_json::from_str(success(&f.run(&[
+            "usage",
+            sid,
+            "--harness",
+            "antigravity",
+            "--full",
+            "--offline",
+            "--json",
+        ])))
+        .unwrap();
+        assert_eq!(usage["session"]["id"], sid);
+
+        let brief: Value = serde_json::from_str(success(&f.run(&[
+            "brief",
+            sid,
+            "--harness",
+            "antigravity",
+            "--offline",
+            "--json",
+        ])))
+        .unwrap();
+        assert_eq!(brief["session"]["id"], sid);
+
+        let bundle = f.0.path().join(format!("export-{sid}"));
+        let export_out = f.run(&[
+            "export",
+            sid,
+            "--harness",
+            "antigravity",
+            "--full",
+            "--bundle",
+            bundle.to_str().unwrap(),
+        ]);
+        let exported = success(&export_out);
+        assert!(exported.contains(".context.md"));
+        assert!(exported.contains(".json"));
+        assert!(exported.contains(".trace.md"));
+    }
+}

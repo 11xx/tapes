@@ -113,15 +113,8 @@ impl AntigravityBackend {
         let database = identity
             .locator()
             .context("Antigravity identity has no database locator")?;
-        let acp = database
-            .parent()
-            .and_then(Path::parent)
-            .context("Antigravity database has no profile")?;
-        let path = acp
-            .join("brain")
-            .join(identity.id())
-            .join(".system_generated/logs/transcript_full.jsonl");
-        check_recording_path(&path)?;
+        let path = transcript_path_from_database(database, identity.id())?;
+        check_recording_path_with_database(&path, Some(database))?;
         let recording = read_recording(&path, self.read_bytes)?;
         let opening = recording.opening();
         anyhow::ensure!(
@@ -1047,6 +1040,17 @@ fn percent_decode(input: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
+pub(crate) fn transcript_path_from_database(database: &Path, id: &str) -> Result<PathBuf> {
+    let profile = database
+        .parent()
+        .and_then(Path::parent)
+        .context("Antigravity database has no profile")?;
+    Ok(profile
+        .join("brain")
+        .join(id)
+        .join(".system_generated/logs/transcript_full.jsonl"))
+}
+
 fn recording_path(session: &Session) -> Result<&Path> {
     let path = super::session_file_path(session)
         .context("Antigravity session has no transcript locator")?;
@@ -1054,25 +1058,163 @@ fn recording_path(session: &Session) -> Result<&Path> {
     Ok(path)
 }
 
-fn check_recording_path(path: &Path) -> Result<()> {
-    // Check the brain path through its profile before opening any content.
-    for directory in path.ancestors().skip(1).take(5) {
-        let metadata = std::fs::symlink_metadata(directory)
-            .with_context(|| format!("Antigravity transcript unavailable at {}", path.display()))?;
-        anyhow::ensure!(
-            metadata.is_dir(),
-            "Antigravity transcript directory is not a native directory: {}",
-            directory.display()
-        );
+pub(crate) fn check_recording_path(path: &Path) -> Result<()> {
+    check_recording_path_with_database(path, None)
+}
+
+pub(crate) fn check_recording_path_with_database(
+    path: &Path,
+    database: Option<&Path>,
+) -> Result<()> {
+    // Check outermost-to-innermost so a symlinked ancestor is rejected even
+    // when inner directories beneath it are absent.
+    let mut ancestors: Vec<&Path> = path.ancestors().skip(1).take(5).collect();
+    ancestors.reverse();
+    for directory in ancestors {
+        match std::fs::symlink_metadata(directory) {
+            Ok(metadata) => {
+                anyhow::ensure!(
+                    metadata.is_dir(),
+                    "Antigravity transcript directory is not a native directory: {}",
+                    directory.display()
+                );
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(missing_transcript_error(path, database, error));
+            }
+            Err(error) => {
+                return Err(anyhow::Error::new(error).context(format!(
+                    "Antigravity transcript unavailable at {}",
+                    path.display()
+                )));
+            }
+        }
     }
-    let info = std::fs::symlink_metadata(path)
-        .with_context(|| format!("Antigravity transcript unavailable at {}", path.display()))?;
-    anyhow::ensure!(
-        info.is_file(),
-        "Antigravity transcript is not a regular native file: {}",
+    match std::fs::symlink_metadata(path) {
+        Ok(info) => {
+            anyhow::ensure!(
+                info.is_file(),
+                "Antigravity transcript is not a regular native file: {}",
+                path.display()
+            );
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Err(missing_transcript_error(path, database, error))
+        }
+        Err(error) => Err(anyhow::Error::new(error).context(format!(
+            "Antigravity transcript unavailable at {}",
+            path.display()
+        ))),
+    }
+}
+
+/// Validate that none of the native path components are symlinks or non-regular
+/// files, while allowing `NotFound` so callers resuming an existing position
+/// can report a deleted file as replaced.
+pub(crate) fn check_recording_path_no_symlinks(path: &Path) -> Result<()> {
+    let mut ancestors: Vec<&Path> = path.ancestors().skip(1).take(5).collect();
+    ancestors.reverse();
+    for directory in ancestors {
+        match std::fs::symlink_metadata(directory) {
+            Ok(metadata) => {
+                anyhow::ensure!(
+                    metadata.is_dir(),
+                    "Antigravity transcript directory is not a native directory: {}",
+                    directory.display()
+                );
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => {
+                return Err(anyhow::Error::new(error).context(format!(
+                    "Antigravity transcript unavailable at {}",
+                    path.display()
+                )));
+            }
+        }
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(info) => {
+            anyhow::ensure!(
+                info.is_file(),
+                "Antigravity transcript is not a regular native file: {}",
+                path.display()
+            );
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(anyhow::Error::new(error).context(format!(
+            "Antigravity transcript unavailable at {}",
+            path.display()
+        ))),
+    }
+}
+
+fn missing_transcript_error(
+    path: &Path,
+    database: Option<&Path>,
+    error: std::io::Error,
+) -> anyhow::Error {
+    let derived;
+    let db = match database {
+        Some(db) => Some(db),
+        None => {
+            derived = derive_database_from_transcript_path(path);
+            derived.as_deref()
+        }
+    };
+    if let Some(has_steps) = db.and_then(database_has_steps) {
+        return if has_steps {
+            anyhow::anyhow!(
+                "Antigravity transcript unavailable at {}: conversation database has recorded steps, but transcript_full.jsonl is absent",
+                path.display()
+            )
+        } else {
+            anyhow::anyhow!(
+                "Antigravity transcript unavailable at {}: conversation has no recorded steps",
+                path.display()
+            )
+        };
+    }
+    anyhow::Error::new(error).context(format!(
+        "Antigravity transcript unavailable at {}",
         path.display()
-    );
-    Ok(())
+    ))
+}
+
+fn derive_database_from_transcript_path(path: &Path) -> Option<PathBuf> {
+    // Expected layout: <profile>/brain/<id>/.system_generated/logs/transcript_full.jsonl
+    let profile = path.ancestors().nth(5)?;
+    let id = path.ancestors().nth(3)?.file_name()?.to_str()?;
+    let conversations = profile.join("conversations");
+    if !std::fs::symlink_metadata(&conversations)
+        .ok()
+        .is_some_and(|meta| meta.is_dir())
+    {
+        return None;
+    }
+    let db = conversations.join(format!("{id}.db"));
+    std::fs::symlink_metadata(&db)
+        .ok()
+        .is_some_and(|meta| meta.is_file())
+        .then_some(db)
+}
+
+fn database_has_steps(database: &Path) -> Option<bool> {
+    let rows = query_sqlite(
+        database,
+        "SELECT EXISTS(SELECT 1 FROM steps) AS any_steps",
+        1024,
+    )
+    .ok()?;
+    let [row] = rows.as_slice() else {
+        return None;
+    };
+    match row["any_steps"].as_u64()? {
+        0 => Some(false),
+        1 => Some(true),
+        _ => None,
+    }
 }
 
 fn antigravity_prompt_text(record: &Value) -> Option<String> {
@@ -1081,10 +1223,40 @@ fn antigravity_prompt_text(record: &Value) -> Option<String> {
         .flatten()
 }
 
-fn record_model(record: &Value) -> Option<Model> {
+pub(crate) fn record_model(record: &Value) -> Option<Model> {
     (record["type"] == "PLANNER_RESPONSE")
         .then(|| record_model_field(record))
         .flatten()
+}
+
+pub(crate) fn parse_recording_item_turn(
+    meta: &Value,
+    kind: crate::recording::Kind,
+    content: &Value,
+) -> Option<Turn> {
+    match kind {
+        crate::recording::Kind::User => content
+            .as_str()
+            .filter(|text| !text.is_empty())
+            .map(|text| turn(meta, Role::User, TurnKind::Operator, text.to_owned())),
+        crate::recording::Kind::Assistant => content
+            .as_str()
+            .filter(|text| !text.is_empty())
+            .map(|text| turn(meta, Role::Assistant, TurnKind::Assistant, text.to_owned())),
+        crate::recording::Kind::Reasoning => content
+            .as_str()
+            .filter(|text| !text.is_empty())
+            .map(|text| turn(meta, Role::Reasoning, TurnKind::Reasoning, text.to_owned())),
+        crate::recording::Kind::Notice => {
+            let text = content
+                .as_str()
+                .filter(|text| !text.is_empty())
+                .unwrap_or("Antigravity recorded an error")
+                .to_owned();
+            Some(turn(meta, Role::System, TurnKind::Notice, text))
+        }
+        _ => None,
+    }
 }
 
 /// Split a recognized trailing `-<effort>` suffix from an Antigravity model

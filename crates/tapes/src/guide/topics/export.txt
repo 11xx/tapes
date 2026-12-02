@@ -1,6 +1,6 @@
 EXPORT, THEN INGEST PROGRESSIVELY
   tapes export <id|--latest> [--bundle <dir>]
-  tapes export <id> --full       Every turn of a Claude, Codex, or Pi recording, streamed into the bundle.
+  tapes export <id> --full       Every turn of an Antigravity, Claude, Codex, or Pi recording, streamed into the bundle.
   tapes export --global --since 2026-01-01 --until 2026-01-08
 
   Three files share one timestamped prefix, and stdout is exactly their paths
@@ -20,8 +20,9 @@ EXPORT, THEN INGEST PROGRESSIVELY
      `result` for a bare result, and by `unnamed` otherwise.
 
   A bundle holds what the transcript held, and reads are capped, so a large
-  session exports as a window and says so. --full streams a whole Claude,
-  Codex, or Pi recording into all three files instead; OpenCode refuses it.
+  session exports as a window and says so. --full streams a whole Antigravity,
+  Claude, Codex, or Pi recording into all three files instead; OpenCode refuses
+  it.
   Probe with show first: a whole bundle of a large session is large.
 
   Given the listing flags instead of an id — the scope flags, --harness,

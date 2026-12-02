@@ -26,7 +26,9 @@ LINEAGE
   Codex lineage notes retain candidate header probe failures with their source
   and I/O error; an unreadable header does not establish an absent relationship.
   These notes apply to bounded reads and lineage --full.
-  What each harness records differs: claude names its subagent transcripts and
+  What each harness records differs: antigravity joins parent subagent
+  descriptors to the child's inbox launch call and its contiguous tool-step
+  batch in the parent conversation database, claude names its subagent transcripts and
   the Agent calls that spawned them, codex joins spawn and wait calls to the
   rollout headers naming this session as their parent, opencode reads the
   parent column on either projection, and pi carries a parent reference on the

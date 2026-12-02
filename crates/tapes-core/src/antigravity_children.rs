@@ -1,7 +1,7 @@
 //! Detached Antigravity children are named by a parent descriptor, a native
 //! spawn step and the launch tool metadata in the child's own inbox.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
@@ -13,9 +13,12 @@ use serde_json::Value;
 use crate::t3::query_sqlite;
 
 const MAX_CHILDREN: usize = 64;
+const MAX_SPAWN_BATCH_STEPS: u64 = MAX_CHILDREN as u64;
+const MAX_BATCH_METADATA_BYTES: u64 = 64 * 1024;
 const MAX_INBOX_ENTRIES: usize = 256;
 const MAX_JSON_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_RECORD_BYTES: u64 = 1024 * 1024;
+const INVOKE_SUBAGENT_HEX: &str = "696E766F6B655F7375626167656E74";
 
 pub(crate) struct DetachedChild {
     pub id: String,
@@ -43,6 +46,7 @@ pub(crate) fn detached_children(store: &NativeStore, parent: &str) -> Result<Vec
 
     let mut children = Vec::new();
     let mut tasks = HashSet::new();
+    let mut spawn_cache = HashMap::<u64, Option<SpawnAnchor>>::new();
     let mut json_bytes_left = MAX_JSON_BYTES;
     for (index, entry) in fs::read_dir(&directory)?.enumerate() {
         ensure!(
@@ -70,7 +74,7 @@ pub(crate) fn detached_children(store: &NativeStore, parent: &str) -> Result<Vec
         );
         let task = inbox_task(&brain, parent, child, &mut json_bytes_left)?;
         ensure!(
-            spawn_matches(database, step, &task)?,
+            spawn_matches(database, step, &task, &mut spawn_cache)?,
             "Antigravity child launch does not match the parent database spawn step"
         );
         ensure!(
@@ -83,6 +87,7 @@ pub(crate) fn detached_children(store: &NativeStore, parent: &str) -> Result<Vec
             descriptor,
         });
     }
+    children.sort_by(|a, b| a.id.cmp(&b.id));
     Ok(children)
 }
 
@@ -158,7 +163,75 @@ fn inbox_task(brain: &Path, parent: &str, child: &str, bytes_left: &mut u64) -> 
     task.context("Antigravity child's inbox does not record the parent's launch tool call")
 }
 
-fn spawn_matches(database: &Path, step: u64, task: &str) -> Result<bool> {
+struct SpawnAnchor {
+    /// Tool call ID on `idx == step` itself, when that step is `invoke_subagent`.
+    anchor_task: Option<String>,
+    /// Earliest contiguous `step_type = 132, step_format = 0` step in the turn
+    /// ending at `step`, computed lazily when a sibling in a parallel launch
+    /// batch does not match `idx == step` directly.
+    batch_start: Option<u64>,
+}
+
+fn spawn_matches(
+    database: &Path,
+    step: u64,
+    task: &str,
+    cache: &mut HashMap<u64, Option<SpawnAnchor>>,
+) -> Result<bool> {
+    let Some(anchor) = (match cache.entry(step) {
+        std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut().as_mut(),
+        std::collections::hash_map::Entry::Vacant(entry) => {
+            entry.insert(load_spawn_anchor(database, step)?).as_mut()
+        }
+    }) else {
+        return Ok(false);
+    };
+    if anchor.anchor_task.as_deref() == Some(task) {
+        return Ok(true);
+    }
+    // Parallel `invoke_subagent` calls in one turn share the batch's trailing
+    // `spawnStepIndex`. Walk backwards only through contiguous `step_type = 132`
+    // tool steps in the same turn, bounded by `MAX_SPAWN_BATCH_STEPS`.
+    let batch_start = match anchor.batch_start {
+        Some(start) => start,
+        None => {
+            let start = contiguous_tool_batch_start(database, step)?;
+            anchor.batch_start = Some(start);
+            start
+        }
+    };
+    if batch_start >= step || task.len() > MAX_RECORD_BYTES as usize {
+        return Ok(false);
+    }
+    let task_hex = hex_upper(task.as_bytes());
+    let bound = MAX_RECORD_BYTES * 4 + 512;
+    let rows = query_sqlite(
+        database,
+        &format!(
+            "SELECT hex(step_payload) AS payload FROM steps
+         WHERE idx >= {batch_start} AND idx < {step}
+           AND step_type = 132 AND step_format = 0
+           AND typeof(step_payload) = 'blob' AND length(step_payload) <= {MAX_RECORD_BYTES}
+           AND instr(step_payload, X'{INVOKE_SUBAGENT_HEX}') > 0
+           AND instr(step_payload, X'{task_hex}') > 0
+         LIMIT 2"
+        ),
+        bound,
+    )?;
+    let mut matches = 0usize;
+    for row in &rows {
+        if row["payload"]
+            .as_str()
+            .and_then(decode_hex)
+            .is_some_and(|blob| is_invoke_subagent_task(&blob, task))
+        {
+            matches += 1;
+        }
+    }
+    Ok(matches == 1)
+}
+
+fn load_spawn_anchor(database: &Path, step: u64) -> Result<Option<SpawnAnchor>> {
     // Detached invoke step, using TrajectoryStep.metadata.tool_call.
     let bound = MAX_RECORD_BYTES * 2 + 256;
     let rows = query_sqlite(
@@ -172,26 +245,89 @@ fn spawn_matches(database: &Path, step: u64, task: &str) -> Result<bool> {
         bound,
     )?;
     let [row] = rows.as_slice() else {
-        return Ok(false);
+        return Ok(None);
     };
-    let Some(hex) = row["payload"].as_str() else {
-        return Ok(false);
+    let Some(bytes) = row["payload"].as_str().and_then(decode_hex) else {
+        return Ok(None);
     };
-    let bytes = (0..hex.len())
+    let Some((id, name)) = extract_tool_call(&bytes) else {
+        return Ok(None);
+    };
+    if id.is_empty() || name.is_empty() {
+        return Ok(None);
+    }
+    let anchor_task = (name == b"invoke_subagent")
+        .then(|| std::str::from_utf8(id).ok().map(str::to_owned))
+        .flatten();
+    Ok(Some(SpawnAnchor {
+        anchor_task,
+        batch_start: None,
+    }))
+}
+
+fn contiguous_tool_batch_start(database: &Path, step: u64) -> Result<u64> {
+    let lo = step.saturating_sub(MAX_SPAWN_BATCH_STEPS - 1);
+    let rows = query_sqlite(
+        database,
+        &format!(
+            "SELECT idx, step_type, step_format, typeof(step_payload) AS kind
+         FROM steps
+         WHERE idx <= {step} AND idx >= {lo}
+         ORDER BY idx DESC
+         LIMIT {MAX_SPAWN_BATCH_STEPS}"
+        ),
+        MAX_BATCH_METADATA_BYTES,
+    )?;
+    let mut start = step;
+    let mut expected = Some(step);
+    for row in &rows {
+        let Some(want) = expected else {
+            break;
+        };
+        if row["idx"].as_u64() != Some(want)
+            || row["step_type"].as_u64() != Some(132)
+            || row["step_format"].as_u64() != Some(0)
+            || row["kind"].as_str() != Some("blob")
+        {
+            break;
+        }
+        start = want;
+        expected = want.checked_sub(1);
+    }
+    Ok(start)
+}
+
+fn extract_tool_call(step: &[u8]) -> Option<(&[u8], &[u8])> {
+    let call = length_field(step, 5).and_then(|metadata| length_field(metadata, 4))?;
+    Some((length_field(call, 1)?, length_field(call, 2)?))
+}
+
+fn is_invoke_subagent_task(step: &[u8], task: &str) -> bool {
+    extract_tool_call(step)
+        .is_some_and(|(id, name)| id == task.as_bytes() && name == b"invoke_subagent")
+}
+
+fn decode_hex(hex: &str) -> Option<Vec<u8>> {
+    if !hex.len().is_multiple_of(2) {
+        return None;
+    }
+    (0..hex.len())
         .step_by(2)
         .map(|i| {
             hex.get(i..i + 2)
                 .and_then(|pair| u8::from_str_radix(pair, 16).ok())
         })
-        .collect::<Option<Vec<_>>>();
-    let call = bytes
-        .as_deref()
-        .and_then(|step| length_field(step, 5))
-        .and_then(|metadata| length_field(metadata, 4));
-    Ok(call.is_some_and(|call| {
-        length_field(call, 1) == Some(task.as_bytes())
-            && length_field(call, 2) == Some(b"invoke_subagent")
-    }))
+        .collect()
+}
+
+fn hex_upper(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        out.push(DIGITS[(byte >> 4) as usize] as char);
+        out.push(DIGITS[(byte & 0x0f) as usize] as char);
+    }
+    out
 }
 
 /// Read one singular protobuf bytes field, rejecting malformed or repeated fields.

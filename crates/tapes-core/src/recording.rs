@@ -369,6 +369,7 @@ pub struct Recording {
     pub(crate) id: String,
     pub(crate) harness: String,
     pub(crate) path: Option<PathBuf>,
+    pub(crate) database: Option<PathBuf>,
     pub(crate) store: Option<NativeStore>,
     pub(crate) child: Option<String>,
 }
@@ -388,7 +389,7 @@ impl Recording {
                 }
                 _ => unavailable(error.into()),
             })?;
-        Self::from_native(&native, stores)
+        Self::from_native(&native, stores).map_err(unavailable)
     }
     pub fn from_native(native: &NativeSession, stores: &[NativeStore]) -> Result<Self> {
         let store = stores
@@ -399,17 +400,28 @@ impl Recording {
             native.locator().is_some() || store.is_some(),
             "native recording has no selected store"
         );
+        let (path, database) = if native.harness() == agent_tapes_discovery::Harness::Antigravity {
+            let db = native
+                .locator()
+                .context("Antigravity identity has no database locator")?;
+            let transcript =
+                crate::backend::antigravity::transcript_path_from_database(db, native.id())?;
+            (Some(transcript), Some(db.to_path_buf()))
+        } else {
+            (native.locator().map(Path::to_path_buf), None)
+        };
         Ok(Self {
             id: native.id().to_owned(),
             harness: native.harness().as_str().to_owned(),
-            path: native.locator().map(Path::to_path_buf),
+            path,
+            database,
             store,
             child: None,
         })
     }
     /// Use an already resolved file-backed normalized session without locating it again.
     pub fn from_session(session: &Session) -> Result<Self> {
-        if !matches!(session.harness(), "claude" | "codex" | "pi") {
+        if !matches!(session.harness(), "antigravity" | "claude" | "codex" | "pi") {
             return Err(Refusal::Unsupported {
                 store: session.harness().to_owned(),
             }
@@ -421,6 +433,7 @@ impl Recording {
             id: session.id.clone(),
             harness: session.harness().to_owned(),
             path: Some(path.to_owned()),
+            database: None,
             store: None,
             child: None,
         })
@@ -476,6 +489,12 @@ impl Recording {
         };
         (|| {
             let path = self.path.as_ref().context("recording has no file")?;
+            if self.harness == "antigravity" {
+                crate::backend::antigravity::check_recording_path_with_database(
+                    path,
+                    self.database.as_deref(),
+                )?;
+            }
             let mut window = Window::new(path, self, BLOCK * 2)?;
             if offset > window.metadata.len() {
                 return Err(Refusal::InvalidCoordinate {
@@ -764,14 +783,29 @@ impl Window {
 
 fn file_page(recording: &Recording, direction: Direction<'_>, limits: &Limits) -> Result<Page> {
     let path = recording.path.as_ref().context("recording has no file")?;
+    if recording.harness == "antigravity" {
+        if matches!(direction, Direction::Before(_) | Direction::Forwards(_)) {
+            crate::backend::antigravity::check_recording_path_no_symlinks(path)?;
+        } else {
+            crate::backend::antigravity::check_recording_path_with_database(
+                path,
+                recording.database.as_deref(),
+            )?;
+        }
+    }
     let mut window = Window::new(path, recording, limits.scan_bytes)?;
     let mut parents = Vec::new();
-    // Read only the identity header, not the transcript opening window.
-    let header = read_header(
-        &mut window.file,
-        window.metadata.len(),
-        &mut window.bytes_read,
-    )?;
+    // Antigravity identity is corroborated by its conversation database rather
+    // than a header on line 1; step 0 can be an arbitrarily large user turn.
+    let header = if recording.harness == "antigravity" {
+        None
+    } else {
+        read_header(
+            &mut window.file,
+            window.metadata.len(),
+            &mut window.bytes_read,
+        )?
+    };
     let mut origins = Vec::new();
     if let Some(raw) = header.as_deref() {
         let outer = object(raw)?;
@@ -1198,31 +1232,35 @@ impl Fragment<'_> {
         let content: Arc<Value> = Arc::new(serde_json::from_str(self.content.get())?);
         let meta = metadata(self.envelope)?;
         let message_id = match harness {
-            "claude" if meta["type"] == "user" => meta["uuid"].as_str(),
-            "claude" => meta["message"]["id"].as_str(),
+            "antigravity" => meta["step_index"].as_u64().map(|idx| idx.to_string()),
+            "claude" if meta["type"] == "user" => meta["uuid"].as_str().map(str::to_owned),
+            "claude" => meta["message"]["id"].as_str().map(str::to_owned),
             "codex" if meta["type"] == "response_item" && meta["payload"]["type"] == "message" => {
-                meta["payload"]["id"].as_str()
+                meta["payload"]["id"].as_str().map(str::to_owned)
             }
-            "pi" => meta["id"].as_str(),
+            "pi" => meta["id"].as_str().map(str::to_owned),
             _ => None,
-        }
-        .map(str::to_owned);
+        };
         let mut item = if matches!(self.kind, Kind::ToolCall | Kind::ToolResult) {
             let (tool, call_id) = Tool::native(&content, harness, self.kind);
             let native_id = match harness {
-                "claude" => meta["uuid"].as_str(),
-                "codex" if self.runtime => content["item"]["id"].as_str(),
-                "codex" => content["id"].as_str(),
-                _ => meta["id"].as_str(),
-            }
-            .map(str::to_owned);
+                "antigravity" => meta["step_index"].as_u64().map(|idx| idx.to_string()),
+                "claude" => meta["uuid"].as_str().map(str::to_owned),
+                "codex" if self.runtime => content["item"]["id"].as_str().map(str::to_owned),
+                "codex" => content["id"].as_str().map(str::to_owned),
+                _ => meta["id"].as_str().map(str::to_owned),
+            };
             Item {
                 start,
                 end,
                 kind: self.kind,
                 role: crate::model::Role::Tool,
                 text: String::new(),
-                ts: crate::backend::timestamp(&meta["timestamp"]),
+                ts: if harness == "antigravity" {
+                    crate::backend::timestamp(&meta["created_at"])
+                } else {
+                    crate::backend::timestamp(&meta["timestamp"])
+                },
                 native_id,
                 request_turn_id: meta["payload"]["turn_id"]
                     .as_str()
@@ -1241,6 +1279,13 @@ impl Fragment<'_> {
                 representation: None,
                 content,
             }
+        } else if harness == "antigravity" {
+            let Some(turn) =
+                crate::backend::antigravity::parse_recording_item_turn(&meta, self.kind, &content)
+            else {
+                return Ok(None);
+            };
+            Item::from_turn(start, end, self.kind, turn, content)
         } else {
             let envelope = if self.block {
                 let mut envelope = meta.clone();
@@ -1287,7 +1332,15 @@ fn metadata(raw: &RawValue) -> Result<Value> {
     for (key, value) in object(raw)? {
         if matches!(
             key,
-            "content" | "toolUseResult" | "arguments" | "input" | "output" | "item"
+            "content"
+                | "thinking"
+                | "tool_calls"
+                | "media"
+                | "toolUseResult"
+                | "arguments"
+                | "input"
+                | "output"
+                | "item"
         ) {
             continue;
         }
@@ -1303,6 +1356,9 @@ fn metadata(raw: &RawValue) -> Result<Value> {
     Ok(Value::Object(fields))
 }
 fn recorded_model(meta: &Value, harness: &str) -> Option<crate::model::Model> {
+    if harness == "antigravity" {
+        return crate::backend::antigravity::record_model(meta);
+    }
     let id = meta["message"]["model"].as_str()?;
     if id == "<synthetic>" {
         return None;
@@ -1383,6 +1439,53 @@ fn fragments<'a>(
         runtime,
         message_kind: None,
     };
+    if harness == "antigravity" {
+        let source = string(&outer, "source");
+        let status = string(&outer, "status");
+        let non_empty_str = |key: &str| {
+            outer
+                .get(key)
+                .copied()
+                .filter(|raw| raw.get().starts_with('"') && raw.get() != "\"\"")
+        };
+        let mut result = Vec::new();
+        match (typ.as_str(), source.as_deref()) {
+            ("USER_INPUT", Some("USER_EXPLICIT")) => {
+                if let Some(content) = non_empty_str("content") {
+                    result.push(make(Kind::User, content, false, false));
+                }
+            }
+            ("PLANNER_RESPONSE", Some("MODEL")) => {
+                if let Some(content) = non_empty_str("content") {
+                    result.push(make(Kind::Assistant, content, false, false));
+                }
+                if let Some(thinking) = non_empty_str("thinking") {
+                    result.push(make(Kind::Reasoning, thinking, false, false));
+                }
+                if let Some(calls_raw) =
+                    outer.get("tool_calls").filter(|v| v.get().starts_with('['))
+                {
+                    let calls: Vec<&RawValue> = serde_json::from_str(calls_raw.get())?;
+                    for call in calls {
+                        if let Ok(call_obj) = object(call) {
+                            if string(&call_obj, "name").is_some_and(|name| !name.is_empty()) {
+                                result.push(make(Kind::ToolCall, call, false, false));
+                            }
+                        }
+                    }
+                }
+            }
+            ("GENERIC", Some("MODEL")) if non_empty_str("content").is_some() => {
+                result.push(make(Kind::ToolResult, raw, false, false));
+            }
+            _ => {}
+        }
+        if status.as_deref() == Some("ERROR") && source.as_deref() == Some("MODEL") {
+            let err_content = non_empty_str("error").unwrap_or(raw);
+            result.push(make(Kind::Notice, err_content, false, false));
+        }
+        return Ok(result);
+    }
     if harness == "codex" {
         let Some(payload) = outer.get("payload") else {
             return Ok(Vec::new());
@@ -1576,6 +1679,7 @@ mod tests {
             id: "fixture".to_owned(),
             harness: "opencode".to_owned(),
             path: None,
+            database: None,
             store: Some(NativeStore::opencode_v2("must-not-execute")),
             child: None,
         };

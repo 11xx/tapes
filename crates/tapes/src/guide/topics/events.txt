@@ -147,5 +147,5 @@ TOOL EVENTS
   lifecycle mirrors for messages, reasoning, user messages, and compaction
   are not projected as tools; only the verified `CommandExecution` and
   `FileChange` variants enter this event layer. events --full streams a whole
-  Claude, Codex, or Pi recording twice, pairing past the read bound and
+  Antigravity, Claude, Codex, or Pi recording twice, pairing past the read bound and
   writing each event as it pairs, with the same filters and counts.

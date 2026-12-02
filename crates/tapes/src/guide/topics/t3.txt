@@ -51,8 +51,11 @@ ANTIGRAVITY ACP AND CLI
   conversations/<id>.db (corroborating the UUID in trajectory_meta.cascade_id)
   and brain/<id>/.system_generated/logs/transcript_full.jsonl.
   The short transcript and chunks are alternate projections of that recording.
-  Identity discovery needs the conversation database. Transcript pickup also
-  needs the native JSONL, and fails explicitly if it is unavailable. Multiple
+  Identity discovery needs the conversation database. Transcript pickup and
+  `tapes read` also need the native JSONL, and fail explicitly as unavailable
+  when it is absent, distinguishing zero-step conversations (`conversation has
+  no recorded steps`) from step-bearing databases whose `transcript_full.jsonl`
+  is missing. Multiple
   profile databases or duplicate copies across T3 and CLI stores refuse
   selection.
 
@@ -78,8 +81,10 @@ ANTIGRAVITY ACP AND CLI
   A projected Antigravity child thread can have a task reference in place of
   a native session reference. Its exact launch run must belong to the
   parent's active Antigravity provider instance. For detached launches the
-  parent descriptor names the child and its spawn step. The parent database
-  step and the child's inbox must agree on the launch tool call ID, and both
+  parent descriptor names the child and its `spawnStepIndex`. Parallel
+  subagent launches in one turn share that batch's trailing `spawnStepIndex`,
+  so provenance matches the child's inbox launch tool call ID within the
+  contiguous tool-step batch ending at `spawnStepIndex`, and both
   conversation databases must corroborate their IDs in the same profile.
   Parent worksets include children with that native evidence. Missing or
   conflicting evidence refuses the child link and is reported in the parent

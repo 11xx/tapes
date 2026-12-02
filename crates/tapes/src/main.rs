@@ -1452,8 +1452,8 @@ enum Command {
         /// file. Every turn is shown unless --tail is given; with --json the
         /// same tapes-session object is written turn by turn. Its read evidence
         /// includes a SHA-256 source_prefix_digest of bytes [0, source_length)
-        /// when a native file streaming pin is established. Installed Claude,
-        /// Codex, Pi, and OpenCode sessions; OpenCode pages every message
+        /// when a native file streaming pin is established. Installed Antigravity,
+        /// Claude, Codex, Pi, and OpenCode sessions; OpenCode pages every message
         /// oldest first, and its stable database keeps cutting part text at
         /// 4000 characters (2000 for tool payloads), reported as a source bound,
         /// and a database row it cannot read is a `malformed-record` gap.
@@ -1485,13 +1485,18 @@ enum Command {
     /// file byte offset. --bound stops a file read exactly at its gap with stop
     /// bound. Keep end to follow appends; keep start to load older items.
     /// Claude is record-local; Codex retains runtime mirrors; Pi includes all
-    /// branches. Item identity is start; native_id is a record/entry ID shared
-    /// by its parts. message_id groups native messages. parent_id links Claude/Pi
-    /// entries or OpenCode parent messages; Codex omits it. Complete native
-    /// content is always present. Tool status uses running/completed/failed/
+    /// branches; Antigravity corroborates conversations/<id>.db (T3 ACP or
+    /// standalone CLI, including --native-store antigravity --native-root) and
+    /// pages brain/<id>/.system_generated/logs/transcript_full.jsonl. Item
+    /// identity is start; native_id is a record/entry ID shared by its parts.
+    /// message_id groups native messages (or Antigravity step_index records).
+    /// parent_id links Claude/Pi entries or OpenCode parent messages;
+    /// Antigravity and Codex omit it. Complete native content is always
+    /// present. Tool status uses running/completed/failed/
     /// never-finished/unknown only from a call's own execution-state record
-    /// (OpenCode or Codex runtime). Claude/Pi and Codex response calls omit it;
-    /// results with the same call_id carry outcomes. Abandoned OpenCode tools
+    /// (OpenCode or Codex runtime). Antigravity, Claude/Pi and Codex response
+    /// calls omit it; results carry outcomes (Antigravity generic results map
+    /// DONE/ERROR/RUNNING without a call_id). Abandoned OpenCode tools
     /// have one never-finished call and no result. Title/metadata/caller and search arguments are
     /// normalized fields. OpenCode requires the stable database and rejects
     /// changed parts. Supplied exports and remote reads have no positions.
@@ -1696,7 +1701,7 @@ enum Command {
         /// result rather than the file; with --json the same tapes-events/16
         /// object is written event by event. The recording is read twice, the
         /// second read replaying the first; --tail, --name, --call-id, and
-        /// --program, --tool, and --command select as they do over a bounded read. Installed Claude,
+        /// --program, --tool, and --command select as they do over a bounded read. Installed Antigravity, Claude,
         /// Codex, and Pi sessions; OpenCode refuses, since its messages are
         /// updated in place and a second read may not repeat the first.
         #[arg(long, conflicts_with = "read_bytes")]
@@ -1857,7 +1862,7 @@ enum Command {
         /// replays it to pair and count them, so memory follows the calls
         /// awaiting a result rather than the file. Counters and children are
         /// read from every record, so turn coverage is `session`. A selection
-        /// streams each selected session the same way. Installed Claude,
+        /// streams each selected session the same way. Installed Antigravity, Claude,
         /// Codex, and Pi sessions; OpenCode refuses, since its messages are
         /// updated in place and a second read may not repeat the first.
         #[arg(long, conflicts_with = "read_bytes")]
@@ -1999,7 +2004,7 @@ enum Command {
         /// less those are the recorded total's movement. pi's active-branch coverage stays `read-window` when an unreadable
         /// record cuts the branch or follows its last entry, and its
         /// consumption covers the session with any unreadable record named
-        /// under `incomplete`. Installed Claude, Codex, Pi, and OpenCode
+        /// under `incomplete`. Installed Antigravity, Claude, Codex, Pi, and OpenCode
         /// sessions; a selection refuses it.
         #[arg(long, conflicts_with_all = ["read_bytes", "by"])]
         full: bool,
@@ -2715,7 +2720,7 @@ enum Command {
         /// recording is streamed twice, first writing the JSON turns and then,
         /// replaying the first read, pairing tool events and writing the
         /// Markdown files, so memory follows one record rather than the file.
-        /// Installed Claude, Codex, and Pi recordings; OpenCode refuses it by
+        /// Installed Antigravity, Claude, Codex, and Pi recordings; OpenCode refuses it by
         /// name, as a bulk export records under `failed`.
         #[arg(long, conflicts_with = "read_bytes")]
         full: bool,
@@ -3712,13 +3717,28 @@ fn dispatch(cli: Cli) -> Result<()> {
                     let root = native_root
                         .ok_or_else(|| anyhow!("--native-store requires --native-root"))?;
                     vec![match (name.as_str(), native_file) {
+                        ("antigravity", Some(_)) => {
+                            return Err(anyhow!(
+                                "Antigravity reads a T3 home or antigravity-cli directory containing conversation databases and transcripts; --native-file is unsupported for antigravity"
+                            ));
+                        }
+                        ("antigravity", None) => antigravity_native_store(&root)?,
                         ("claude", Some(file)) => NativeStore::claude_file(file),
                         ("codex", Some(file)) => NativeStore::codex_file(file),
                         ("pi", Some(file)) => NativeStore::pi_file(file),
                         ("claude", None) => NativeStore::claude(root.join("projects")),
                         ("codex", None) => NativeStore::codex(root.join("sessions")),
                         ("pi", None) => NativeStore::pi(root.join("sessions")),
-                        _ => return Err(anyhow!("--native-store must be claude, codex, or pi")),
+                        ("opencode", _) => {
+                            return Err(anyhow!(
+                                "OpenCode uses an API or database, not a configuration root; --native-store opencode is unsupported"
+                            ));
+                        }
+                        _ => {
+                            return Err(anyhow!(
+                                "--native-store must be antigravity, claude, codex, or pi"
+                            ));
+                        }
                     }]
                 } else {
                     recording::native_stores()

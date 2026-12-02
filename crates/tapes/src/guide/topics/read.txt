@@ -9,11 +9,12 @@ PAGE ONE RECORDING
   tapes-recording-page/1 has flat items with start/end, kind, role, text, ts,
   native/request IDs, recorded model/effort and origin, full tool fields and
   native content. Item identity is start; native_id names a record/entry and
-  can be shared by its parts. message_id groups Claude assistant message.id or
-  user UUID, Codex message payload.id (absent on reasoning/tools), Pi entry ID,
-  or OpenCode message ID. parent_id links Claude/Pi tree entries; OpenCode
-  links the containing message to its parent message, usually the user prompt;
-  Codex omits it. Store positions verbatim across
+  can be shared by its parts. message_id groups Antigravity step_index records,
+  Claude assistant message.id or user UUID, Codex message payload.id (absent on
+  reasoning/tools), Pi entry ID, or OpenCode message ID. parent_id links
+  Claude/Pi tree entries; OpenCode links the containing message to its parent
+  message, usually the user prompt; Antigravity and Codex omit it. Store
+  positions verbatim across
   processes. --after starts at the gap; --before ends there. Keep end to follow
   appends, start for older items. A Claude child is a separate --reference
   recording labelled parent::agent, with its parent linked.
@@ -58,6 +59,14 @@ PAGE ONE RECORDING
   this page ended at that frontier; diagnostics apply with other stops too.
   Untouched history is not pinned; a captured copy preserves it through edits.
 
+  Antigravity resolves identity from conversations/<id>.db (T3 ACP or
+  standalone CLI, including --native-store antigravity --native-root) and pages
+  brain/<id>/.system_generated/logs/transcript_full.jsonl without reading line
+  1 as an identity header. Tool calls carry name and args without call_id;
+  generic results carry output and step status (DONE/ERROR/RUNNING mapped to
+  completed/failed/running); ERROR model steps also emit a notice; SYSTEM_MESSAGE
+  and CHECKPOINT records yield no items. A missing transcript refuses as
+  unavailable, naming zero-step conversations explicitly.
   Claude records decode independently. Codex messages page by native content
   part; runtime mirrors remain distinct occurrences labelled runtime. Pi
   exposes its physical tree log, abandoned branches included, with parent_id;

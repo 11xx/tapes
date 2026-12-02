@@ -58,9 +58,9 @@ impl Status {
             return Some(Self::Failed);
         }
         Some(match word {
-            Some("completed" | "success") => Self::Completed,
-            Some("error" | "failed" | "interrupted" | "cancelled") => Self::Failed,
-            Some("running" | "in_progress") => Self::Running,
+            Some("completed" | "success" | "DONE") => Self::Completed,
+            Some("error" | "failed" | "interrupted" | "cancelled" | "ERROR") => Self::Failed,
+            Some("running" | "in_progress" | "RUNNING") => Self::Running,
             Some(_) => Self::Unknown,
             None if kind == Kind::ToolResult => Self::Completed,
             None => return None,
@@ -99,6 +99,20 @@ impl Tool {
                 .find_map(|key| v[*key].as_str().map(str::to_owned))
         };
         let (name, status, call_id, arguments, output) = match harness {
+            "antigravity" if kind == Kind::ToolCall => (
+                string(content, &["name"]),
+                None,
+                None,
+                Payload::field(content, &["/args"]),
+                None,
+            ),
+            "antigravity" => (
+                None,
+                string(content, &["status"]),
+                None,
+                None,
+                Payload::field(content, &["/content"]),
+            ),
             "claude" => (
                 string(content, &["name"]),
                 None,
