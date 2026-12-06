@@ -5,6 +5,7 @@
 //! never extracts an archive, creates an index, opens referenced artifacts, or
 //! falls back to installed stores.
 
+mod cos;
 mod dil;
 mod exporter;
 mod openai;
@@ -64,6 +65,7 @@ pub enum InputFormat {
     Auto,
     Openai,
     ChatgptExporter,
+    Cos,
     Perplexity,
 }
 
@@ -73,8 +75,9 @@ impl InputFormat {
             "auto" => Ok(Self::Auto),
             "openai" => Ok(Self::Openai),
             "chatgpt-exporter" => Ok(Self::ChatgptExporter),
+            "cos" => Ok(Self::Cos),
             "perplexity" => Ok(Self::Perplexity),
-            _ => bail!("input format must be auto, openai, chatgpt-exporter, or perplexity"),
+            _ => bail!("input format must be auto, openai, chatgpt-exporter, cos, or perplexity"),
         }
     }
 
@@ -83,6 +86,7 @@ impl InputFormat {
             Self::Auto => "auto",
             Self::Openai => "openai",
             Self::ChatgptExporter => "chatgpt-exporter",
+            Self::Cos => "cos",
             Self::Perplexity => "perplexity",
         }
     }
@@ -484,6 +488,9 @@ fn input_transcript(occurrence: &InputOccurrence, tail: usize) -> Result<Transcr
 }
 
 fn load_dataset(options: &InputOptions) -> Result<InputDataset> {
+    if options.format == InputFormat::Cos {
+        return cos::load(options);
+    }
     let budget = Budget::new(options);
     let mut occurrences = Vec::new();
     let mut diagnostics = Vec::new();
@@ -1761,6 +1768,7 @@ fn parse_record_spanning(
             "perplexity-conversation-export",
             Some("Perplexity export"),
         ),
+        InputFormat::Cos => unreachable!("COS directories use their own bounded reader"),
         InputFormat::Auto => unreachable!(),
     };
     record_to_occurrence(
@@ -1995,6 +2003,7 @@ fn normalize_value(value: &Value, format: InputFormat) -> Result<Option<Normaliz
     match format {
         InputFormat::Openai => openai::normalize_mapping(value),
         InputFormat::ChatgptExporter => normalize_chatgpt_exporter(value),
+        InputFormat::Cos => bail!("COS is a session directory source, not a JSON export file"),
         InputFormat::Perplexity => normalize_perplexity(value),
         InputFormat::Auto => unreachable!(),
     }

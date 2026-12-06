@@ -1,0 +1,1 @@
+{"kind":"assistant_message","messageId":"msg-a1","providerMessageId":"native-a1","message":{"text":"hello from assistant","chars":20,"truncated":false},"seq":4,"time":1796457601000,"authoredAt":1796457590000,"source":"web","origin":1,"state":"final","final":true,"contentSeq":2}

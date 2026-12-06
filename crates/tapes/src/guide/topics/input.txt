@@ -2,6 +2,8 @@ READ A SUPPLIED EXPORT
   tapes list --input <path> --json
   tapes show <id> --input <path> --input-format openai --json
   tapes list --input <path> --input-format perplexity --json
+  tapes list --input ~/.config/chat-on-steroids/sessions --input-format cos --json
+  tapes show <chatgpt-id> --input ~/.config/chat-on-steroids/sessions --input-format cos --json
   tapes show --occurrence <coordinate> --input <path> --json
   tapes export <id> --input <path> --bundle <dir>
   tapes export <id> --input <path> --bundle <dir> --evidence
@@ -24,6 +26,25 @@ READ A SUPPLIED EXPORT
   exports do not establish a global newest session. A build without `zip`
   keeps plain files and directories available and reports how to enable
   the feature when a ZIP path is supplied.
+
+  CHAT ON STEROIDS LOCAL RECORDINGS
+  `--input-format cos` reads the existing local COS `sessions/` directory,
+  or one `sessions/<cos-session-id>/` directory, without modifying the app.
+  Each COS session is one occurrence of its recorded ChatGPT conversation ID.
+  The native `meta.json` supplies identity and COS session times;
+  `messages/*.json` supplies observed user and assistant messages, with
+  native message IDs, observation sequence, authored timestamps where present,
+  text truncation, and per-file source references and hashes. Native tool_call
+  records and events.jsonl are not yet imported as transcript turns. Native
+  files are read as regular files under the same scan, record, resident and
+  member bounds as supplied exports; malformed or skipped messages report gaps.
+  No network is used. This is *observed* conversation coverage only: ChatGPT
+  history, edits, attachments, tool activity or virtualized turns can be absent,
+  and COS observation order need not reproduce historical order. A gap always
+  marks that uncertainty. COS session timestamps are not original chat times.
+  Multiple COS sessions recording the same conversation retain distinct
+  occurrences; select one with --occurrence. Unlike a single-file export,
+  COS has no single provenance file, so `export --evidence` refuses it.
 
   CHATGPT EXPORTER FORMATS
   `auto` and `--input-format chatgpt-exporter` accept three ChatGPT Exporter

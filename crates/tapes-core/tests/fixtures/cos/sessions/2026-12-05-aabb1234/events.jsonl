@@ -1,0 +1,2 @@
+{"kind":"session_start","conversationId":"11111111-2222-4333-8444-555555555555","time":1796457600000,"seq":1}
+{"kind":"tool_call","call":{"name":"test_tool"},"time":1796457600100,"seq":3}

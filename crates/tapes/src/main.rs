@@ -377,6 +377,7 @@ enum InputFormatArg {
     Auto,
     Openai,
     ChatgptExporter,
+    Cos,
     Perplexity,
 }
 
@@ -386,6 +387,7 @@ impl From<InputFormatArg> for InputFormat {
             InputFormatArg::Auto => Self::Auto,
             InputFormatArg::Openai => Self::Openai,
             InputFormatArg::ChatgptExporter => Self::ChatgptExporter,
+            InputFormatArg::Cos => Self::Cos,
             InputFormatArg::Perplexity => Self::Perplexity,
         }
     }
@@ -4830,6 +4832,11 @@ fn dispatch(cli: Cli) -> Result<()> {
                 return Err(anyhow!(
                     "--evidence copies the bytes of a supplied input; an installed recording's \
                      file is already the evidence"
+                ));
+            }
+            if evidence && matches!(query.input.input_format, InputFormatArg::Cos) {
+                return Err(anyhow!(
+                    "--evidence is unavailable for COS: the observation spans multiple local message files"
                 ));
             }
             if full && query.input.supplied() {
