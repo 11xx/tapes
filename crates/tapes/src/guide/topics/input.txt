@@ -35,7 +35,8 @@ READ A SUPPLIED EXPORT
   `messages/*.json` supplies observed user and assistant messages, with
   native message IDs, observation sequence, authored timestamps where present,
   text truncation, and per-file source references and hashes. Native tool_call
-  records and events.jsonl are not yet imported as transcript turns. Native
+  records, native_image records, and events.jsonl are not yet imported as
+  transcript turns; native_image records emit explicit gaps. Native
   files are read as regular files under the same scan, record, resident and
   member bounds as supplied exports; malformed or skipped messages report gaps.
   No network is used. This is *observed* conversation coverage only: ChatGPT

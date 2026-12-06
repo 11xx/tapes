@@ -436,8 +436,10 @@ struct InputArgs {
     input: Vec<PathBuf>,
     /// Detect the supplied representation structurally, or require the named
     /// representation explicitly (`chatgpt-exporter` accepts JSON, Markdown,
-    /// and HTML exports). Explicit producer labels are marked as declared;
-    /// ambiguous auto-detection leaves producer provenance absent.
+    /// and HTML exports; `cos` reads a local Chat on Steroids `sessions/`
+    /// directory or one session directory). Explicit producer labels are
+    /// marked as declared; ambiguous auto-detection leaves producer provenance
+    /// absent.
     #[arg(long, value_enum, default_value_t = InputFormatArg::Auto)]
     input_format: InputFormatArg,
     /// Record the caller's scope label as declared source metadata.
@@ -2744,7 +2746,7 @@ enum Command {
         /// span, whether the input could hold associated reports at all, and
         /// what could not be copied. Reports come out of the supplied
         /// directory or archive holding the conversation. Supplied inputs
-        /// only.
+        /// only; multi-file COS directories refuse `--evidence`.
         #[arg(long, conflicts_with = "full")]
         evidence: bool,
     },

@@ -438,20 +438,20 @@ fn input_transcript(occurrence: &InputOccurrence, tail: usize) -> Result<Transcr
         .iter()
         .filter(|turn| matches!(turn.kind, TurnKind::Operator | TurnKind::Assistant))
         .count();
-    let empty_reason = if text_count > 0 {
-        None
-    } else if tail == 0 {
-        Some(EmptyTextTailReason::ZeroRequestedTail)
-    } else if occurrence.turns.is_empty() {
-        Some(EmptyTextTailReason::EmptyCompleteProjection)
-    } else {
-        Some(EmptyTextTailReason::NoOperatorAssistantTextInRead)
-    };
     let gap_count = occurrence
         .evidence
         .gaps
         .len()
         .max(occurrence.collection_gaps);
+    let empty_reason = if text_count > 0 {
+        None
+    } else if tail == 0 {
+        Some(EmptyTextTailReason::ZeroRequestedTail)
+    } else if occurrence.turns.is_empty() && gap_count == 0 {
+        Some(EmptyTextTailReason::EmptyCompleteProjection)
+    } else {
+        Some(EmptyTextTailReason::NoOperatorAssistantTextInRead)
+    };
     let truncation = Truncation {
         window: Truncation::window(turns.len(), total, tail),
         source: (gap_count > 0)
@@ -5340,6 +5340,7 @@ mod admission_tests {
                 let mut incomplete = false;
                 #[cfg(feature = "zip")]
                 assert!(is_zip_path(path, &budget).is_err());
+                assert!(cos::refuses_non_regular_file(path, &budget, &options));
                 assert!(scan_file(
                     path,
                     None,

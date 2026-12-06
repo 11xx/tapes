@@ -53,7 +53,7 @@ COUNT AND PRICE
   launch
 
 READ ANOTHER SOURCE
-  --input PATH                   a ChatGPT or Perplexity export
+  --input PATH                   a ChatGPT, COS or Perplexity export/store
   --remote SSH-DESTINATION       another machine's tapes, asked over ssh
   --native-store H --native-root DIR   a copied Antigravity, Claude, Codex or Pi store
   Each names the only source read. None falls back to the installed stores.

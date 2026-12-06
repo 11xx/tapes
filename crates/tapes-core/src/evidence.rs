@@ -154,6 +154,13 @@ enum Source {
 /// manifest file. The directory is written under a `.partial` name and
 /// renamed into place once complete.
 pub fn write(transcript: &Transcript, json: &Path) -> Result<BundleFile> {
+    if transcript.session.source.origin == "cos"
+        || transcript.session.source.representation == "cos-session-directory"
+    {
+        return Err(anyhow!(
+            "--evidence is unavailable for COS: the observation spans multiple local message files"
+        ));
+    }
     let read = transcript
         .read
         .as_ref()
