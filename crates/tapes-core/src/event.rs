@@ -678,6 +678,7 @@ pub fn project_with(transcript: Transcript, tail: usize, options: EventOptions) 
             .truncation
             .window
             .or_else(|| Truncation::window(returned_turns, total_turns, tail)),
+        range: transcript.truncation.range,
         source: transcript.truncation.source,
     };
     let pairs = pair_counts(&records);
@@ -2437,6 +2438,7 @@ mod tests {
             turns,
             Truncation {
                 window: None,
+                range: None,
                 source,
             },
             None,

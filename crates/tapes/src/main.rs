@@ -19,9 +19,9 @@ use agent_tapes_core::measurement::{MeasurementCompleteness, COUNTERS};
 use agent_tapes_core::model::{
     human_bytes, human_speaker, human_timestamp, human_title, speaker, Accounting, AccountingBasis,
     AccountingCoverage, AccountingSelection, CacheWrites, Cost, CostCoverage, DisjointTokens,
-    InputConvention, LiveState, OutputConvention, Projection, Session, SourceBound,
-    SourceDescriptor, TokenConvention, Tokens, Transcript, Truncation, Turn, TurnKind,
-    TurnSelection, SUMMED_CATEGORIES,
+    InputConvention, LiveState, OutputConvention, Projection, ReadEvidence, Session, SourceBound,
+    SourceDescriptor, SourceKind, TokenConvention, Tokens, Transcript, Truncation, Turn, TurnKind,
+    TurnRange, TurnSelection, SUMMED_CATEGORIES,
 };
 use agent_tapes_core::overlap::Disjointness;
 use agent_tapes_core::pricing::{ListPriceEstimate, PriceLookup};
@@ -319,12 +319,106 @@ fn parse_request_range(value: &str) -> std::result::Result<SpanBounds, String> {
     Ok(SpanBounds::Requests { first, last })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TailArg {
+    Count(usize),
+    All,
+}
+
+impl TailArg {
+    fn to_cli_value(self) -> String {
+        match self {
+            Self::Count(count) => count.to_string(),
+            Self::All => "all".to_owned(),
+        }
+    }
+
+    fn count(self) -> Option<usize> {
+        match self {
+            Self::Count(count) => Some(count),
+            Self::All => None,
+        }
+    }
+}
+
+fn parse_tail_arg(value: &str) -> std::result::Result<TailArg, String> {
+    if value.eq_ignore_ascii_case("all") {
+        return Ok(TailArg::All);
+    }
+    value
+        .parse::<usize>()
+        .map(TailArg::Count)
+        .map_err(|_| format!("`{value}` is not a non-negative integer or `all`"))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TurnsRangeArg {
+    first: usize,
+    last: Option<usize>,
+}
+
+impl TurnsRangeArg {
+    fn to_cli_value(self) -> String {
+        match self.last {
+            Some(last) => format!("{}..{last}", self.first),
+            None => format!("{}..", self.first),
+        }
+    }
+}
+
+fn parse_turns_range(value: &str) -> std::result::Result<TurnsRangeArg, String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err("expected a 0-based turn ordinal N or inclusive range FIRST..LAST".to_owned());
+    }
+    if let Some((left, right)) = trimmed.split_once("..") {
+        if left.is_empty() && right.is_empty() {
+            return Err(
+                "range `..` needs at least one bound (for example `0..10`, `5..`, or `..10`)"
+                    .to_owned(),
+            );
+        }
+        let first = if left.is_empty() {
+            0
+        } else {
+            left.parse::<usize>()
+                .map_err(|_| format!("`{left}` is not a 0-based turn ordinal in `{value}`"))?
+        };
+        let last = if right.is_empty() {
+            None
+        } else {
+            let end = right
+                .parse::<usize>()
+                .map_err(|_| format!("`{right}` is not a 0-based turn ordinal in `{value}`"))?;
+            if end < first {
+                return Err(format!("turn range `{value}` ends before it starts"));
+            }
+            Some(end)
+        };
+        return Ok(TurnsRangeArg { first, last });
+    }
+    if let Some((left, right)) = trimmed.split_once('-') {
+        if left.parse::<usize>().is_ok() && right.parse::<usize>().is_ok() {
+            return Err(format!(
+                "use `..` for inclusive turn ranges: `--turns {left}..{right}` (not `{value}`)"
+            ));
+        }
+    }
+    let single = trimmed.parse::<usize>().map_err(|_| {
+        format!("`{value}` is not a 0-based turn ordinal or inclusive range FIRST..LAST")
+    })?;
+    Ok(TurnsRangeArg {
+        first: single,
+        last: Some(single),
+    })
+}
+
 #[derive(Parser)]
 #[command(
     name = "tapes",
     version,
     about = "Read and export coding-agent sessions",
-    after_help = "Run `tapes` with no arguments for the map of what it does, and `tapes guide` for the topics behind it.\n\nA read that fails for a reason that can pass, such as a busy store, exits 75."
+    after_help = "Run `tapes` with no arguments for the map of what it does, and `tapes guide` for the topics behind it.\nPass `tapes <command> --help` for full command contracts, or `tapes guide --search TEXT` to search guide and help.\n\nExit 2 is misuse; exit 75 is a transient failure (such as a busy store)."
 )]
 struct Cli {
     /// Absent prints the map: what tapes owns, the order the commands are
@@ -590,9 +684,9 @@ fn antigravity_native_store(root: &Path) -> Result<agent_tapes_core::NativeStore
 
 fn refuse_full_supplied(input: &InputArgs) -> Result<()> {
     if input.supplied() {
-        return Err(anyhow!(
+        return Err(misuse(
             "--full reads installed recordings; a supplied input is bounded by \
-             --scan-bytes, --decoded-bytes, and --record-bytes"
+             --scan-bytes, --decoded-bytes, and --record-bytes",
         ));
     }
     Ok(())
@@ -604,16 +698,16 @@ fn reject_installed_selection(
     scope: &ScopeArgs,
 ) -> Result<()> {
     if input.native() && harness.is_some_and(|h| Some(h) != input.native_store.as_deref()) {
-        return Err(anyhow!(
-            "--native-store conflicts with --harness naming another harness"
+        return Err(misuse(
+            "--native-store conflicts with --harness naming another harness",
         ));
     }
     if !input.supplied() {
         return Ok(());
     }
     if harness.is_some() || scope.here || scope.project.is_some() || scope.global {
-        return Err(anyhow!(
-            "--input conflicts with installed-store selectors --harness, --here, --project, and --global"
+        return Err(misuse(
+            "--input conflicts with installed-store selectors --harness, --here, --project, and --global",
         ));
     }
     Ok(())
@@ -705,9 +799,9 @@ struct ReadArgs {
 impl ReadArgs {
     fn refuse_supplied(&self, input: &InputArgs) -> Result<()> {
         if self.read_bytes.is_some() && input.supplied() {
-            return Err(anyhow!(
+            return Err(misuse(
                 "--read-bytes bounds installed recordings; a supplied input is bounded by \
-                 --scan-bytes, --decoded-bytes, and --record-bytes"
+                 --scan-bytes, --decoded-bytes, and --record-bytes",
             ));
         }
         Ok(())
@@ -975,13 +1069,13 @@ impl SelectionArgs {
         self.input.validate_collection()?;
         reject_installed_selection(&self.input, self.harness.as_deref(), &self.scope)?;
         if self.input.supplied() && self.latest {
-            return Err(anyhow!(
-                "--latest is not available for caller-supplied inputs; name an id, exact title, or --occurrence"
+            return Err(misuse(
+                "--latest is not available for caller-supplied inputs; name an id, exact title, or --occurrence",
             ));
         }
         if self.input.after_occurrence.is_some() {
-            return Err(anyhow!(
-                "--after-occurrence is only available for collection selections"
+            return Err(misuse(
+                "--after-occurrence is only available for collection selections",
             ));
         }
         Ok(())
@@ -1120,8 +1214,8 @@ impl SessionQueryArgs {
         self.input.validate_collection()?;
         reject_installed_selection(&self.input, self.harness.as_deref(), &self.scope)?;
         if self.input.supplied() && self.latest {
-            return Err(anyhow!(
-                "--latest is not available for caller-supplied inputs; name an id, exact title, or --occurrence"
+            return Err(misuse(
+                "--latest is not available for caller-supplied inputs; name an id, exact title, or --occurrence",
             ));
         }
         if self.input.occurrence.is_some()
@@ -1134,13 +1228,13 @@ impl SessionQueryArgs {
                 || self.sort.is_some()
                 || self.search.is_some())
         {
-            return Err(anyhow!("--occurrence conflicts with collection filters"));
+            return Err(misuse("--occurrence conflicts with collection filters"));
         }
         if self.input.after_occurrence.is_some()
             && (self.session.is_some() || self.title.is_some() || self.latest)
         {
-            return Err(anyhow!(
-                "--after-occurrence is only available for collection selections"
+            return Err(misuse(
+                "--after-occurrence is only available for collection selections",
             ));
         }
         Ok(())
@@ -1253,6 +1347,7 @@ impl SessionQueryArgs {
 #[derive(Subcommand)]
 enum Command {
     /// Read a persisted tool output using its opaque show/events reference.
+    ///
     /// Only native Claude recordings support confined no-follow reads.
     /// JSON uses tapes-artifact/1 with bytes, truncated, sha256, encoding and body.
     Artifact {
@@ -1267,9 +1362,11 @@ enum Command {
         #[command(flatten)]
         input: InputArgs,
     },
-    /// Report one recording's custody as tapes-capture/2. Installed harness
-    /// stores are unpinned; explicit native sources report caller-selected-native-store.
-    /// Selection and export do not assert immutable native bytes.
+    /// Report one recording's custody as tapes-capture/2.
+    ///
+    /// Installed harness stores are unpinned; explicit native sources report
+    /// caller-selected-native-store. Selection and export do not assert immutable
+    /// native bytes.
     Capture {
         #[command(flatten)]
         input: InputArgs,
@@ -1292,7 +1389,9 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// List available sessions. Human output keeps the exact session id in
+    /// List available sessions.
+    ///
+    /// Human output keeps the exact session id in
     /// the ID column and puts any present-tense state in a separate LIVE
     /// column. If agent-status is unavailable, malformed, oversized, or
     /// slower than its 250 ms deadline, LIVE is blank. Native recording probes
@@ -1393,7 +1492,15 @@ enum Command {
         #[arg(long)]
         t3: bool,
     },
-    /// Show one session. The session carries a source descriptor and optional
+    /// Show one session's turns (default: newest 100 within the read bound).
+    ///
+    /// Pass `--turns FIRST..LAST` for an inclusive 0-based turn slice (using
+    /// whole-recording ordinals on installed stores), `--tail N|all` to set or
+    /// lift the turn display window, or `--full` to read every turn (streaming
+    /// whole installed recordings, or lifting the 100-turn display window on
+    /// supplied inputs within `--scan-bytes`/`--decoded-bytes`/`--record-bytes`/`--output-bytes`).
+    ///
+    /// The session carries a source descriptor and optional
     /// activity timestamps. Claude compaction boundaries are notices with typed
     /// context-event measurements and preserved anchors; use --full or history
     /// pages to retrieve retained pre-compaction messages. Claude file attachments
@@ -1441,26 +1548,35 @@ enum Command {
         selection: SelectionArgs,
         #[command(flatten)]
         read: ReadArgs,
-        /// Show only the final number of messages. Under --exchange, --only,
-        /// or --omit it counts kept turns.
-        #[arg(long)]
-        tail: Option<usize>,
+        /// Show only the final N turns, or `all` for every read turn
+        /// [default: 100 unless --full or --turns is given]. Under --exchange,
+        /// --only, or --omit it counts kept turns.
+        #[arg(long, value_name = "N|all", value_parser = parse_tail_arg)]
+        tail: Option<TailArg>,
+        /// Show only turns whose 0-based ordinal lies in the inclusive range
+        /// FIRST..LAST (also accepts N, FIRST.., or ..LAST). Installed stores
+        /// stream from ordinal 0 so turn numbers match `--full` and
+        /// `timeline --full`; supplied inputs slice the read turns before
+        /// kind filtering and `--output-bytes` checks.
+        #[arg(long, value_name = "FIRST..LAST", value_parser = parse_turns_range, conflicts_with = "read_bytes")]
+        turns: Option<TurnsRangeArg>,
         /// Keep only the exchange: operator requests and the agent's visible
         /// text. Shorthand for --only operator,assistant.
         #[arg(long, conflicts_with_all = ["only", "omit"])]
         exchange: bool,
         #[command(flatten)]
         kinds: TurnKindArgs,
-        /// Read the whole recording instead of its bounded tail, writing each
-        /// turn as it is read so memory follows one record rather than the
-        /// file. Every turn is shown unless --tail is given; with --json the
-        /// same tapes-session object is written turn by turn. Its read evidence
-        /// includes a SHA-256 source_prefix_digest of bytes [0, source_length)
-        /// when a native file streaming pin is established. Installed Antigravity,
-        /// Claude, Codex, Pi, and OpenCode sessions; OpenCode pages every message
-        /// oldest first, and its stable database keeps cutting part text at
-        /// 4000 characters (2000 for tool payloads), reported as a source bound,
-        /// and a database row it cannot read is a `malformed-record` gap.
+        /// Read every turn instead of the bounded tail or 100-turn window. On
+        /// installed recordings (Antigravity, Claude, Codex, Pi, OpenCode),
+        /// streams the whole recording turn by turn so memory follows one record
+        /// rather than the file, with a SHA-256 source_prefix_digest pin when
+        /// established; OpenCode pages every message oldest first and its stable
+        /// database keeps cutting part text at 4000 characters (2000 for tool
+        /// payloads), reported as a source bound, and unreadable database rows
+        /// are `malformed-record` gaps. On supplied inputs (`--input`), lifts
+        /// the 100-turn display window while remaining bounded by `--scan-bytes`,
+        /// `--decoded-bytes`, `--record-bytes`, and `--output-bytes`. Every turn
+        /// is shown unless --tail or --turns narrows it.
         #[arg(long, conflicts_with = "read_bytes")]
         full: bool,
         /// Render the session as JSON. The session may include optional
@@ -1483,8 +1599,9 @@ enum Command {
         #[arg(long, value_name = "SSH-DESTINATION", conflicts_with = "input")]
         remote: Option<String>,
     },
-    /// Page typed items from one native recording (tapes-recording-page/1).
-    /// Default: tail. Positions are gaps: --after starts at that gap, --before
+    /// Page typed items from one native recording with cursor positions.
+    ///
+    /// Emits tapes-recording-page/1. Default: tail. Positions are gaps: --after starts at that gap, --before
     /// ends there. --head starts at the beginning; --from-offset uses a committed
     /// file byte offset. --bound stops a file read exactly at its gap with stop
     /// bound. Keep end to follow appends; keep start to load older items.
@@ -1565,9 +1682,16 @@ enum Command {
         kind: Vec<String>,
         #[arg(long)]
         json: bool,
+        #[arg(long, hide = true)]
+        input: Vec<PathBuf>,
+        #[arg(long, hide = true)]
+        input_format: Option<String>,
+        #[arg(long, hide = true)]
+        remote: Option<String>,
     },
-    /// Read one bounded page of older Claude or Codex history as tapes-page/12,
-    /// including absolute record references and read evidence. A page decodes
+    /// Read one bounded page of older Claude or Codex history.
+    ///
+    /// Emits tapes-page/12, including absolute record references and read evidence. A page decodes
     /// only the records inside its byte range, so a turn's kind matches the one
     /// a whole read gives it. Resume with the returned cursor.
     Page {
@@ -1592,8 +1716,9 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Search normalized historical turns within an explicit page budget, retaining coverage gaps.
-    /// JSON uses tapes-history-search/11; matches retain source references, native IDs,
+    /// Search normalized historical turns within an explicit page budget.
+    ///
+    /// Retains coverage gaps. JSON uses tapes-history-search/11; matches retain source references, native IDs,
     /// kinds and timestamps. Page bounds and ordinals are page-local coordinates.
     HistorySearch {
         #[command(flatten)]
@@ -1620,8 +1745,9 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Recover recorded model observations outside the usual source tail as a
-    /// models-only tapes-page/12 projection, with explicit history coverage.
+    /// Recover recorded model observations outside the usual source tail.
+    ///
+    /// Emits a models-only tapes-page/12 projection, with explicit history coverage.
     /// JSON uses tapes-metadata-history/11.
     Metadata {
         #[command(flatten)]
@@ -1645,8 +1771,9 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Read a Claude child's own transcript, accounting and ending as tapes-child/11 under its parent session.
-    /// The transcript's `locations` are the places the child's own recording shows, as show reports them.
+    /// Read a Claude child's own transcript, accounting, and ending.
+    ///
+    /// Emits tapes-child/11 under its parent session. The transcript's `locations` are the places the child's own recording shows, as show reports them.
     Child {
         #[command(flatten)]
         selection: SelectionArgs,
@@ -1667,8 +1794,9 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Project typed tool calls and results from a session or selection. Pairing is exact
-    /// within the bounded read; an unpaired event names which read boundary
+    /// Project typed tool calls and results from a session or selection.
+    ///
+    /// Pairing is exact within the bounded read; an unpaired event names which read boundary
     /// prevented a complete pair. Claude subagent count notes report failed
     /// directory enumeration instead of a count.
     Events {
@@ -1752,9 +1880,9 @@ enum Command {
         #[arg(long)]
         full_arguments: bool,
     },
-    /// Which sessions a recording names as its relatives: the session it was
-    /// spawned from or forked from, and the children its own store records,
-    /// each with the role, model, timestamps, and outcome the harness wrote.
+    /// List the parent, fork origin, and children a recording names.
+    ///
+    /// Reports each relative with the role, model, timestamps, and outcome the harness wrote.
     /// A relationship exists only where a record states it; nothing is
     /// inferred from directories, titles, or timestamps. A reference the
     /// store cannot resolve is kept and marked. A child is referred to, never
@@ -1807,24 +1935,38 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// A payload-free per-turn timeline for one session or a selection.
-    /// Uses the same selection, scope and read bounds as stats.
-    /// Claude subagent count notes report failed enumeration instead of a count.
+    /// Emit a payload-free per-turn timeline (optionally with --sizes).
+    ///
+    /// Uses the same selection, scope and read bounds as stats. On a partial
+    /// bounded read, ordinals count from the start of the read window rather
+    /// than session start; pass `--full` for whole-recording ordinals that
+    /// match `show --turns`. Claude subagent count notes report failed
+    /// enumeration instead of a count.
     Timeline {
         #[command(flatten)]
         query: SessionQueryArgs,
         #[command(flatten)]
         read: ReadArgs,
-        /// Stream every turn of each selected recording instead of its bounded read.
+        /// Stream every turn of each selected installed recording instead of
+        /// its bounded read, or read every turn within supplied input budgets.
         #[arg(long, conflicts_with = "read_bytes")]
         full: bool,
-        /// Emit tapes-timeline/1: sessions containing records with only ordinal,
-        /// kind and ts. Ordinals are the zero-based coordinates printed by show;
-        /// missing timestamps are omitted. Human output is one line per turn.
+        /// Include per-turn text character counts, tool names, and artifact
+        /// kinds alongside ordinal, kind, and timestamp so callers can size
+        /// follow-up `show --turns` slices before loading full payloads.
+        #[arg(long)]
+        sizes: bool,
+        /// Emit tapes-timeline/2: sessions containing records with ordinal,
+        /// kind, and ts (plus optional chars, tool, and artifacts under
+        /// --sizes), along with truncated, truncation, and notes. Missing
+        /// timestamps are omitted. Human output is one line per turn, with `#`
+        /// lines naming partial reads or notes when present.
         #[arg(long)]
         json: bool,
     },
-    /// Count what one session's recording holds: turns by kind beside the
+    /// Count turns, tool durations, clock, tokens, and children.
+    ///
+    /// Counts what one session's recording holds: turns by kind beside the
     /// kinds its harness can record at all, tool calls
     /// by name with their paired durations and error counts, the recorded
     /// clock, the session's own token counters with the share of
@@ -1883,6 +2025,8 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Report token, cost, cache, model, and quota usage.
+    ///
     /// Where quota went. A session named by id or reached with --latest
     /// answers that session as tapes-usage/17: its recorded tokens, cost, and
     /// turn counts, plus whatever else its harness recorded — a context
@@ -2499,8 +2643,9 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// What a continuation of one session needs from its recording, as
-    /// tapes-brief/14: where the work stopped, the working directory and the
+    /// Summarize where a session stopped for continuation.
+    ///
+    /// Emits tapes-brief/14: where the work stopped, the working directory and the
     /// commit it sits on, the calls the read never saw a result for, the
     /// children whose outcome the store does not record, and a bounded tail
     /// of the exchange. It reads the recording alone and judges nothing —
@@ -2525,8 +2670,9 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Freeze one session's working set and plan its lanes, writing
-    /// DIR/workset.json as tapes-workset/1 and one lane file per lane,
+    /// Freeze one session's working set into lane files.
+    ///
+    /// Writes DIR/workset.json as tapes-workset/1 and one lane file per lane,
     /// DIR/lanes/<lane-id>.md. A DIR that already holds workset.json or
     /// lanes/ is refused and left as it is. The root session and the
     /// relatives its own whole-recording lineage resolves (parent,
@@ -2578,9 +2724,9 @@ enum Command {
         )]
         lane_bytes: ByteSize,
     },
-    /// Check a frozen workset against its sources and resolve the workset
-    /// references cited from its lanes, as tapes-locate/1. Each source is
-    /// re-opened the way the workset read it (a Claude child through its
+    /// Check a frozen workset against its sources and resolve cited refs.
+    ///
+    /// Emits tapes-locate/1. Each source is re-opened the way the workset read it (a Claude child through its
     /// root) and replayed pinned to its frozen length, revision and prefix
     /// digest where it has a file, with its content digest recomputed over
     /// the frozen turns, one pass per source serving every reference into
@@ -2615,8 +2761,9 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// What each session of a selection ends on, one bounded record each, as
-    /// tapes-endings/10, including a session's recognized launch mode when one
+    /// Report what each session in a selection ends on.
+    ///
+    /// One bounded record each, as tapes-endings/10, including a session's recognized launch mode when one
     /// was recorded. The selection uses the flags `list` and `export` take,
     /// applied before any transcript is opened; each selected session then
     /// costs one bounded read of its newest turns and one lineage read. Every
@@ -2691,8 +2838,9 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Export sessions as bundles. One session by id or `--latest`, or every
-    /// session a selection holds: the listing flags, including `--launch`,
+    /// Export sessions as .context.md, .json, and .trace.md bundles.
+    ///
+    /// One session by id or `--latest`, or every session a selection holds: the listing flags, including `--launch`,
     /// choose the same set
     /// `list` would return, in the same order, and a `manifest.json` beside
     /// the bundles records that selection and every bundle it produced. Each
@@ -2750,8 +2898,9 @@ enum Command {
         #[arg(long, conflicts_with = "full")]
         evidence: bool,
     },
-    /// Install an integration that records what a harness leaves out of its
-    /// own recordings. `pi` writes tapes' pi extension, which records the
+    /// Install a pi or opencode integration that records launch mode.
+    ///
+    /// `pi` writes tapes' pi extension, which records the
     /// launch mode of every session pi opens afterwards, into
     /// `$PI_CODING_AGENT_DIR/extensions` (default `~/.pi/agent/extensions`).
     /// `opencode` writes a plugin into `$OPENCODE_CONFIG_DIR/plugins`, or
@@ -2761,20 +2910,23 @@ enum Command {
         #[arg(value_enum)]
         harness: IntegrationArg,
     },
-    /// Remove an integration `install` wrote, refusing a file tapes does not
-    /// manage. Sessions already recorded keep their launch entries.
+    /// Remove a tapes-managed pi or opencode integration.
+    ///
+    /// Refuses a file tapes does not manage. Sessions already recorded keep their launch entries.
     Uninstall {
         #[arg(value_enum)]
         harness: IntegrationArg,
     },
-    /// Fetch the vendors' published prices into a dated table, and show the
-    /// price tables. tapes ships no prices.
+    /// Fetch published vendor price tables and inspect configured tables.
+    ///
+    /// tapes ships no prices.
     Prices {
         #[command(subcommand)]
         command: prices::PricesCommand,
     },
-    /// Print the guide's topic index, or one topic. Bare `tapes` prints the
-    /// map that names the topics. Reads no session and no store.
+    /// Print the guide's topic index, one topic, or search guide and help.
+    ///
+    /// Bare `tapes` prints the map that names the topics. Reads no session and no store.
     Guide {
         /// The topic to print. Without one, the index of topics.
         #[arg(value_parser = clap::builder::PossibleValuesParser::new(guide::topic_names()), conflicts_with_all = ["all", "search"])]
@@ -2812,6 +2964,10 @@ fn main() -> Result<()> {
     let matches = Cli::command().long_version(long_version).get_matches();
     let result = dispatch(Cli::from_arg_matches(&matches)?);
     if let Err(error) = &result {
+        if error.downcast_ref::<MisuseError>().is_some() {
+            eprintln!("Error: {error}");
+            std::process::exit(MISUSE_EXIT);
+        }
         if agent_tapes_core::transient::is_transient(error) {
             eprintln!("Error: {error:?}");
             std::process::exit(TRANSIENT_EXIT);
@@ -2823,6 +2979,24 @@ fn main() -> Result<()> {
 /// The exit status of a read that failed for a reason that can pass,
 /// sysexits' EX_TEMPFAIL.
 const TRANSIENT_EXIT: i32 = 75;
+/// The exit status for CLI invocation misuse (incompatible flags, unsupported
+/// flag/source combinations, or invalid range syntax).
+const MISUSE_EXIT: i32 = 2;
+
+#[derive(Debug)]
+struct MisuseError(String);
+
+impl std::fmt::Display for MisuseError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for MisuseError {}
+
+fn misuse(message: impl Into<String>) -> anyhow::Error {
+    anyhow::Error::new(MisuseError(message.into()))
+}
 
 fn render_locate(report: &agent_tapes_core::locate::Locate) -> String {
     use agent_tapes_core::projection::single_line;
@@ -2880,8 +3054,11 @@ fn print_json<T: Serialize>(value: &T, input: &InputArgs) -> Result<()> {
     let body = serde_json::to_string(value)?;
     if input.supplied() && body.len() as u64 > input.output_bytes.get() {
         return Err(anyhow!(
-            "serialized output exceeds --output-bytes limit of {} bytes",
-            input.output_bytes.get()
+            "serialized output ({} bytes) exceeds --output-bytes limit of {} bytes \
+             (narrow with --tail N, --turns FIRST..LAST, --turn-chars N, or raise --output-bytes up to {})",
+            body.len(),
+            input.output_bytes.get(),
+            human_bytes(agent_tapes_core::input::MAX_OUTPUT_BYTES)
         ));
     }
     println!("{body}");
@@ -3532,6 +3709,7 @@ fn dispatch(cli: Cli) -> Result<()> {
             selection,
             read,
             tail,
+            turns: turn_range,
             exchange,
             kinds,
             full,
@@ -3553,16 +3731,17 @@ fn dispatch(cli: Cli) -> Result<()> {
                 kinds.selection()
             };
             if remote.is_some() && selection.input.native() {
-                return Err(anyhow!("--native-store conflicts with --remote"));
+                return Err(misuse("--native-store conflicts with --remote"));
             }
             if remote.is_some() && prices.prices.is_some() {
-                return Err(anyhow!(
-                    "--prices prices a local read; a replica's answer under --remote is not priced"
+                return Err(misuse(
+                    "--prices prices a local read; a replica's answer under --remote is not priced",
                 ));
             }
             if let Some(destination) = remote.as_deref() {
-                let args =
-                    remote_show_args(&selection, &read, tail, exchange, &kinds, full, turn_chars);
+                let args = remote_show_args(
+                    &selection, &read, tail, turn_range, exchange, &kinds, full, turn_chars,
+                );
                 let mut transcript = remote_show(destination, &args)?;
                 transcript.session.source.replica = Some(destination.to_owned());
                 if json {
@@ -3580,16 +3759,13 @@ fn dispatch(cli: Cli) -> Result<()> {
                 |backends| selection.latest_warnings(backends),
             )?;
             print_selection_warnings(&latest_warnings);
-            if full {
-                if selection.input.supplied() {
-                    return Err(anyhow!(
-                        "--full reads installed recordings; a supplied input is bounded by \
-                         --scan-bytes, --decoded-bytes, and --record-bytes"
-                    ));
-                }
+            let explicit_tail = tail.and_then(TailArg::count);
+            let tail_is_all = matches!(tail, Some(TailArg::All));
+            if !selection.input.supplied() && (full || turn_range.is_some()) {
                 return show_full(
                     &selection,
-                    tail,
+                    explicit_tail,
+                    turn_range,
                     turns,
                     json,
                     by_latest,
@@ -3597,39 +3773,70 @@ fn dispatch(cli: Cli) -> Result<()> {
                     prices.table()?,
                 );
             }
-            // A selection is cut from every turn the read reached, so its
-            // window counts kept turns rather than turns of every kind.
-            let read_tail = if turns.is_some() {
-                Some(usize::MAX)
-            } else {
-                tail
+            let effective_tail = match tail {
+                Some(TailArg::Count(count)) => Some(count),
+                Some(TailArg::All) => None,
+                None if full || turn_range.is_some() => None,
+                None => Some(100),
             };
-            let transcript = if selection.input.supplied() {
+            let mut transcript = if selection.input.supplied() {
                 let backends = selection.input.backends()?;
-                agent_tapes_core::show_with_backends(
+                // Supplied inputs read every parsed turn before slicing,
+                // kind-filtering, and checking `--output-bytes`, so narrow
+                // `--turns`/`--exchange`/`--turn-chars` requests succeed even
+                // when the full unfiltered session exceeds `--output-bytes`.
+                let read_tail = if turn_range.is_some() || turns.is_some() || full || tail_is_all {
+                    usize::MAX
+                } else {
+                    effective_tail.unwrap_or(usize::MAX)
+                };
+                agent_tapes_core::show_unbudgeted_with_backends(
                     &backends,
                     selection.selection(),
-                    read_tail.unwrap_or(100),
+                    read_tail,
                 )?
             } else {
+                // A selection or `--tail all` takes every turn the bounded read
+                // reached so kind filtering counts kept turns rather than raw turns.
+                let read_tail = if turns.is_some() || tail_is_all {
+                    usize::MAX
+                } else {
+                    effective_tail.unwrap_or(usize::MAX)
+                };
                 let mut transcript = agent_tapes_core::show_with_backends(
                     installed_backends
                         .as_deref()
                         .expect("installed backends are present for an installed selection"),
                     selection.selection(),
-                    read_tail.unwrap_or(100),
+                    read_tail,
                 )?;
                 liveness::annotate(std::slice::from_mut(&mut transcript.session));
                 transcript
             };
+            if let Some(range) = turn_range {
+                transcript.slice_ordinals(range.first, range.last);
+            }
             let mut transcript = match turns {
-                Some((kept, _)) => transcript.project(kept, tail.unwrap_or(100)),
-                None => transcript,
+                Some((kept, _)) => transcript.project(kept, effective_tail.unwrap_or(usize::MAX)),
+                None => {
+                    if turn_range.is_some() {
+                        if let Some(bound) = effective_tail {
+                            transcript.apply_tail(bound);
+                        }
+                    }
+                    transcript
+                }
             };
             if let Some(limit) = turn_chars {
                 for turn in &mut transcript.turns {
                     turn.cap_text(limit);
                 }
+            }
+            if selection.input.supplied() {
+                agent_tapes_core::input::check_output_bytes(
+                    &transcript,
+                    selection.input.output_bytes.get(),
+                )?;
             }
             if let Some(table) = prices.table()? {
                 transcript.session.price(&table);
@@ -3657,12 +3864,28 @@ fn dispatch(cli: Cli) -> Result<()> {
             read_bytes,
             kind,
             json,
+            input,
+            input_format,
+            remote,
         } => {
             use agent_tapes_core::recording::{
                 self, Direction, Limits, NativeCoordinate, Position, Recording,
             };
             use agent_tapes_core::NativeStore;
             let result = (|| -> Result<recording::Page> {
+                if !input.is_empty() || input_format.is_some() {
+                    return Err(misuse(
+                        "`tapes read` pages installed native recordings with file/database cursors and does not accept --input. \
+                         For supplied inputs (including --input-format cos), use `tapes timeline <id> --input PATH --sizes` \
+                         and `tapes show <id> --input PATH --turns FIRST..LAST` (or `--tail all`).",
+                    ));
+                }
+                if remote.is_some() {
+                    return Err(misuse(
+                        "`tapes read` pages local native recordings and does not accept --remote. \
+                         Use `tapes show <id> --remote HOST` or `tapes list --remote HOST`.",
+                    ));
+                }
                 if [
                     head,
                     before.is_some(),
@@ -3674,7 +3897,9 @@ fn dispatch(cli: Cli) -> Result<()> {
                 .count()
                     > 1
                 {
-                    return Err(anyhow!("--head conflicts with --before, --after and --from-offset; select one direction"));
+                    return Err(misuse(
+                        "--head conflicts with --before, --after and --from-offset; select one direction",
+                    ));
                 }
                 let before = before.as_deref().map(Position::parse).transpose()?;
                 let after = after.as_deref().map(Position::parse).transpose()?;
@@ -3829,8 +4054,9 @@ fn dispatch(cli: Cli) -> Result<()> {
         } => {
             selection.validate_input()?;
             if selection.input.supplied() {
-                return Err(anyhow!(
-                    "--input is not supported by page; supplied exports have no installed history cursor"
+                return Err(misuse(
+                    "--input is not supported by page; supplied exports have no installed history cursor. \
+                     Use `tapes timeline <id> --input PATH --sizes` and `tapes show <id> --input PATH --turns FIRST..LAST` (or `--tail all`).",
                 ));
             }
             let cursor = agent_tapes_core::history::walk_cursor(pin, cursor.as_deref())?;
@@ -3880,8 +4106,9 @@ fn dispatch(cli: Cli) -> Result<()> {
         } => {
             selection.validate_input()?;
             if selection.input.supplied() {
-                return Err(anyhow!(
-                    "--input is not supported by history-search; supplied exports have no installed history cursor"
+                return Err(misuse(
+                    "--input is not supported by history-search; supplied exports have no installed history cursor. \
+                     Use `tapes list --input PATH --search TEXT` or `tapes show <id> --input PATH --turns FIRST..LAST`.",
                 ));
             }
             let cursor = agent_tapes_core::history::walk_cursor(pin, cursor.as_deref())?;
@@ -3938,8 +4165,9 @@ fn dispatch(cli: Cli) -> Result<()> {
         } => {
             selection.validate_input()?;
             if selection.input.supplied() {
-                return Err(anyhow!(
-                    "--input is not supported by metadata; supplied exports have no installed history cursor"
+                return Err(misuse(
+                    "--input is not supported by metadata; supplied exports have no installed history cursor. \
+                     Use `tapes show <id> --input PATH --json` to inspect recorded metadata.",
                 ));
             }
             let cursor = agent_tapes_core::history::walk_cursor(pin, cursor.as_deref())?;
@@ -4167,13 +4395,11 @@ fn dispatch(cli: Cli) -> Result<()> {
             query,
             read,
             full,
+            sizes,
             json,
         } => {
             query.validate_input()?;
             read.refuse_supplied(&query.input)?;
-            if full {
-                refuse_full_supplied(&query.input)?;
-            }
             let backends = if query.input.supplied() || full {
                 query.input.backends()?
             } else {
@@ -4184,20 +4410,32 @@ fn dispatch(cli: Cli) -> Result<()> {
             let mut sink = TimelineOutput {
                 out: std::io::stdout().lock(),
                 json,
+                sizes,
                 first_session: true,
                 first_record: true,
+                current_session: None,
             };
             if json {
                 use std::io::Write;
-                write!(sink.out, "{{\"schema\":\"tapes-timeline/1\",\"sessions\":[")?;
+                write!(
+                    sink.out,
+                    "{{\"schema\":\"{}\",\"sessions\":[",
+                    agent_tapes_core::timeline::SCHEMA
+                )?;
             }
             if let Some(one) = query.single() {
-                agent_tapes_core::timeline::single(&backends, one, full, &mut sink)?;
+                agent_tapes_core::timeline::single(&backends, one, full, sizes, &mut sink)?;
             } else {
                 if !query.has_set_selection() {
-                    return Err(anyhow!("timeline needs a session ID, --latest, or an explicit selection such as --here"));
+                    return Err(misuse("timeline needs a session ID, --latest, or an explicit selection such as --here"));
                 }
-                agent_tapes_core::timeline::selection(&backends, &query.set(), full, &mut sink)?;
+                agent_tapes_core::timeline::selection(
+                    &backends,
+                    &query.set(),
+                    full,
+                    sizes,
+                    &mut sink,
+                )?;
             }
             if json {
                 use std::io::Write;
@@ -5046,10 +5284,12 @@ fn remote_list_args(query: &RemoteListQuery<'_>) -> Vec<OsString> {
 /// A transcript read asked of a replica. The remote command is `show`, which
 /// is the read `export` takes as well; the two differ only in the window and
 /// in what the local side does with the answer.
+#[allow(clippy::too_many_arguments)]
 fn remote_show_args(
     selection: &SelectionArgs,
     read: &ReadArgs,
-    tail: Option<usize>,
+    tail: Option<TailArg>,
+    turn_range: Option<TurnsRangeArg>,
     exchange: bool,
     kinds: &TurnKindArgs,
     full: bool,
@@ -5068,7 +5308,7 @@ fn remote_show_args(
     }
     args.value_if("--harness", selection.harness.as_deref());
     args.scope(&selection.scope);
-    remote_read_args(&mut args, read, tail, kinds, full);
+    remote_read_args(&mut args, read, tail, turn_range, kinds, full);
     args.flag_if("--exchange", exchange);
     args.into_vec()
 }
@@ -5109,14 +5349,15 @@ fn remote_export_args(
 
     args.scope(&query.scope);
     args.value_if("--bundle", bundle);
-    remote_read_args(&mut args, read, None, kinds, full);
+    remote_read_args(&mut args, read, None, None, kinds, full);
     args.into_vec()
 }
 
 fn remote_read_args(
     args: &mut RemoteArgs,
     read: &ReadArgs,
-    tail: Option<usize>,
+    tail: Option<TailArg>,
+    turn_range: Option<TurnsRangeArg>,
     kinds: &TurnKindArgs,
     full: bool,
 ) {
@@ -5124,7 +5365,8 @@ fn remote_read_args(
         "--read-bytes",
         read.read_bytes.map(|bytes| bytes.get().to_string()),
     );
-    args.value_if("--tail", tail.map(|tail| tail.to_string()));
+    args.value_if("--tail", tail.map(TailArg::to_cli_value));
+    args.value_if("--turns", turn_range.map(TurnsRangeArg::to_cli_value));
     args.value_if(
         "--origin",
         kinds.origin.map(|origin| origin.label().to_owned()),
@@ -9158,12 +9400,14 @@ fn print_transcript(transcript: &Transcript, by_latest: bool, selected_by: Optio
     print!("{}", render_transcript(transcript, by_latest, selected_by));
 }
 
-/// `show --full` writes each turn as the reader produces it, so the whole
-/// recording is never held. `--tail` keeps only a ring of the newest turns.
+/// `show --full` (and `show --turns` on installed stores) writes each turn as
+/// the reader produces it, so the whole recording is never held. `--tail` keeps
+/// only a ring of the newest turns.
 #[allow(clippy::too_many_arguments)]
 fn show_full(
     selection: &SelectionArgs,
     tail: Option<usize>,
+    range: Option<TurnsRangeArg>,
     turns: Option<(TurnSelection, &'static str)>,
     json: bool,
     by_latest: bool,
@@ -9177,6 +9421,7 @@ fn show_full(
         out: std::io::BufWriter::new(stdout.lock()),
         by_latest,
         tail,
+        range,
         projection: turns.map(|(kept, flag)| (Projection::new(kept), flag)),
         json,
         writer: None,
@@ -9184,6 +9429,11 @@ fn show_full(
         window: std::collections::VecDeque::new(),
         last: None,
         total: 0,
+        omitted_before: 0,
+        omitted_after: 0,
+        emitted: 0,
+        first_ordinal: None,
+        last_ordinal: None,
     };
     let read = agent_tapes_core::show_full_with_backends(
         &selection.input.backends()?,
@@ -9439,6 +9689,7 @@ struct FullShow<W: std::io::Write> {
     out: W,
     by_latest: bool,
     tail: Option<usize>,
+    range: Option<TurnsRangeArg>,
     /// The kinds kept, counting what they omit, and the flag that chose them.
     projection: Option<(Projection, &'static str)>,
     json: bool,
@@ -9450,6 +9701,11 @@ struct FullShow<W: std::io::Write> {
     /// The newest turn written, which the activity note compares against.
     last: Option<Turn>,
     total: usize,
+    omitted_before: usize,
+    omitted_after: usize,
+    emitted: usize,
+    first_ordinal: Option<usize>,
+    last_ordinal: Option<usize>,
 }
 
 impl<W: std::io::Write> agent_tapes_core::TurnSink for FullShow<W> {
@@ -9464,15 +9720,34 @@ impl<W: std::io::Write> agent_tapes_core::TurnSink for FullShow<W> {
                 &mut self.out,
                 &session,
             )?);
-        } else {
+        } else if self.tail.is_none() {
             self.out
-                .write_all(render_header(&session, self.by_latest).as_bytes())?;
+                .write_all(render_show_header(&session).as_bytes())?;
+            let notice = match self.range {
+                Some(range) => format!(
+                    "# streaming turns {} from whole recording; counts and notes appear at the end\n",
+                    range.to_cli_value()
+                ),
+                None => "# streaming whole recording; counts and notes appear at the end\n"
+                    .to_owned(),
+            };
+            self.out.write_all(notice.as_bytes())?;
         }
         self.session = Some(session);
         Ok(())
     }
 
     fn turn(&mut self, mut turn: Turn) -> Result<()> {
+        if let Some(range) = self.range {
+            if turn.ordinal < range.first {
+                self.omitted_before += 1;
+                return Ok(());
+            }
+            if range.last.is_some_and(|last| turn.ordinal > last) {
+                self.omitted_after += 1;
+                return Ok(());
+            }
+        }
         if let Some((projection, _)) = &mut self.projection {
             if !projection.admit_turn(&turn) {
                 return Ok(());
@@ -9492,6 +9767,11 @@ impl<W: std::io::Write> agent_tapes_core::TurnSink for FullShow<W> {
             }
             None => {
                 self.emit(&turn)?;
+                if self.first_ordinal.is_none() {
+                    self.first_ordinal = Some(turn.ordinal);
+                }
+                self.last_ordinal = Some(turn.ordinal);
+                self.emitted += 1;
                 self.last = Some(turn);
             }
         }
@@ -9513,23 +9793,46 @@ impl<W: std::io::Write> FullShow<W> {
             .session
             .take()
             .ok_or_else(|| anyhow!("the whole-recording read resolved no session"))?;
-        let (turns, window) = match self.tail {
+        let buffered_tail = self.tail.is_some();
+        let (turns, window, shown_count, first_ord, last_ord) = match self.tail {
             Some(bound) => {
                 let turns = self.window.drain(..).collect::<Vec<_>>();
-                for turn in &turns {
-                    self.emit(turn)?;
-                }
+                let count = turns.len();
+                let first = turns.first().map(|turn| turn.ordinal);
+                let last = turns.last().map(|turn| turn.ordinal);
                 let window = Truncation::window_of(&turns, self.total, bound);
-                (turns, window)
+                (turns, window, count, first, last)
             }
-            None => (self.last.take().into_iter().collect(), None),
+            None => (
+                self.last.take().into_iter().collect(),
+                None,
+                self.emitted,
+                self.first_ordinal,
+                self.last_ordinal,
+            ),
         };
         let mut transcript = read.transcript(session, turns, window);
+        if let Some(range) = self.range {
+            if self.omitted_before > 0 || self.omitted_after > 0 {
+                transcript.truncation.range = Some(TurnRange {
+                    first: range.first,
+                    last: range.last,
+                    omitted_before: self.omitted_before,
+                    omitted_after: self.omitted_after,
+                });
+                transcript.truncated = !transcript.truncation.is_empty();
+            }
+        }
         let flag = self.projection.take().map(|(projection, flag)| {
             transcript.projection = Some(projection);
             flag
         });
-        if let Some(writer) = self.writer.take() {
+        if let Some(mut writer) = self.writer.take() {
+            if buffered_tail {
+                for turn in &transcript.turns {
+                    writer.turn(&mut self.out, turn)?;
+                }
+            }
             writer.close(&mut self.out, &transcript)?;
             self.out.write_all(b"\n")?;
             self.out.flush()?;
@@ -9541,29 +9844,261 @@ impl<W: std::io::Write> FullShow<W> {
             "Read evidence: the whole recording was streamed; {}.\n",
             read.coordinates.describe(read.source_length)
         ));
+        let note_count = count_footer_notes(&footer);
+        let top_summary = render_show_summary_line(
+            &transcript,
+            shown_count,
+            first_ord,
+            last_ord,
+            true,
+            Some(note_count),
+        );
+        let bottom_summary =
+            render_show_summary_line(&transcript, shown_count, first_ord, last_ord, true, None);
+        if buffered_tail {
+            self.out
+                .write_all(render_show_header(&transcript.session).as_bytes())?;
+            self.out.write_all(top_summary.as_bytes())?;
+            for turn in &transcript.turns {
+                self.out.write_all(render_turn(turn).as_bytes())?;
+            }
+        }
         self.out.write_all(footer.as_bytes())?;
+        self.out.write_all(bottom_summary.as_bytes())?;
         self.out.flush()?;
         Ok(())
     }
 }
 
-/// The human render carries the same two partiality signals the JSON does.
-/// `--tail` is the recommended first probe, so a window that does not say it
-/// is one would be read as the whole session. A session reached by `--latest`
-/// names itself, because the caller did not name it and may have been handed
-/// its own session. `selected_by` names the flag that chose the kept turn
-/// kinds, so the note says what to drop to see the rest.
+/// The human render carries the same partiality signals the JSON does, framed
+/// with top and bottom `#` summary lines so piping through `| head` or `| tail`
+/// never hides truncation, coverage gaps, or footer notes.
 fn render_transcript(
     transcript: &Transcript,
     by_latest: bool,
     selected_by: Option<&str>,
 ) -> String {
-    let mut out = render_header(&transcript.session, by_latest);
+    let mut footer = String::new();
+    render_footer(&mut footer, transcript, by_latest, selected_by);
+    let note_count = count_footer_notes(&footer);
+    let first_ord = transcript.turns.first().map(|turn| turn.ordinal);
+    let last_ord = transcript.turns.last().map(|turn| turn.ordinal);
+    let whole_read = transcript.read.as_ref().is_some_and(|read| {
+        read.projection_options
+            .iter()
+            .any(|option| option == "full")
+    });
+    let mut out = render_show_header(&transcript.session);
+    out.push_str(&render_show_summary_line(
+        transcript,
+        transcript.turns.len(),
+        first_ord,
+        last_ord,
+        whole_read,
+        Some(note_count),
+    ));
     for turn in &transcript.turns {
         out.push_str(&render_turn(turn));
     }
-    render_footer(&mut out, transcript, by_latest, selected_by);
+    out.push_str(&footer);
+    out.push_str(&render_show_summary_line(
+        transcript,
+        transcript.turns.len(),
+        first_ord,
+        last_ord,
+        whole_read,
+        None,
+    ));
     out
+}
+
+fn render_show_header(session: &Session) -> String {
+    let launch = session.launch.map_or_else(String::new, |launch| {
+        format!(" [launch: {}]", launch.as_str())
+    });
+    format!(
+        "# {} {}{}{}{}\n",
+        session.harness(),
+        session.id,
+        launch,
+        live_marker(session),
+        replica_marker(session)
+    )
+}
+
+fn count_footer_notes(footer: &str) -> usize {
+    footer
+        .lines()
+        .filter(|line| line.starts_with("Note: "))
+        .count()
+}
+
+fn short_gap_tag(reason: &str) -> &str {
+    let head = reason.split_once(": ").map_or(reason, |(tag, _)| tag);
+    if head.len() <= 48 {
+        head
+    } else {
+        let mut end = 48;
+        while end > 0 && !head.is_char_boundary(end) {
+            end -= 1;
+        }
+        &head[..end]
+    }
+}
+
+fn summarize_gap_reasons(read: Option<&ReadEvidence>, max_items: usize) -> String {
+    let Some(read) = read else {
+        return String::new();
+    };
+    let mut distinct = Vec::new();
+    for gap in &read.gaps {
+        if !distinct.iter().any(|seen: &String| seen == &gap.reason) {
+            distinct.push(gap.reason.clone());
+        }
+    }
+    if distinct.is_empty() {
+        return String::new();
+    }
+    let shown = distinct.iter().take(max_items).cloned().collect::<Vec<_>>();
+    let extra = distinct.len().saturating_sub(max_items);
+    if extra > 0 {
+        format!("{}, +{extra} more", shown.join("; "))
+    } else {
+        shown.join("; ")
+    }
+}
+
+fn summarize_gap_tags(read: Option<&ReadEvidence>) -> String {
+    let Some(read) = read else {
+        return String::new();
+    };
+    let mut distinct = Vec::new();
+    for gap in &read.gaps {
+        let tag = short_gap_tag(&gap.reason);
+        if !distinct.contains(&tag) {
+            distinct.push(tag);
+        }
+    }
+    if distinct.is_empty() {
+        return String::new();
+    }
+    let shown = distinct.iter().take(2).copied().collect::<Vec<_>>();
+    let extra = distinct.len().saturating_sub(2);
+    if extra > 0 {
+        format!("{}, +{extra}", shown.join(", "))
+    } else {
+        shown.join(", ")
+    }
+}
+
+fn render_show_summary_line(
+    transcript: &Transcript,
+    shown_count: usize,
+    first_ord: Option<usize>,
+    last_ord: Option<usize>,
+    whole_read: bool,
+    notes_below: Option<usize>,
+) -> String {
+    let span = match (first_ord, last_ord) {
+        (Some(first), Some(last)) if first == last => format!("#{first}"),
+        (Some(first), Some(last)) => format!("#{first}..#{last}"),
+        _ => String::new(),
+    };
+    let mut segments = Vec::new();
+    let turns_part = if let Some(window) = &transcript.truncation.window {
+        let total = window.returned + window.omitted;
+        let of_total = if window.omitted_exact {
+            format!("of {total}")
+        } else {
+            format!("of >= {total}")
+        };
+        if span.is_empty() {
+            format!("turns: {shown_count} {of_total}")
+        } else {
+            format!("turns: {shown_count} {of_total} ({span})")
+        }
+    } else if let Some(range) = &transcript.truncation.range {
+        let mut omitted = Vec::new();
+        if range.omitted_before > 0 {
+            omitted.push(format!("{} earlier", range.omitted_before));
+        }
+        if range.omitted_after > 0 {
+            omitted.push(format!("{} later", range.omitted_after));
+        }
+        let omitted = omitted.join(", ");
+        if span.is_empty() {
+            format!("turns: 0 ({omitted} omitted)")
+        } else {
+            format!("turns: {shown_count} ({span}; {omitted} omitted)")
+        }
+    } else if span.is_empty() {
+        format!("turns: {shown_count}")
+    } else {
+        format!("turns: {shown_count} ({span})")
+    };
+    segments.push(turns_part);
+
+    if let Some(projection) = &transcript.projection {
+        let omitted_total: usize = projection.omitted.values().sum();
+        if omitted_total > 0 {
+            segments.push(format!(
+                "kept: {} ({omitted_total} omitted by kind)",
+                projection.kept_summary()
+            ));
+        } else {
+            segments.push(format!("kept: {}", projection.kept_summary()));
+        }
+    }
+
+    let mut partial_parts = Vec::new();
+    for bound in &transcript.truncation.source {
+        match bound {
+            SourceBound::FileTail { bytes } => partial_parts.push(format!(
+                "final {} read (pass --full or --turns)",
+                human_bytes(*bytes)
+            )),
+            SourceBound::RecordPage { records, of } => {
+                partial_parts.push(format!("newest {records} {of} fetched (pass --full)"))
+            }
+            SourceBound::TurnText { turns, chars } => {
+                let noun = if *turns == 1 { "turn" } else { "turns" };
+                partial_parts.push(format!("text cut at {chars} chars on {turns} {noun}"));
+            }
+            SourceBound::InputCoverage { gaps } => {
+                let noun = if *gaps == 1 { "gap" } else { "gaps" };
+                let tags = summarize_gap_tags(transcript.read.as_ref());
+                if tags.is_empty() {
+                    partial_parts.push(format!("{gaps} coverage {noun}"));
+                } else {
+                    partial_parts.push(format!("{gaps} coverage {noun} ({tags})"));
+                }
+            }
+        }
+    }
+    if let Some(window) = &transcript.truncation.window {
+        if window.omitted_exact {
+            partial_parts.push("windowed (pass --tail all or --turns)".to_owned());
+        } else {
+            partial_parts.push("window stopped early (pass larger --tail or --full)".to_owned());
+        }
+    }
+    if !partial_parts.is_empty() {
+        segments.push(format!("partial: {}", partial_parts.join("; ")));
+    } else if whole_read {
+        segments.push("whole recording".to_owned());
+    } else if transcript.session.source.kind == SourceKind::SuppliedExport {
+        segments.push("supplied input (all read turns)".to_owned());
+    } else {
+        segments.push("all read turns".to_owned());
+    }
+
+    if let Some(count) = notes_below {
+        if count > 0 {
+            let noun = if count == 1 { "note" } else { "notes" };
+            segments.push(format!("{count} {noun} below"));
+        }
+    }
+    format!("# {}\n", segments.join(" | "))
 }
 
 fn render_header(session: &Session, by_latest: bool) -> String {
@@ -9572,17 +10107,7 @@ fn render_header(session: &Session, by_latest: bool) -> String {
         || session.source.replica.is_some()
         || session.launch.is_some()
     {
-        let launch = session.launch.map_or_else(String::new, |launch| {
-            format!(" [launch: {}]", launch.as_str())
-        });
-        format!(
-            "# {} {}{}{}{}\n",
-            session.harness(),
-            session.id,
-            launch,
-            live_marker(session),
-            replica_marker(session)
-        )
+        render_show_header(session)
     } else {
         String::new()
     }
@@ -9679,7 +10204,7 @@ fn render_footer(
     if by_latest {
         render_latest_note(out, &transcript.session);
     }
-    render_truncation_notes(out, &transcript.truncation);
+    render_truncation_notes_with_read(out, &transcript.truncation, transcript.read.as_ref());
     if let Some(projection) = &transcript.projection {
         let drop =
             selected_by.map_or_else(String::new, |flag| format!(" Drop {flag} to see them."));
@@ -9770,33 +10295,59 @@ fn render_notes(out: &mut String, notes: &[String]) {
 /// source bound is the reader's own limit and nothing through `tapes` passes
 /// it.
 fn render_truncation_notes(out: &mut String, truncation: &Truncation) {
+    render_truncation_notes_with_read(out, truncation, None);
+}
+
+fn render_truncation_notes_with_read(
+    out: &mut String,
+    truncation: &Truncation,
+    read: Option<&ReadEvidence>,
+) {
     if let Some(window) = &truncation.window {
         let total = window.returned + window.omitted;
         if window.omitted_exact {
             out.push_str(&format!(
                 "Note: Showing the last {} of {total} turns; {} earlier turns fall outside the {}-turn window. \
-                 Use --tail {total} to see them, or `tapes export` for every turn the reader can reach.\n",
+                 Use --tail {total} (or --tail all) to see them, or `tapes export` for every turn the reader can reach.\n",
                 window.returned, window.omitted, window.bound
             ));
         } else {
             out.push_str(&format!(
                 "Note: Showing the last {} of at least {total} turns; the read stopped once the {}-turn window \
                  was full, so older turns were not fetched and ordinals count from the oldest fetched. \
-                 A larger --tail or `tapes export` fetches further back.\n",
+                 A larger --tail, --full, or `tapes export` fetches further back.\n",
                 window.returned, window.bound
             ));
         }
+    }
+    if let Some(range) = &truncation.range {
+        let spec = match range.last {
+            Some(last) => format!("{}..{last}", range.first),
+            None => format!("{}..", range.first),
+        };
+        let mut omitted = Vec::new();
+        if range.omitted_before > 0 {
+            omitted.push(format!("{} earlier", range.omitted_before));
+        }
+        if range.omitted_after > 0 {
+            omitted.push(format!("{} later", range.omitted_after));
+        }
+        out.push_str(&format!(
+            "Note: Showing --turns {spec}; {} turn(s) fall outside the requested range. \
+             Drop --turns or widen the range to see them.\n",
+            omitted.join(" and ")
+        ));
     }
     for bound in &truncation.source {
         match bound {
             SourceBound::FileTail { bytes } => out.push_str(&format!(
                 "Note: Only the final {} of the recording was read; earlier records are beyond \
-                 what --tail or `tapes export` can reach, and a larger --read-bytes reaches them.\n",
+                 what --tail or `tapes export` can reach, and --full, --turns, or a larger --read-bytes reaches them.\n",
                 human_bytes(*bytes)
             )),
             SourceBound::RecordPage { records, of } => out.push_str(&format!(
                 "Note: Only the newest {records} {of} were fetched from the store; anything \
-                 older was not read, and no window reaches it.\n"
+                 older was not read, and no window reaches it (pass --full to read every message).\n"
             )),
             SourceBound::TurnText { turns, chars } => {
                 let (noun, verb) = if *turns == 1 {
@@ -9808,14 +10359,34 @@ fn render_truncation_notes(out: &mut String, truncation: &Truncation) {
                     "Note: {turns} {noun} {verb} text cut at {chars} characters by the store read.\n"
                 ));
             }
-            SourceBound::InputCoverage { gaps } => out.push_str(&format!(
-                "Note: The supplied input has {gaps} explicit coverage gap(s); this transcript is a known projection, not a complete collection.\n"
-            )),
+            SourceBound::InputCoverage { gaps } => {
+                let reasons = summarize_gap_reasons(read, 3);
+                if reasons.is_empty() {
+                    out.push_str(&format!(
+                        "Note: The supplied input has {gaps} explicit coverage gap(s); this transcript is a known projection, not a complete collection.\n"
+                    ));
+                } else {
+                    out.push_str(&format!(
+                        "Note: The supplied input has {gaps} explicit coverage gap(s) ({reasons}); this transcript is a known projection, not a complete collection.\n"
+                    ));
+                }
+            }
         }
     }
 }
 
 fn render_activity_note(out: &mut String, transcript: &Transcript) {
+    // When `--turns` explicitly omitted later turns, the newest rendered turn
+    // is not the end of the session; comparing it against session-end activity
+    // would falsely claim that later turns were non-turn trailing records.
+    if transcript
+        .truncation
+        .range
+        .as_ref()
+        .is_some_and(|range| range.omitted_after > 0)
+    {
+        return;
+    }
     let newest_turn = transcript.turns.iter().rev().find_map(|turn| turn.ts);
     let activity_after_newest_turn = transcript
         .session
@@ -9897,12 +10468,57 @@ fn reset_sigpipe() {
 struct TimelineOutput<W: std::io::Write> {
     out: W,
     json: bool,
+    sizes: bool,
     first_session: bool,
     first_record: bool,
+    current_session: Option<(String, String)>,
+}
+
+fn describe_timeline_partial(truncation: &Truncation, read: Option<&ReadEvidence>) -> String {
+    let mut parts = Vec::new();
+    let mut shifts_ordinals = false;
+    for bound in &truncation.source {
+        match bound {
+            SourceBound::FileTail { bytes } => {
+                shifts_ordinals = true;
+                parts.push(format!("final {} read", human_bytes(*bytes)));
+            }
+            SourceBound::RecordPage { records, of } => {
+                shifts_ordinals = true;
+                parts.push(format!("newest {records} {of} fetched"));
+            }
+            SourceBound::TurnText { turns, chars } => {
+                let noun = if *turns == 1 { "turn" } else { "turns" };
+                parts.push(format!("text cut at {chars} chars on {turns} {noun}"));
+            }
+            SourceBound::InputCoverage { gaps } => {
+                let noun = if *gaps == 1 { "gap" } else { "gaps" };
+                let tags = summarize_gap_tags(read);
+                if tags.is_empty() {
+                    parts.push(format!("{gaps} coverage {noun}"));
+                } else {
+                    parts.push(format!("{gaps} coverage {noun} ({tags})"));
+                }
+            }
+        }
+    }
+    if shifts_ordinals {
+        parts.push(
+            "ordinals start at 0 from the read window; pass --full for whole-recording ordinals"
+                .to_owned(),
+        );
+    }
+    parts.join("; ")
 }
 
 impl<W: std::io::Write> agent_tapes_core::timeline::Sink for TimelineOutput<W> {
-    fn session(&mut self, session: &agent_tapes_core::model::Session) -> Result<()> {
+    fn session(
+        &mut self,
+        session: &agent_tapes_core::model::Session,
+        truncation: Option<&Truncation>,
+        read: Option<&ReadEvidence>,
+    ) -> Result<()> {
+        self.current_session = Some((session.harness().to_owned(), session.id.clone()));
         if self.json {
             if !self.first_session {
                 write!(self.out, ",")?;
@@ -9911,6 +10527,16 @@ impl<W: std::io::Write> agent_tapes_core::timeline::Sink for TimelineOutput<W> {
             write!(self.out, "{{\"session\":")?;
             serde_json::to_writer(&mut self.out, &session.id)?;
             write!(self.out, ",\"records\":[")?;
+        } else if let Some(truncation) = truncation {
+            let summary = describe_timeline_partial(truncation, read);
+            if !summary.is_empty() {
+                writeln!(
+                    self.out,
+                    "# {} {} | partial: {summary}",
+                    session.harness(),
+                    session.id
+                )?;
+            }
         }
         self.first_record = true;
         Ok(())
@@ -9922,27 +10548,53 @@ impl<W: std::io::Write> agent_tapes_core::timeline::Sink for TimelineOutput<W> {
             }
             serde_json::to_writer(&mut self.out, &record)?;
         } else {
-            writeln!(
-                self.out,
-                "{} {} {}",
-                record.ordinal,
-                serde_json::to_value(record.kind)?
-                    .as_str()
-                    .unwrap_or("unknown"),
-                record
-                    .ts
-                    .map(|ts| ts.to_rfc3339())
-                    .unwrap_or_else(|| "-".into())
-            )?;
+            let ts = record
+                .ts
+                .map(|ts| ts.to_rfc3339())
+                .unwrap_or_else(|| "-".into());
+            write!(self.out, "{} {} {ts}", record.ordinal, record.kind.label())?;
+            if self.sizes {
+                if let Some(chars) = record.chars {
+                    write!(self.out, " {chars} chars")?;
+                }
+                if let Some(tool) = &record.tool {
+                    write!(self.out, " tool={tool}")?;
+                }
+                if !record.artifacts.is_empty() {
+                    write!(self.out, " [{}]", record.artifacts.join(", "))?;
+                }
+            }
+            writeln!(self.out)?;
         }
         self.first_record = false;
         Ok(())
     }
-    fn end(&mut self, truncated: bool, notes: &[String]) -> Result<()> {
+    fn end(
+        &mut self,
+        truncated: bool,
+        truncation: &Truncation,
+        read: Option<&ReadEvidence>,
+        notes: &[String],
+    ) -> Result<()> {
         if self.json {
-            write!(self.out, "],\"truncated\":{truncated},\"notes\":")?;
+            write!(self.out, "],\"truncated\":{truncated}")?;
+            if !truncation.is_empty() {
+                write!(self.out, ",\"truncation\":")?;
+                serde_json::to_writer(&mut self.out, truncation)?;
+            }
+            write!(self.out, ",\"notes\":")?;
             serde_json::to_writer(&mut self.out, notes)?;
             write!(self.out, "}}")?;
+        } else if truncated || !notes.is_empty() {
+            if let Some((harness, id)) = &self.current_session {
+                let summary = describe_timeline_partial(truncation, read);
+                if !summary.is_empty() {
+                    writeln!(self.out, "# {harness} {id} | partial: {summary}")?;
+                }
+            }
+            for note in notes {
+                writeln!(self.out, "# note: {note}")?;
+            }
         }
         Ok(())
     }
@@ -10129,6 +10781,7 @@ mod tests {
                     ordinals: Some(OrdinalRange { first: 2, last: 2 }),
                     omitted_exact: true,
                 }),
+                range: None,
                 source: Vec::new(),
             },
             read: None,
@@ -10160,7 +10813,22 @@ mod tests {
         let whole = render_transcript(&transcript(false), false, None);
         assert!(!whole.contains("Showing the last"), "{whole}");
         assert!(whole.contains("Skipped 1 unparseable line."));
-        assert!(whole.starts_with("[user #0]"), "{whole}");
+        let mut lines = whole.lines();
+        assert_eq!(lines.next(), Some("# claude s1"), "{whole}");
+        assert!(
+            lines
+                .next()
+                .is_some_and(|line| line.starts_with("# turns: 1 (#0)")),
+            "{whole}"
+        );
+        assert!(whole.contains("\n[user #0]\nfix the parser\n"), "{whole}");
+        assert!(
+            whole
+                .lines()
+                .last()
+                .is_some_and(|line| line.starts_with("# turns: 1 (#0)")),
+            "{whole}"
+        );
     }
 
     #[test]
@@ -10326,6 +10994,121 @@ mod tests {
         assert_eq!(
             render_incomplete_names(&stopped, &COUNTERS, "counters").as_deref(),
             Some("all counters: stopped-attempt")
+        );
+    }
+
+    #[test]
+    fn tail_and_turns_parsers_enforce_syntax_and_helpful_hints() {
+        assert_eq!(parse_tail_arg("0"), Ok(TailArg::Count(0)));
+        assert_eq!(parse_tail_arg("40"), Ok(TailArg::Count(40)));
+        assert_eq!(parse_tail_arg("all"), Ok(TailArg::All));
+        assert_eq!(parse_tail_arg("ALL"), Ok(TailArg::All));
+        assert!(parse_tail_arg("-1").is_err());
+        assert!(parse_tail_arg("many").is_err());
+
+        assert_eq!(
+            parse_turns_range("5"),
+            Ok(TurnsRangeArg {
+                first: 5,
+                last: Some(5)
+            })
+        );
+        assert_eq!(
+            parse_turns_range("0..10"),
+            Ok(TurnsRangeArg {
+                first: 0,
+                last: Some(10)
+            })
+        );
+        assert_eq!(
+            parse_turns_range("5.."),
+            Ok(TurnsRangeArg {
+                first: 5,
+                last: None
+            })
+        );
+        assert_eq!(
+            parse_turns_range("..10"),
+            Ok(TurnsRangeArg {
+                first: 0,
+                last: Some(10)
+            })
+        );
+        assert!(parse_turns_range("10..5").is_err());
+        assert!(parse_turns_range("..").is_err());
+        let dash = parse_turns_range("0-10").unwrap_err();
+        assert!(dash.contains("--turns 0..10"), "{dash}");
+    }
+
+    #[test]
+    fn show_summary_lines_surface_range_and_gap_reasons_at_top_and_bottom() {
+        let mut ranged = transcript(false);
+        ranged.turns[0].ordinal = 2;
+        ranged.turns[0].ts = Some("2026-08-23T23:24:52Z".parse().unwrap());
+        ranged.session.last_activity_at = Some("2026-08-23T23:59:59Z".parse().unwrap());
+        ranged.truncated = true;
+        ranged.truncation.range = Some(TurnRange {
+            first: 2,
+            last: Some(2),
+            omitted_before: 2,
+            omitted_after: 3,
+        });
+        let rendered = render_transcript(&ranged, false, None);
+        let top = rendered.lines().nth(1).unwrap();
+        let bottom = rendered.lines().last().unwrap();
+        assert!(
+            top.starts_with("# turns: 1 (#2; 2 earlier, 3 later omitted)"),
+            "{top}"
+        );
+        assert!(
+            bottom.starts_with("# turns: 1 (#2; 2 earlier, 3 later omitted)"),
+            "{bottom}"
+        );
+        assert!(rendered.contains("Showing --turns 2..2"), "{rendered}");
+        assert!(
+            !rendered.contains("does not render as a turn"),
+            "omitted_after > 0 should not trigger trailing-activity false alarm:\n{rendered}"
+        );
+
+        let mut cos_like = transcript(false);
+        cos_like.truncated = true;
+        cos_like.truncation.source = vec![SourceBound::InputCoverage { gaps: 1 }];
+        cos_like.read = Some(
+            serde_json::from_value(serde_json::json!({
+                "source_length": 100,
+                "configured_bound": 1024,
+                "coordinate_domain": "cos-session-virtual-file-bytes",
+                "producer": "chat-on-steroids",
+                "projection": agent_tapes_core::model::SESSION_SCHEMA,
+                "projection_options": ["format=cos"],
+                "observed_at": Utc::now(),
+                "ranges": [],
+                "gaps": [{
+                    "span": {"start": 0, "end": 0},
+                    "reason": "cos-observation-only: history not observed by COS is unknown"
+                }]
+            }))
+            .unwrap(),
+        );
+        let rendered = render_transcript(&cos_like, false, None);
+        let top = rendered.lines().nth(1).unwrap();
+        let bottom = rendered.lines().last().unwrap();
+        assert!(
+            top.contains("1 coverage gap (cos-observation-only)"),
+            "{top}"
+        );
+        assert!(
+            bottom.contains("1 coverage gap (cos-observation-only)"),
+            "{bottom}"
+        );
+        assert_eq!(
+            rendered.matches("explicit coverage gap").count(),
+            1,
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("cos-observation-only: history not observed by COS is unknown"),
+            "{rendered}"
         );
     }
 }

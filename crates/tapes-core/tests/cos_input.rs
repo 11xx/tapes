@@ -600,3 +600,276 @@ fn cos_extracts_rendered_html_svgs_deduplicates_fenced_and_skips_icons() {
         .iter()
         .any(|gap| gap.reason == "messages/m1.json: rendered-html-truncated"));
 }
+
+#[test]
+fn cos_parent_id_chain_reorders_inverted_multi_turn_session_with_native_image() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("2026-11-29-84eebefa");
+    fs::create_dir_all(path.join("messages")).unwrap();
+    const ID: &str = "6931f516-0000-8000-a000-000000000001";
+    fs::write(
+        path.join("meta.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "conversationId": ID,
+            "title": "Inverted seq chain",
+            "startedAt": 1795687525000_i64,
+            "updatedAt": 1795688734602_i64
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    // Real COS observation pattern: all 3 user messages captured first (seq 8,9,10),
+    // then all 3 assistant responses (seq 11,12,13), plus a native_image observed right after A1.
+    let messages = [
+        (
+            "01_u1.json",
+            serde_json::json!({
+                "kind": "user_message", "messageId": "u1", "parentId": "root",
+                "seq": 8, "contentSeq": 2, "origin": 2, "authoredAt": 1795687525000_i64,
+                "message": {"text": "prompt one"}
+            }),
+        ),
+        (
+            "02_u2.json",
+            serde_json::json!({
+                "kind": "user_message", "messageId": "u2", "parentId": "a1",
+                "seq": 9, "contentSeq": 4, "origin": 4, "authoredAt": 1795688374515_i64,
+                "message": {"text": "prompt two"}
+            }),
+        ),
+        (
+            "03_u3.json",
+            serde_json::json!({
+                "kind": "user_message", "messageId": "u3", "parentId": "a2",
+                "seq": 10, "contentSeq": 6, "origin": 6, "authoredAt": 1795688708055_i64,
+                "message": {"text": "prompt three"}
+            }),
+        ),
+        (
+            "04_a1.json",
+            serde_json::json!({
+                "kind": "assistant_message", "messageId": "a1",
+                "seq": 11, "contentSeq": 3, "origin": 3, "authoredAt": 1795687532275_i64,
+                "message": {"text": "answer one"}
+            }),
+        ),
+        (
+            "05_img.json",
+            serde_json::json!({
+                "kind": "native_image", "messageId": "img1", "providerAssetId": "file_abc",
+                "seq": 11, "time": 1795687533000_i64,
+                "width": 800, "height": 600, "providerStatus": "ready"
+            }),
+        ),
+        (
+            "06_a2.json",
+            serde_json::json!({
+                "kind": "assistant_message", "messageId": "a2",
+                "seq": 12, "contentSeq": 5, "origin": 5, "authoredAt": 1795688395341_i64,
+                "message": {"text": "answer two"}
+            }),
+        ),
+        (
+            "07_a3.json",
+            serde_json::json!({
+                "kind": "assistant_message", "messageId": "a3",
+                "seq": 13, "contentSeq": 7, "origin": 7, "authoredAt": 1795688734602_i64,
+                "message": {"text": "answer three"}
+            }),
+        ),
+    ];
+    for (file, body) in messages {
+        fs::write(
+            path.join("messages").join(file),
+            serde_json::to_vec(&body).unwrap(),
+        )
+        .unwrap();
+    }
+
+    let b = backend(root.path());
+    let session = b.locate(ID).unwrap().unwrap();
+    let transcript = b.transcript(&session, 100).unwrap();
+    let texts: Vec<&str> = transcript
+        .turns
+        .iter()
+        .map(|turn| turn.text.as_str())
+        .collect();
+    assert_eq!(texts.len(), 7, "{texts:?}");
+    assert_eq!(texts[0], "prompt one");
+    assert_eq!(texts[1], "answer one");
+    assert_eq!(transcript.turns[2].kind, TurnKind::Tool);
+    assert!(texts[2].contains("800x600"), "{}", texts[2]);
+    assert_eq!(texts[3], "prompt two");
+    assert_eq!(texts[4], "answer two");
+    assert_eq!(texts[5], "prompt three");
+    assert_eq!(texts[6], "answer three");
+    assert_eq!(
+        transcript
+            .turns
+            .iter()
+            .map(|turn| turn.ordinal)
+            .collect::<Vec<_>>(),
+        vec![0, 1, 2, 3, 4, 5, 6]
+    );
+    let read = transcript.read.as_ref().unwrap();
+    assert!(
+        read.projection_options
+            .iter()
+            .any(|option| option == "order=parent-chain"),
+        "{:?}",
+        read.projection_options
+    );
+    assert!(
+        transcript
+            .notes
+            .iter()
+            .any(|note| note.contains("parentId links")),
+        "{:?}",
+        transcript.notes
+    );
+    // Coverage gap belongs on truncation.source + read.gaps, never duplicated as a redundant note.
+    assert!(
+        !transcript
+            .notes
+            .iter()
+            .any(|note| note.contains("explicit coverage gap")),
+        "{:?}",
+        transcript.notes
+    );
+}
+
+#[test]
+fn cos_parent_id_chain_falls_back_on_branches_interim_answers_and_authored_at_contradiction() {
+    let write_case = |dir: &std::path::Path, id: &str, messages: &[(&str, serde_json::Value)]| {
+        let session_dir = dir.join("2026-12-06-006f4611");
+        fs::create_dir_all(session_dir.join("messages")).unwrap();
+        fs::write(
+            session_dir.join("meta.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "conversationId": id,
+                "startedAt": 1796000000000_i64,
+                "updatedAt": 1796000005000_i64
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        for (name, body) in messages {
+            fs::write(
+                session_dir.join("messages").join(name),
+                serde_json::to_vec(body).unwrap(),
+            )
+            .unwrap();
+        }
+        let b = backend(dir);
+        let session = b.locate(id).unwrap().unwrap();
+        b.transcript(&session, 100).unwrap()
+    };
+
+    // Case A: 2 root prompts (edited / branched) -> keep seq order and name why.
+    let branched = tempfile::tempdir().unwrap();
+    let t_branch = write_case(
+        branched.path(),
+        "branch-id",
+        &[
+            (
+                "01.json",
+                serde_json::json!({"kind": "user_message", "messageId": "u1", "parentId": "root", "seq": 1, "message": {"text": "first"}}),
+            ),
+            (
+                "02.json",
+                serde_json::json!({"kind": "user_message", "messageId": "u2", "parentId": "root", "seq": 2, "message": {"text": "edited root"}}),
+            ),
+            (
+                "03.json",
+                serde_json::json!({"kind": "assistant_message", "messageId": "a1", "seq": 3, "message": {"text": "reply"}}),
+            ),
+        ],
+    );
+    assert!(t_branch
+        .read
+        .as_ref()
+        .unwrap()
+        .projection_options
+        .iter()
+        .any(|opt| opt == "order=observation-seq"));
+    assert!(
+        t_branch
+            .notes
+            .iter()
+            .any(|note| note.contains("2 root prompts")),
+        "{:?}",
+        t_branch.notes
+    );
+    assert_eq!(t_branch.turns[0].text, "first");
+    assert_eq!(t_branch.turns[1].text, "edited root");
+
+    // Case B: multiple unreferenced assistant answers -> keep seq order and name why.
+    let interim = tempfile::tempdir().unwrap();
+    let t_interim = write_case(
+        interim.path(),
+        "interim-id",
+        &[
+            (
+                "01.json",
+                serde_json::json!({"kind": "assistant_message", "messageId": "a1", "seq": 1, "message": {"text": "draft 1"}}),
+            ),
+            (
+                "02.json",
+                serde_json::json!({"kind": "assistant_message", "messageId": "a2", "seq": 2, "message": {"text": "draft 2"}}),
+            ),
+            (
+                "03.json",
+                serde_json::json!({"kind": "user_message", "messageId": "u1", "parentId": "root", "seq": 3, "message": {"text": "prompt"}}),
+            ),
+        ],
+    );
+    assert!(t_interim
+        .read
+        .as_ref()
+        .unwrap()
+        .projection_options
+        .iter()
+        .any(|opt| opt == "order=observation-seq"));
+    assert!(
+        t_interim
+            .notes
+            .iter()
+            .any(|note| note.contains("2 unreferenced assistant answers")),
+        "{:?}",
+        t_interim.notes
+    );
+    assert_eq!(t_interim.turns[0].text, "draft 1");
+
+    // Case C: authoredAt contradicts parentId chain -> keep seq order and name why.
+    let bad_time = tempfile::tempdir().unwrap();
+    let t_time = write_case(
+        bad_time.path(),
+        "bad-time-id",
+        &[
+            (
+                "01.json",
+                serde_json::json!({"kind": "assistant_message", "messageId": "a1", "seq": 1, "authoredAt": 1000, "message": {"text": "early answer"}}),
+            ),
+            (
+                "02.json",
+                serde_json::json!({"kind": "user_message", "messageId": "u1", "parentId": "root", "seq": 2, "authoredAt": 2000, "message": {"text": "later prompt"}}),
+            ),
+        ],
+    );
+    assert!(t_time
+        .read
+        .as_ref()
+        .unwrap()
+        .projection_options
+        .iter()
+        .any(|opt| opt == "order=observation-seq"));
+    assert!(
+        t_time
+            .notes
+            .iter()
+            .any(|note| note.contains("authoredAt timestamps contradict")),
+        "{:?}",
+        t_time.notes
+    );
+    assert_eq!(t_time.turns[0].text, "early answer");
+}

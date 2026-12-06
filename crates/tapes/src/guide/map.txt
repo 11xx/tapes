@@ -30,10 +30,10 @@ FIND A SESSION
   Topics: find t3
 
 LOOK BEFORE EXPORTING
-  tapes show <id> --tail 40      a window of turns; --exchange keeps only the
-                                 operator's and the assistant's
+  tapes timeline <id> --sizes    turn map (ordinals, kinds, sizes; --full for whole)
+  tapes show <id> --tail 40      newest N turns (--tail all, --turns A..B, --full, --exchange)
   tapes read <id> --kind user,assistant --json
-                                 one page by position; --before and --after move
+                                 cursor-paged native recording (--before/--after; installed only)
   tapes events <id> --json       typed tool calls and results, paired
   tapes endings --here           what each session of a project ends on
   tapes lineage <id>             the sessions a recording names as relatives

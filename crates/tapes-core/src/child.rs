@@ -99,6 +99,7 @@ pub fn read_full_with_backends(
     let turns = Vec::from(window);
     let truncation = Truncation {
         window: Truncation::window(turns.len(), total, tail),
+        range: None,
         source: read.source_bounds.clone(),
     };
     let evidence = TranscriptEvidence {

@@ -3825,6 +3825,7 @@ impl Backend for SearchFixture {
             truncated: self.bounded,
             truncation: Truncation {
                 window: None,
+                range: None,
                 source: if self.bounded {
                     vec![SourceBound::FileTail {
                         bytes: 4 * 1024 * 1024,

@@ -45,6 +45,238 @@ enum CosFileError {
     Unreadable { len: u64, message: String },
 }
 
+struct CosMessageRecord {
+    seq: Option<u64>,
+    member: String,
+    kind: &'static str,
+    message_id: Option<String>,
+    parent_id: Option<String>,
+    content_seq: Option<u64>,
+    origin: Option<u64>,
+    authored_at: Option<i64>,
+    turn: Turn,
+    span: ByteSpan,
+    digest: String,
+    artifacts: Vec<ArtifactReference>,
+}
+
+/// Reorder observed COS messages along an unambiguous linear ChatGPT `parentId`
+/// chain when the observed records form one without contradictions. Otherwise
+/// keep COS observation `seq` order and explain why.
+fn order_cos_messages(
+    mut records: Vec<CosMessageRecord>,
+) -> (Vec<CosMessageRecord>, &'static str, String) {
+    records.sort_by(|a, b| {
+        a.seq
+            .unwrap_or(u64::MAX)
+            .cmp(&b.seq.unwrap_or(u64::MAX))
+            .then_with(|| a.member.cmp(&b.member))
+    });
+    let text_positions: Vec<usize> = records
+        .iter()
+        .enumerate()
+        .filter(|(_, record)| record.kind == "user_message" || record.kind == "assistant_message")
+        .map(|(index, _)| index)
+        .collect();
+    if text_positions.len() <= 1 {
+        return (
+            records,
+            "order=observation-seq",
+            "Turns are in COS observation sequence order.".to_owned(),
+        );
+    }
+    match reconstruct_parent_chain(&records, &text_positions) {
+        Ok(chain) => {
+            let mut leading_images = Vec::new();
+            let mut trailing_images: HashMap<usize, Vec<usize>> = HashMap::new();
+            let mut last_text: Option<usize> = None;
+            for (index, record) in records.iter().enumerate() {
+                if record.kind == "user_message" || record.kind == "assistant_message" {
+                    last_text = Some(index);
+                } else if let Some(prev) = last_text {
+                    trailing_images.entry(prev).or_default().push(index);
+                } else {
+                    leading_images.push(index);
+                }
+            }
+            let mut slots: Vec<Option<CosMessageRecord>> = records.into_iter().map(Some).collect();
+            let mut ordered = Vec::with_capacity(slots.len());
+            for index in leading_images {
+                if let Some(record) = slots[index].take() {
+                    ordered.push(record);
+                }
+            }
+            for index in chain {
+                if let Some(record) = slots[index].take() {
+                    ordered.push(record);
+                }
+                if let Some(images) = trailing_images.remove(&index) {
+                    for image_index in images {
+                        if let Some(record) = slots[image_index].take() {
+                            ordered.push(record);
+                        }
+                    }
+                }
+            }
+            (
+                ordered,
+                "order=parent-chain",
+                "Turns are ordered by ChatGPT parentId links; unobserved messages or branches may still be absent.".to_owned(),
+            )
+        }
+        Err(reason) => (
+            records,
+            "order=observation-seq",
+            format!(
+                "Turns are in COS observation sequence order (parentId chain not used: {reason}); \
+                 this need not equal the original ChatGPT message order."
+            ),
+        ),
+    }
+}
+
+fn reconstruct_parent_chain(
+    records: &[CosMessageRecord],
+    text_positions: &[usize],
+) -> std::result::Result<Vec<usize>, String> {
+    let mut assistants: HashMap<&str, usize> = HashMap::new();
+    for &index in text_positions {
+        let record = &records[index];
+        if record.kind == "assistant_message" {
+            let Some(message_id) = record.message_id.as_deref() else {
+                return Err("assistant message lacks messageId".to_owned());
+            };
+            if assistants.insert(message_id, index).is_some() {
+                return Err("duplicate assistant messageId".to_owned());
+            }
+        }
+    }
+    let mut roots = Vec::new();
+    let mut children_by_assistant: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut unobserved_parents = 0usize;
+    for &index in text_positions {
+        let record = &records[index];
+        if record.kind != "user_message" {
+            continue;
+        }
+        match record.parent_id.as_deref() {
+            None | Some("") | Some("root") => roots.push(index),
+            Some(parent_id) if assistants.contains_key(parent_id) => {
+                children_by_assistant
+                    .entry(parent_id)
+                    .or_default()
+                    .push(index);
+            }
+            Some(_) => unobserved_parents += 1,
+        }
+    }
+    if unobserved_parents > 0 {
+        let noun = if unobserved_parents == 1 {
+            "prompt names"
+        } else {
+            "prompts name"
+        };
+        return Err(format!("{unobserved_parents} {noun} an unobserved parent"));
+    }
+    if roots.is_empty() {
+        return Err("no root prompt in observed messages".to_owned());
+    }
+    if roots.len() > 1 {
+        return Err(format!(
+            "{} root prompts observed (edited or branched)",
+            roots.len()
+        ));
+    }
+    if children_by_assistant
+        .values()
+        .any(|children| children.len() > 1)
+    {
+        return Err("multiple prompts reply to one assistant message (branched)".to_owned());
+    }
+    let mut unreferenced = Vec::new();
+    let mut pairs = Vec::new();
+    for &index in text_positions {
+        let record = &records[index];
+        if record.kind != "assistant_message" {
+            continue;
+        }
+        let message_id = record
+            .message_id
+            .as_deref()
+            .expect("assistant messageId was validated");
+        if let Some(children) = children_by_assistant.get(message_id) {
+            pairs.push((index, children[0]));
+        } else {
+            unreferenced.push(index);
+        }
+    }
+    if unreferenced.len() > 1 {
+        return Err(format!(
+            "{} unreferenced assistant answers (interim or unlinked)",
+            unreferenced.len()
+        ));
+    }
+    if pairs.len() >= 2 {
+        let mut seen_cseq = HashSet::new();
+        for &(assistant_idx, _) in &pairs {
+            let Some(cseq) = records[assistant_idx].content_seq else {
+                return Err("missing contentSeq on linked answers".to_owned());
+            };
+            if !seen_cseq.insert(cseq) {
+                return Err("duplicate contentSeq on linked answers".to_owned());
+            }
+        }
+        pairs.sort_by_key(|&(assistant_idx, _)| {
+            records[assistant_idx]
+                .content_seq
+                .expect("content_seq validated")
+        });
+        let by_cseq: Vec<usize> = pairs.iter().map(|&(a, _)| a).collect();
+        let origins: Option<Vec<u64>> = pairs.iter().map(|&(a, _)| records[a].origin).collect();
+        if let Some(origins) = origins {
+            if origins.iter().copied().collect::<HashSet<_>>().len() == origins.len() {
+                let mut by_origin = pairs.clone();
+                by_origin.sort_by_key(|&(a, _)| records[a].origin.expect("origin present"));
+                if by_origin.iter().map(|&(a, _)| a).collect::<Vec<_>>() != by_cseq {
+                    return Err("assistant contentSeq disagrees with origin".to_owned());
+                }
+            }
+        }
+        let seqs: Option<Vec<u64>> = pairs.iter().map(|&(a, _)| records[a].seq).collect();
+        if let Some(seqs) = seqs {
+            if seqs.iter().copied().collect::<HashSet<_>>().len() == seqs.len() {
+                let mut by_seq = pairs.clone();
+                by_seq.sort_by_key(|&(a, _)| records[a].seq.expect("seq present"));
+                if by_seq.iter().map(|&(a, _)| a).collect::<Vec<_>>() != by_cseq {
+                    return Err("assistant contentSeq disagrees with observation seq".to_owned());
+                }
+            }
+        }
+    }
+    let mut chain = Vec::with_capacity(text_positions.len());
+    chain.push(roots[0]);
+    for (assistant_idx, user_idx) in pairs {
+        chain.push(assistant_idx);
+        chain.push(user_idx);
+    }
+    if let Some(&last_assistant) = unreferenced.first() {
+        chain.push(last_assistant);
+    }
+    if chain.len() != text_positions.len() {
+        return Err("observed messages do not form a single chain".to_owned());
+    }
+    let mut last_authored: Option<i64> = None;
+    for &index in &chain {
+        if let Some(authored) = records[index].authored_at {
+            if last_authored.is_some_and(|prev| authored < prev) {
+                return Err("authoredAt timestamps contradict parentId chain".to_owned());
+            }
+            last_authored = Some(authored);
+        }
+    }
+    Ok(chain)
+}
+
 /// COS uses Unix milliseconds for both observed and authored timestamps.
 fn cos_time(value: &Value) -> Option<DateTime<Utc>> {
     value.as_i64().and_then(DateTime::from_timestamp_millis)
@@ -347,7 +579,6 @@ fn session_record(
     let mut notes = vec![
         "COS records only observed ChatGPT messages; history, tool activity, revisions, and attachments may be absent. This is not a complete account export.".to_owned(),
         "COS session start/update timestamps describe COS's recording, not the original ChatGPT conversation.".to_owned(),
-        "Turns are in COS observation sequence order; this need not equal the original ChatGPT message order.".to_owned(),
     ];
     let mut gaps = vec![crate::model::ReadGap {
         span: ByteSpan { start: 0, end: 0 },
@@ -478,8 +709,10 @@ fn session_record(
                     end: offset.saturating_add(record.len),
                 };
                 offset = span.end;
-                let record_kind = match record.value["kind"].as_str() {
-                    Some(kind @ ("user_message" | "assistant_message" | "native_image")) => kind,
+                let record_kind: &'static str = match record.value["kind"].as_str() {
+                    Some("user_message") => "user_message",
+                    Some("assistant_message") => "assistant_message",
+                    Some("native_image") => "native_image",
                     Some("tool_call") => continue, // COS tool-call metadata is not provider-authored conversation text.
                     _ => {
                         gap(span, format!("{member}: unrecognized-kind"), &mut gaps);
@@ -503,14 +736,23 @@ fn session_record(
                 if record_kind == "native_image" {
                     let (turn, msg_artifacts) =
                         normalize_native_image(&record.value, path, &member, span, record.revision);
-                    message_records.push((
-                        record.value["seq"].as_u64(),
+                    message_records.push(CosMessageRecord {
+                        seq: record.value["seq"].as_u64(),
                         member,
+                        kind: record_kind,
+                        message_id: record.value["messageId"]
+                            .as_str()
+                            .filter(|id| !id.is_empty())
+                            .map(str::to_owned),
+                        parent_id: None,
+                        content_seq: record.value["contentSeq"].as_u64(),
+                        origin: record.value["origin"].as_u64(),
+                        authored_at: record.value["authoredAt"].as_i64(),
                         turn,
                         span,
-                        record.digest,
-                        msg_artifacts,
-                    ));
+                        digest: record.digest,
+                        artifacts: msg_artifacts,
+                    });
                     continue;
                 }
                 let Some(message_id) = record.value["messageId"]
@@ -559,10 +801,19 @@ fn session_record(
                 let chars = record.value["message"]["chars"]
                     .as_u64()
                     .and_then(|c| usize::try_from(c).ok());
-                message_records.push((
-                    record.value["seq"].as_u64(),
+                message_records.push(CosMessageRecord {
+                    seq: record.value["seq"].as_u64(),
                     member,
-                    Turn {
+                    kind: record_kind,
+                    message_id: Some(message_id.to_owned()),
+                    parent_id: record.value["parentId"]
+                        .as_str()
+                        .filter(|parent| !parent.is_empty())
+                        .map(str::to_owned),
+                    content_seq: record.value["contentSeq"].as_u64(),
+                    origin: record.value["origin"].as_u64(),
+                    authored_at: record.value["authoredAt"].as_i64(),
+                    turn: Turn {
                         origin: None,
                         text_truncated: truncated.then_some(true),
                         text_chars: if truncated { chars } else { None },
@@ -584,24 +835,22 @@ fn session_record(
                         tool: None,
                     },
                     span,
-                    record.digest,
-                    projected.artifacts,
-                ));
+                    digest: record.digest,
+                    artifacts: projected.artifacts,
+                });
             }
         }
     }
-    message_records.sort_by(|a, b| {
-        a.0.unwrap_or(u64::MAX)
-            .cmp(&b.0.unwrap_or(u64::MAX))
-            .then(a.1.cmp(&b.1))
-    });
+    let (message_records, order_option, order_note) = order_cos_messages(message_records);
+    notes.push(order_note);
     let mut session_artifacts = Vec::new();
-    for (_, _, mut turn, span, digest, msg_artifacts) in message_records {
+    for record in message_records {
+        let mut turn = record.turn;
         turn.ordinal = turns.len();
         turns.push(turn);
-        read_spans.push(span);
-        read_hashes.push(digest);
-        for artifact in msg_artifacts {
+        read_spans.push(record.span);
+        read_hashes.push(record.digest);
+        for artifact in record.artifacts {
             if session_artifacts.len() >= MAX_ARTIFACT_REFERENCES {
                 break;
             }
@@ -671,7 +920,11 @@ fn session_record(
         source_prefix_sha256: None,
         producer: Some("chat-on-steroids".to_owned()),
         projection: crate::model::SESSION_SCHEMA.to_owned(),
-        projection_options: vec!["format=cos".to_owned(), "coverage=observed".to_owned()],
+        projection_options: vec![
+            "format=cos".to_owned(),
+            "coverage=observed".to_owned(),
+            order_option.to_owned(),
+        ],
         observed_at: Utc::now(),
         ranges: vec![ReadRange {
             kind: ReadRangeKind::Tail,

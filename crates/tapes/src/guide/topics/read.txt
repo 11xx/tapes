@@ -83,7 +83,10 @@ PAGE ONE RECORDING
   discovery: capture/verify batches plus constant metadata/cursor queries.
   Native indexes cover session_id and message_id,id. SQLite scans/sorts the
   session for ordered pages; response bounds do not bound engine work.
-  OpenCode API and supplied JSON/ZIP exports have no recording positions.
+  OpenCode API and supplied JSON/ZIP/COS inputs (`--input`) have no recording
+  positions and are refused (exit 2); use `tapes timeline <id> --input PATH
+  --sizes` and `tapes show <id> --input PATH --turns FIRST..LAST` (or `--tail
+  all`) for supplied inputs instead.
 
   Refusals are public library values. CLI JSON uses tapes-recording-error/1,
   refusal.kind and a nonzero exit for oversized, scan-budget, changed,

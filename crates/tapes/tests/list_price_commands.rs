@@ -164,7 +164,7 @@ fn each_command_carries_the_estimate_with_a_table() {
     assert_eq!(store.json(&["list"], true)["schema"], "tapes-list/11");
     assert_eq!(
         store.json(&["show", SESSION], true)["schema"],
-        "tapes-session/24"
+        "tapes-session/25"
     );
     assert_eq!(
         store.json(&["stats", SESSION], true)["schema"],

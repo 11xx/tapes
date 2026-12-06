@@ -11,7 +11,7 @@ use crate::event::ToolEvent;
 use crate::measurement::{MeasurementCompleteness, MeasurementReason};
 use crate::usage::UsageDetail;
 
-pub const SESSION_SCHEMA: &str = "tapes-session/24";
+pub const SESSION_SCHEMA: &str = "tapes-session/25";
 /// How the recording identifies the session's launch mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -1427,15 +1427,18 @@ pub struct TranscriptEvidence {
     pub text_tail: Option<TextTailEvidence>,
 }
 
-/// Why a transcript is not the whole session, one entry per cause. The two
-/// halves call for different recoveries: a window is reopened wider with
-/// `--tail` or `export`; a source bound was reached by the reader itself, and
-/// no request through `tapes` reaches past it.
+/// Why a transcript is not the whole session, one entry per cause. The causes
+/// call for different recoveries: a window is reopened wider with `--tail`, a
+/// turn-ordinal range is widened with `--turns` or dropped, and a source bound
+/// was reached by the reader itself.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Truncation {
     /// The requested turn window dropped turns the read had produced.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window: Option<TurnWindow>,
+    /// An explicit `--turns FIRST..LAST` slice omitted turns outside the range.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub range: Option<TurnRange>,
     /// Bounds the source read reached. How much lies beyond each is unknown.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub source: Vec<SourceBound>,
@@ -1443,7 +1446,7 @@ pub struct Truncation {
 
 impl Truncation {
     pub fn is_empty(&self) -> bool {
-        self.window.is_none() && self.source.is_empty()
+        self.window.is_none() && self.range.is_none() && self.source.is_empty()
     }
 
     /// A window that dropped turns, or nothing when every turn fit.
@@ -1533,6 +1536,17 @@ fn is_true(value: &bool) -> bool {
 pub struct OrdinalRange {
     pub first: usize,
     pub last: usize,
+}
+
+/// An explicit inclusive turn-ordinal slice (`--turns FIRST..LAST`) that left
+/// turns before `first` or after `last` outside the returned transcript.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnRange {
+    pub first: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last: Option<usize>,
+    pub omitted_before: usize,
+    pub omitted_after: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1997,6 +2011,87 @@ impl Transcript {
             projection: None,
             kinds: None,
             locations: None,
+        }
+    }
+
+    /// Keep only turns whose ordinal lies in the inclusive range
+    /// `first..=last` (or `first..` when `last` is `None`). Omitted turns
+    /// before and after the range are counted under `truncation.range`.
+    pub fn slice_ordinals(&mut self, first: usize, last: Option<usize>) {
+        let mut omitted_before = 0;
+        let mut omitted_after = 0;
+        self.turns.retain(|turn| {
+            if turn.ordinal < first {
+                omitted_before += 1;
+                false
+            } else if last.is_some_and(|end| turn.ordinal > end) {
+                omitted_after += 1;
+                false
+            } else {
+                true
+            }
+        });
+        self.truncation.range = (omitted_before > 0 || omitted_after > 0).then_some(TurnRange {
+            first,
+            last,
+            omitted_before,
+            omitted_after,
+        });
+        self.truncated = !self.truncation.is_empty();
+        if let Some(text_tail) = &mut self.text_tail {
+            let returned = self
+                .turns
+                .iter()
+                .filter(|turn| matches!(turn.kind, TurnKind::Operator | TurnKind::Assistant))
+                .count();
+            text_tail.returned = returned;
+            if returned > 0 {
+                text_tail.empty_reason = None;
+            } else if text_tail.empty_reason.is_none() {
+                text_tail.empty_reason = Some(EmptyTextTailReason::NoOperatorAssistantTextInRead);
+            }
+        }
+    }
+
+    /// Keep only the newest `tail` turns after any earlier slicing, updating
+    /// `truncation.window` and `truncated` honestly.
+    pub fn apply_tail(&mut self, tail: usize) {
+        let total = self.turns.len();
+        if total > tail {
+            self.turns.drain(..total - tail);
+        }
+        let returned = self.turns.len();
+        let exact = self
+            .truncation
+            .window
+            .as_ref()
+            .is_none_or(|window| window.omitted_exact);
+        if total > returned || !exact {
+            self.truncation.window = Some(TurnWindow {
+                returned,
+                omitted: total - returned,
+                omitted_from: End::Head,
+                bound: tail,
+                ordinals: ordinal_range(&self.turns),
+                omitted_exact: exact,
+            });
+        }
+        self.truncated = !self.truncation.is_empty();
+        if let Some(text_tail) = &mut self.text_tail {
+            let text_returned = self
+                .turns
+                .iter()
+                .filter(|turn| matches!(turn.kind, TurnKind::Operator | TurnKind::Assistant))
+                .count();
+            text_tail.requested = tail;
+            text_tail.returned = text_returned;
+            text_tail.empty_reason = if text_returned > 0 {
+                None
+            } else if tail == 0 {
+                Some(EmptyTextTailReason::ZeroRequestedTail)
+            } else {
+                Some(EmptyTextTailReason::NoOperatorAssistantTextInRead)
+            };
         }
     }
 
@@ -2904,6 +2999,7 @@ mod tests {
     fn truncation_names_each_cause_and_derives_the_flag() {
         let truncation = Truncation {
             window: Truncation::window(100, 147, 100),
+            range: None,
             source: vec![
                 SourceBound::FileTail {
                     bytes: 4 * 1024 * 1024,

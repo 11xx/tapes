@@ -3,7 +3,9 @@ READ A SUPPLIED EXPORT
   tapes show <id> --input <path> --input-format openai --json
   tapes list --input <path> --input-format perplexity --json
   tapes list --input ~/.config/chat-on-steroids/sessions --input-format cos --json
-  tapes show <chatgpt-id> --input ~/.config/chat-on-steroids/sessions --input-format cos --json
+  tapes timeline <chatgpt-id> --input ~/.config/chat-on-steroids/sessions --input-format cos --sizes
+  tapes show <chatgpt-id> --input ~/.config/chat-on-steroids/sessions --input-format cos --turns 0..10
+  tapes show <chatgpt-id> --input ~/.config/chat-on-steroids/sessions --input-format cos --tail all
   tapes show --occurrence <coordinate> --input <path> --json
   tapes export <id> --input <path> --bundle <dir>
   tapes export <id> --input <path> --bundle <dir> --evidence
@@ -47,9 +49,15 @@ READ A SUPPLIED EXPORT
   files are read as regular files under the same scan, record, resident and
   member bounds as supplied exports; malformed or skipped messages report gaps.
   No network is used. This is *observed* conversation coverage only: ChatGPT
-  history, edits, attachments, tool activity or virtualized turns can be absent,
-  and COS observation order need not reproduce historical order. A gap always
-  marks that uncertainty. COS session timestamps are not original chat times.
+  history, edits, attachments, tool activity or virtualized turns can be absent;
+  a `cos-observation-only` gap always marks that uncertainty, and COS session
+  timestamps are not original chat times. When observed messages form a single
+  unambiguous `parentId` chain without conflicting `authoredAt` timestamps or
+  assistant sequence keys, turns are ordered along that chain (`order=parent-chain`
+  in `read.projection_options`, with `native_image` turns kept beside their
+  preceding message); when edits, branches, unobserved parents, or interim
+  unlinked answers prevent a unique chain, turns remain in COS observation `seq`
+  order (`order=observation-seq`) with a note naming why.
   Multiple COS sessions recording the same conversation retain distinct
   occurrences; select one with --occurrence. Unlike a single-file export,
   COS has no single provenance file, so `export --evidence` refuses it.
@@ -128,6 +136,11 @@ READ A SUPPLIED EXPORT
   normalized result. Scan, decoded, record, member, resident, and
   serialized-output budgets are finite and configurable with `--scan-bytes`,
   `--decoded-bytes`, `--record-bytes`, `--resident-bytes`, and `--output-bytes`.
+  Use `timeline <id> --input PATH --sizes` to inspect turn ordinals and sizes
+  without hitting `--output-bytes`, then fetch slices with `show <id> --input
+  PATH --turns FIRST..LAST` (or `--tail all` / `--full`, which lift the 100-turn
+  display window while keeping the supplied byte budgets; `--output-bytes` is
+  checked after `--turns`, kind filtering, `--tail`, and `--turn-chars`).
   Every byte flag takes a count or a size: a bare or `iB` unit is binary
   (`64k` and `64KiB` are 65536 bytes) and a `B` unit is decimal (`64KB` is 64000).
   Oversized records and malformed
@@ -137,8 +150,10 @@ READ A SUPPLIED EXPORT
   export --evidence copies the conversation record's span and each associated
   report's member verbatim into <bundle>.evidence/, named by SHA-256 (keeping
   `.md` or `.html` for Markdown and HTML exports and `.json` for JSON records),
-  with a manifest of where every byte came from; unsupported history-page and
-  child-qualified reads refuse a supplied export explicitly.
+  with a manifest of where every byte came from; cursor-paged native commands
+  (`read`, `page`, `history-search`, `metadata`) and child-qualified reads
+  refuse supplied inputs explicitly (exiting 2 and pointing to `timeline` and
+  `show --turns`).
   Mapping inputs retain bounded graph nodes and edges beside the selected path;
   associated reports retain bounded bodies and citation spans as artifacts,
   including when their backing conversation is unresolved.

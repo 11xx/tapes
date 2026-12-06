@@ -326,6 +326,7 @@ mod tests {
         let lineage = Lineage {
             truncation: Truncation {
                 window: None,
+                range: None,
                 source: vec![SourceBound::FileTail { bytes: 4_194_304 }],
             },
             notes: vec!["The store was not exhausted.".to_owned()],

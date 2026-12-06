@@ -504,6 +504,13 @@ pub trait Backend: Send + Sync {
     /// locating it again; the transcript read may still need to open the
     /// underlying record to collect turns.
     fn transcript(&self, session: &Session, tail: usize) -> Result<Transcript>;
+    /// Read a transcript for in-process slicing, filtering, or payload-free
+    /// projection before the caller checks the serialized `--output-bytes`
+    /// budget. Native backends have no output-bytes check and delegate to
+    /// [`transcript`](Self::transcript).
+    fn transcript_unbudgeted(&self, session: &Session, tail: usize) -> Result<Transcript> {
+        self.transcript(session, tail)
+    }
     /// Whether the backend has a whole-recording search reader.
     fn supports_full_search(&self) -> bool {
         false
@@ -2089,6 +2096,7 @@ impl StreamedTranscript {
             turns,
             Truncation {
                 window,
+                range: None,
                 source: self.source_bounds.clone(),
             },
             self.trailing_record.clone(),
@@ -3122,6 +3130,7 @@ where
 pub(crate) fn read_bounds(read: &Jsonl) -> Truncation {
     Truncation {
         window: None,
+        range: None,
         source: read
             .truncated
             .then_some(SourceBound::FileTail {
@@ -3422,6 +3431,7 @@ fn transcript_with_facts(
     }
     let truncation = Truncation {
         window: Truncation::window(turns.len(), total, tail),
+        range: None,
         source: read
             .truncated
             .then_some(SourceBound::FileTail {

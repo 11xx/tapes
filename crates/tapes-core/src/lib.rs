@@ -1781,6 +1781,26 @@ pub fn show_with_backends(
     Ok(transcript)
 }
 
+/// As [`show_with_backends`], deferring any supplied-input `--output-bytes`
+/// check so the caller can slice, filter, or cap turn text before enforcing
+/// the serialized budget.
+pub fn show_unbudgeted_with_backends(
+    backends: &[Box<dyn Backend>],
+    selection: Selection,
+    tail: usize,
+) -> Result<Transcript> {
+    let resolved = selection.resolve(backends)?;
+    let mut transcript = declared_transcript_unbudgeted(
+        backends[resolved.backend_index].as_ref(),
+        &resolved.session,
+        tail,
+    )?;
+    transcript
+        .notes
+        .extend(resolved.diagnostics.latest_warnings(&resolved.session));
+    Ok(transcript)
+}
+
 /// A bounded transcript that names the kinds its harness can record.
 pub(crate) fn declared_transcript(
     backend: &dyn Backend,
@@ -1788,6 +1808,18 @@ pub(crate) fn declared_transcript(
     tail: usize,
 ) -> Result<Transcript> {
     let mut transcript = backend.transcript(session, tail)?;
+    transcript.kinds = Some(backend.kinds());
+    Ok(transcript)
+}
+
+/// As [`declared_transcript`], deferring any supplied-input `--output-bytes`
+/// check for callers that project away turn payloads or narrow the transcript.
+pub(crate) fn declared_transcript_unbudgeted(
+    backend: &dyn Backend,
+    session: &Session,
+    tail: usize,
+) -> Result<Transcript> {
+    let mut transcript = backend.transcript_unbudgeted(session, tail)?;
     transcript.kinds = Some(backend.kinds());
     Ok(transcript)
 }

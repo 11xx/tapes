@@ -1,11 +1,13 @@
 PROBE BEFORE EXPORTING
-  tapes show <id> --tail 40      A window, costing no bundle.
+  tapes timeline <id> --sizes    Map turn ordinals, kinds, char counts, tools, and artifacts before reading payloads; pass --full for whole-recording ordinals.
+  tapes show <id> --tail 40      Newest N turns (--tail all for every read turn), costing no bundle.
+  tapes show <id> --turns 0..10  Inclusive 0-based turn slice (streams whole-recording ordinals on installed stores; also takes N, A.., ..B).
   tapes show <id> --turn-chars 2000  Cap each turn’s readable text, naming omitted characters.
-  tapes show <id> --json         tapes-session/24 turns, typed context events, locations, and bounded read, graph, artifact, terminal, and recorded launch evidence.
+  tapes show <id> --json         tapes-session/25 turns, typed context events, locations, and bounded read, graph, artifact, terminal, and recorded launch evidence.
   tapes show <id> --exchange     Operator and assistant turns only, timestamps and ordinals kept; the name for --only operator,assistant.
   tapes show <id> --only operator --origin person  Operator turns with recorded person origin.
   tapes show <id> --omit tool    Every turn but tool calls and results; --only and --omit take kind labels, and export takes both.
-  tapes show <id> --full         Every turn of an Antigravity, Claude, Codex, Pi, or OpenCode session, streamed past the read bounds; --json streams it too.
+  tapes show <id> --full         Every turn of an installed recording streamed past read bounds, or every read turn of a supplied --input within its byte budgets; --json streams installed reads too.
   tapes events <id> --json       Typed tool calls, results, pairs, and content parts.
   tapes capture <id> --json      The recording's store class and custody state.
   tapes usage <id> --json        Tokens, cost, quota observations, and turn counts.
@@ -25,16 +27,22 @@ PROBE BEFORE EXPORTING
   tapes usage <id> --by commit   One session divided across its repository's commits.
   tapes endings --here --json    What each session of a project ends on.
 
-  show returns the last 100 turns unless --tail says otherwise, and marks the
-  result truncated whenever it dropped any. It is the probe, not the archive;
-  export is what takes every turn the reader could reach. JSON says why under
-  `truncation`: a `window` names how many turns were returned and how many
-  earlier ones the --tail bound omitted, which a larger --tail or export
-  recovers; `source` lists bounds the reader itself reached (a file tail, a
-  store page, cut turn text, gaps in a supplied input). Wider turn windows retain source bounds;
-  `--read-bytes` widens the file tail (4MiB by default, at most 1GiB), `show
-  --full` streams a whole session past it and past OpenCode's store page, and
-  explicit page reads reach older Claude or Codex file history. `read`
+  show returns the last 100 turns unless --tail, --turns, or --full says
+  otherwise, and marks the result truncated whenever it dropped any. Pass
+  `--tail all` for every turn the read reached, `--turns FIRST..LAST` for an
+  inclusive 0-based ordinal slice (N, A..B, A.., or ..B; installed stores
+  stream from ordinal 0 so turn numbers match `--full`), or `--full` for every
+  turn. It is the probe, not the archive; export is what takes every turn the
+  reader could reach. JSON says why under `truncation`: a `window` names how
+  many turns were returned and how many earlier ones the --tail bound omitted,
+  which a larger --tail or `--tail all` recovers; `range` names the requested
+  `--turns` bounds and how many earlier or later turns fell outside them;
+  `source` lists bounds the reader itself reached (a file tail, a store page,
+  cut turn text, gaps in a supplied input). Wider turn windows retain source
+  bounds; `--read-bytes` widens the file tail (4MiB by default, at most 1GiB),
+  `show --full` and `show --turns` stream a whole session past it and past
+  OpenCode's store page, and explicit page reads reach older Claude or Codex
+  file history. `read`
   includes `source_prefix_digest` when a streaming full read or a pinned
   history walk establishes a prefix: algorithm `sha256`, lowercase hex `value`, and `span` from byte zero
   to `source_length` (exclusive). It hashes source bytes, including malformed
@@ -62,8 +70,10 @@ PROBE BEFORE EXPORTING
   says that the session is stopped now or that the account is currently
   available. A later recorded token total remains independent. An empty text
   tail carries the reason it has no operator or assistant text.
-  Human output says the same in its closing notes, recommending only the
-  recovery that works.
+  Human output frames the turns with a `# <harness> <id>` header and top and
+  bottom `# turns:` summary lines (so piping through `head` or `tail` never
+  hides partiality, coverage gaps, or footer notes) and says the full details
+  in its closing notes, recommending only the recovery that works.
 
   Antigravity, Claude, Pi and Codex report `session.model_observation`: `mixed` means
   more than one model/effort pair was observed, `distinct_observed` counts
@@ -115,23 +125,31 @@ PROBE BEFORE EXPORTING
   parts and other metadata retain their own bounds.
 
   timeline <id> or timeline --here projects each turn as ordinal, kind and ts
-  under tapes-timeline/1, without text or payloads. Ordinals use show's
-  zero-based coordinate. Missing timestamps are omitted (a dash in human output).
-  Selection, scope and read bounds follow stats; --full streams every selected
-  recording. JSON groups records by session with truncation and read notes;
-  human output is one line per turn. A selected session that cannot be read
-  fails the command.
+  under tapes-timeline/2, without text or payloads. Pass `--sizes` to add per-turn
+  character count, tool name, and artifact kinds so you can size follow-up
+  `show --turns` slices before loading large payloads. Ordinals use show's
+  zero-based coordinate; on a partial bounded read, ordinals start at 0 from the
+  read window rather than session start, and human output prints `#` partial-read
+  lines at top and bottom (pass `--full` for whole-recording ordinals). Missing
+  timestamps are omitted (a dash in human output). Selection, scope and read
+  bounds follow stats; `--full` streams every installed recording or reads every
+  turn within a supplied input's budgets. JSON groups records by session with
+  `truncated`, optional `truncation`, and `notes`; human output is one line per
+  turn when complete, plus `#` lines when partial or carrying notes. A selected
+  session that cannot be read fails the command.
 
-  Every turn carries an `ordinal`, its zero-based place in the session's
-  normalized sequence. On a file-backed session (antigravity, claude, codex, pi) it is kept
-  under any window: `--tail 1` returns the turn with the last ordinal, and the
-  window names the range it holds. On an OpenCode API session the read is
-  paged, so a window that stopped fetching (`omitted_exact: false`) numbers
-  from the oldest turn it fetched and a wider request renumbers; there the
-  durable coordinate is `native_id`, which OpenCode always records. With the
-  source descriptor, the session id, and `source.location` (where tapes read
-  it from, opaque) that is what to write down when filing something a session
-  produced. Human output prints the ordinal in each turn heading.
+  Every turn carries an `ordinal`, its zero-based place in the read's normalized
+  sequence. Within one read, `--tail` keeps those ordinals (`--tail 1` returns
+  the last ordinal and the window names the range it holds). When a bounded file
+  read hits `--read-bytes` (4MiB default), ordinals count from the oldest turn
+  in that byte tail rather than session start; pass `--full`, `show --turns`, or
+  `timeline --full` for whole-recording ordinals from turn 0. On an OpenCode API
+  session the read is paged, so a window that stopped fetching (`omitted_exact:
+  false`) numbers from the oldest turn it fetched and a wider request renumbers;
+  there the durable coordinate is `native_id`, which OpenCode always records.
+  With the source descriptor, the session id, and `source.location` (where tapes
+  read it from, opaque) that is what to write down when filing something a
+  session produced. Human output prints the ordinal in each turn heading.
   A turn record_ref.part_index is its normalized position within the source
   record. A content part repeats that parent coordinate and adds
   content_part_index for its position within the turn; any native pointer

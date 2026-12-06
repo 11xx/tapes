@@ -184,6 +184,48 @@ impl InputBackend {
             })
             .collect()
     }
+
+    fn build_transcript(&self, session: &Session, tail: usize) -> Result<Transcript> {
+        let dataset = self.dataset()?;
+        let occurrence = session
+            .occurrence
+            .as_deref()
+            .ok_or_else(|| anyhow!("supplied session has no occurrence coordinate"))?;
+        let occurrence = dataset
+            .occurrences
+            .iter()
+            .find(|candidate| candidate.session.occurrence.as_deref() == Some(occurrence))
+            .ok_or_else(|| anyhow!("supplied session occurrence was not reached in this input"))?;
+        let mut transcript = input_transcript(occurrence, tail)?;
+        if occurrence.collection_gaps > 0 {
+            for diagnostic in dataset.diagnostics.iter().take(16) {
+                if !transcript.notes.contains(diagnostic) {
+                    transcript.notes.push(diagnostic.clone());
+                }
+            }
+            if dataset.diagnostics.len() > 16 {
+                transcript.notes.push(format!(
+                    "{} additional collection diagnostics are available through list",
+                    dataset.diagnostics.len() - 16
+                ));
+            }
+        }
+        Ok(transcript)
+    }
+}
+
+/// Enforce the supplied-input `--output-bytes` budget on a finalized transcript
+/// (after any `--turns`, kind filter, `--tail`, or `--turn-chars` narrowing).
+pub fn check_output_bytes(transcript: &Transcript, limit: u64) -> Result<()> {
+    let output_bytes = serde_json::to_vec(transcript)?.len() as u64;
+    if output_bytes > limit {
+        bail!(
+            "serialized supplied transcript is {output_bytes} bytes, above the --output-bytes limit of {limit} \
+             (narrow with --tail N, --turns FIRST..LAST, --turn-chars N, or raise --output-bytes up to {})",
+            crate::model::human_bytes(MAX_OUTPUT_BYTES)
+        );
+    }
+    Ok(())
 }
 
 impl Backend for InputBackend {
@@ -311,38 +353,13 @@ impl Backend for InputBackend {
     }
 
     fn transcript(&self, session: &Session, tail: usize) -> Result<Transcript> {
-        let dataset = self.dataset()?;
-        let occurrence = session
-            .occurrence
-            .as_deref()
-            .ok_or_else(|| anyhow!("supplied session has no occurrence coordinate"))?;
-        let occurrence = dataset
-            .occurrences
-            .iter()
-            .find(|candidate| candidate.session.occurrence.as_deref() == Some(occurrence))
-            .ok_or_else(|| anyhow!("supplied session occurrence was not reached in this input"))?;
-        let mut transcript = input_transcript(occurrence, tail)?;
-        if occurrence.collection_gaps > 0 {
-            for diagnostic in dataset.diagnostics.iter().take(16) {
-                if !transcript.notes.contains(diagnostic) {
-                    transcript.notes.push(diagnostic.clone());
-                }
-            }
-            if dataset.diagnostics.len() > 16 {
-                transcript.notes.push(format!(
-                    "{} additional collection diagnostics are available through list",
-                    dataset.diagnostics.len() - 16
-                ));
-            }
-        }
-        let output_bytes = serde_json::to_vec(&transcript)?.len() as u64;
-        if output_bytes > self.options.output_bytes {
-            bail!(
-                "serialized supplied transcript is {output_bytes} bytes, above the --output-bytes limit of {}",
-                self.options.output_bytes
-            );
-        }
+        let transcript = self.build_transcript(session, tail)?;
+        check_output_bytes(&transcript, self.options.output_bytes)?;
         Ok(transcript)
+    }
+
+    fn transcript_unbudgeted(&self, session: &Session, tail: usize) -> Result<Transcript> {
+        self.build_transcript(session, tail)
     }
 
     fn lineage(&self, _session: &Session) -> Result<Lineage> {
@@ -454,18 +471,13 @@ fn input_transcript(occurrence: &InputOccurrence, tail: usize) -> Result<Transcr
     };
     let truncation = Truncation {
         window: Truncation::window(turns.len(), total, tail),
+        range: None,
         source: (gap_count > 0)
             .then_some(SourceBound::InputCoverage { gaps: gap_count })
             .into_iter()
             .collect(),
     };
-    let mut notes = occurrence.notes.clone();
-    if gap_count > 0 && !notes.iter().any(|note| note.contains("coverage gap")) {
-        notes.push(format!(
-            "the supplied input has {} explicit coverage gap(s); this transcript is a known projection, not a complete collection",
-            gap_count
-        ));
-    }
+    let notes = occurrence.notes.clone();
     let mut transcript = Transcript::with_evidence(
         occurrence.session.clone(),
         turns,

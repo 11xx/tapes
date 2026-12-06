@@ -956,6 +956,7 @@ impl OpenCodeBackend {
             skipped_records_note(unreadable).into_iter().collect(),
             |returned, total| Truncation {
                 window: Truncation::window(returned, total, tail),
+                range: None,
                 source,
             },
         ))
@@ -2668,7 +2669,11 @@ fn paged_truncation(
             of: "messages".to_owned(),
         }),
     }
-    Truncation { window, source }
+    Truncation {
+        window,
+        range: None,
+        source,
+    }
 }
 
 /// OpenCode records a directory on the session itself and no later one, so
@@ -3106,6 +3111,7 @@ mod tests {
             let bounded =
                 parse_transcript(session.clone(), &[], 0, Vec::new(), |_, _| Truncation {
                     window: None,
+                    range: None,
                     source: vec![SourceBound::RecordPage {
                         records: 1,
                         of: "messages".to_owned(),

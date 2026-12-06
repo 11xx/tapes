@@ -2861,7 +2861,7 @@ fn supplied_citation_descriptors_are_bounded_in_show_and_export() {
         .unwrap();
     assert!(shown.status.success());
     let shown: Value = serde_json::from_slice(&shown.stdout).unwrap();
-    assert_eq!(shown["schema"], "tapes-session/24");
+    assert_eq!(shown["schema"], "tapes-session/25");
     let citation = &shown["artifacts"][0]["citations"][0];
     assert_eq!(citation["uri"]["chars"], 5_024);
     assert_eq!(
@@ -2902,7 +2902,7 @@ fn supplied_citation_descriptors_are_bounded_in_show_and_export() {
         })
         .unwrap();
     let bundle_json: Value = serde_json::from_slice(&fs::read(json_path).unwrap()).unwrap();
-    assert_eq!(bundle_json["schema"], "tapes-session/24");
+    assert_eq!(bundle_json["schema"], "tapes-session/25");
     assert_eq!(
         bundle_json["artifacts"][0]["citations"][0]["title"]["text"]
             .as_str()
@@ -7223,7 +7223,7 @@ fn show_full_streams_a_claude_recording_past_the_read_bound() {
 
     let json: Value =
         serde_json::from_str(&stdout(&["show", "full-claude", "--full", "--json"])).unwrap();
-    assert_eq!(json["schema"], "tapes-session/24");
+    assert_eq!(json["schema"], "tapes-session/25");
     assert_eq!(json["turns"].as_array().unwrap().len(), 50);
     assert_eq!(json["turns"][0]["text"], "opening request");
     assert_eq!(json["turns"][49]["ordinal"], 49);
@@ -12342,7 +12342,7 @@ fn show_remote_never_joins_the_local_liveness_registry() {
         String::from_utf8_lossy(&output.stderr)
     );
     let value: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(value["schema"], "tapes-session/24");
+    assert_eq!(value["schema"], "tapes-session/25");
     assert_eq!(value["session"]["id"], CODEX_ONE_ID);
     assert_eq!(value["session"]["source"]["replica"], "replica-host");
     assert!(
@@ -12394,7 +12394,7 @@ fn remote_older_reports_keep_written_zero_as_unpriced_evidence() {
         "tokens":{"input":40,"output":60}, "cost":{"usd":0},
         "accounting":{"basis":"summed-requests","coverage":"session"}});
     let list = serde_json::json!({"schema":"tapes-list/11","sort":"newest","sessions":[native.clone()],"scanned":1});
-    let show = serde_json::json!({"schema":"tapes-session/24","session":native,"turns":[],"truncated":false});
+    let show = serde_json::json!({"schema":"tapes-session/25","session":native,"turns":[],"truncated":false});
     let transport = root.path().join("ssh");
     fs::write(&transport, format!("#!/bin/sh\ncase \"$2\" in *list*) cat <<'JSON'\n{list}\nJSON\n;; *) cat <<'JSON'\n{show}\nJSON\n;; esac\n")).unwrap();
     fs::set_permissions(&transport, fs::Permissions::from_mode(0o700)).unwrap();
@@ -12536,7 +12536,7 @@ fn a_replica_that_cannot_answer_names_the_cause_and_the_destination() {
             "schema",
             "#!/bin/sh\necho '{\"schema\":\"tapes-list/999\",\"sort\":\"newest\",\"sessions\":[],\"unavailable\":[],\"unreadable\":[],\"unsearched\":[],\"scanned\":0,\"scan_truncated\":false}'\nexit 0\n",
             "unsupported remote schema tapes-list/999; this reader reads tapes-list/11",
-            "unsupported remote schema tapes-list/999; this reader reads tapes-session/24",
+            "unsupported remote schema tapes-list/999; this reader reads tapes-session/25",
         ),
         (
             "empty",
@@ -12758,7 +12758,7 @@ fn export_remote_runs_the_replica_export_and_tags_every_path() {
         .unwrap(),
     )
     .unwrap();
-    assert_eq!(written["schema"], "tapes-session/24");
+    assert_eq!(written["schema"], "tapes-session/25");
     assert!(
         !written["events"].as_array().unwrap().is_empty(),
         "the replica's export held no paired tool events: {written}"
@@ -13356,7 +13356,7 @@ fn timeline_projects_fixture_turns_without_payloads() {
             String::from_utf8_lossy(&output.stderr)
         );
         let value: Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(value["schema"], "tapes-timeline/1");
+        assert_eq!(value["schema"], "tapes-timeline/2");
         let session = value["sessions"]
             .as_array()
             .unwrap()
@@ -13597,7 +13597,7 @@ fn claude_content_carriers_survive_cli_views_and_bundle_export() {
         })
         .unwrap();
     let bundle: Value = serde_json::from_slice(&fs::read(json_path).unwrap()).unwrap();
-    assert_eq!(bundle["schema"], "tapes-session/24");
+    assert_eq!(bundle["schema"], "tapes-session/25");
     assert_eq!(bundle["content"]["references"], 2);
 }
 
@@ -14587,4 +14587,435 @@ fn read_json_busy_database_is_unavailable_and_retryable() {
     let error: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(error["refusal"]["kind"], "unavailable");
     assert_eq!(error["retryable"], true);
+}
+
+#[test]
+fn top_level_help_is_concise_while_subcommand_help_retains_full_contracts() {
+    let top = tapes().arg("--help").output().unwrap();
+    assert!(top.status.success());
+    let top_text = String::from_utf8(top.stdout).unwrap();
+    assert!(
+        top_text.len() <= 4_500,
+        "tapes --help should be a concise overview, got {} bytes:\n{top_text}",
+        top_text.len()
+    );
+    assert!(top_text.contains("tapes guide"), "{top_text}");
+    assert!(top_text.contains("Exit 2 is misuse"), "{top_text}");
+    assert!(top_text.contains("show"), "{top_text}");
+    assert!(top_text.contains("timeline"), "{top_text}");
+
+    let show = tapes().args(["show", "--help"]).output().unwrap();
+    assert!(show.status.success());
+    let show_text = String::from_utf8(show.stdout).unwrap();
+    assert!(show_text.contains("--turns"), "{show_text}");
+    assert!(show_text.contains("--tail"), "{show_text}");
+    assert!(show_text.contains("N|all"), "{show_text}");
+    assert!(show_text.contains("locations"), "{show_text}");
+}
+
+#[test]
+fn supplied_input_misuse_on_read_and_page_exits_2_with_recovery_commands() {
+    let input = supplied_fixture("chatgpt-export.json");
+    let input = input.to_str().unwrap();
+
+    let read_human = tapes()
+        .args(["read", "supplied-1", "--input", input])
+        .output()
+        .unwrap();
+    assert_eq!(read_human.status.code(), Some(2), "{read_human:?}");
+    let stderr = String::from_utf8_lossy(&read_human.stderr);
+    assert!(stderr.contains("tapes timeline"), "{stderr}");
+    assert!(stderr.contains("--turns"), "{stderr}");
+
+    let read_json = tapes()
+        .args(["read", "supplied-1", "--input", input, "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(read_json.status.code(), Some(2), "{read_json:?}");
+    let err_json: Value = serde_json::from_slice(&read_json.stdout).unwrap();
+    assert_eq!(err_json["schema"], "tapes-recording-error/1");
+    assert_eq!(err_json["retryable"], false);
+
+    let read_remote = tapes()
+        .args(["read", "supplied-1", "--remote", "example-host"])
+        .output()
+        .unwrap();
+    assert_eq!(read_remote.status.code(), Some(2), "{read_remote:?}");
+
+    let page = tapes()
+        .args(["page", "supplied-1", "--input", input])
+        .output()
+        .unwrap();
+    assert_eq!(page.status.code(), Some(2), "{page:?}");
+    let page_err = String::from_utf8_lossy(&page.stderr);
+    assert!(page_err.contains("not supported by page"), "{page_err}");
+    assert!(page_err.contains("tapes timeline"), "{page_err}");
+    assert!(page_err.contains("--turns"), "{page_err}");
+
+    let bad_range = tapes()
+        .args(["show", "supplied-1", "--input", input, "--turns", "0-5"])
+        .output()
+        .unwrap();
+    assert_eq!(bad_range.status.code(), Some(2), "{bad_range:?}");
+    let range_err = String::from_utf8_lossy(&bad_range.stderr);
+    assert!(range_err.contains("--turns 0..5"), "{range_err}");
+}
+
+#[test]
+fn show_turns_tail_all_and_timeline_sizes_work_on_large_installed_and_cos_sessions() {
+    // Part 1: >4 MiB Claude session verifying whole-recording ordinals on `--turns`
+    // and partial-read disclosure on bounded `timeline --sizes` and `show --tail all`.
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    let project = home.join(".claude/projects/project");
+    fs::create_dir_all(&project).unwrap();
+    let pad = "p".repeat(120 * 1024);
+    let mut body = String::new();
+    for i in 0..50usize {
+        let text = match i {
+            0 => format!("opening turn zero {pad}"),
+            2 => format!("turn two target {pad}"),
+            49 => "closing turn forty-nine".to_owned(),
+            _ => format!("middle turn {i} {pad}"),
+        };
+        let record = serde_json::json!({
+            "type": if i % 2 == 0 { "user" } else { "assistant" },
+            "sessionId": "large-claude",
+            "cwd": "/tmp/project",
+            "timestamp": "2026-01-01T10:00:00Z",
+            "message": {
+                "role": if i % 2 == 0 { "user" } else { "assistant" },
+                "content": text
+            }
+        });
+        body.push_str(&serde_json::to_string(&record).unwrap());
+        body.push('\n');
+    }
+    assert!(body.len() > 4 * 1024 * 1024);
+    fs::write(project.join("large-claude.jsonl"), &body).unwrap();
+
+    let run_installed = |args: &[&str]| {
+        let mut command = tapes();
+        command.args(args);
+        with_fixture_env(
+            &mut command,
+            root.path(),
+            &home,
+            Path::new("/definitely/missing"),
+        );
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success(),
+            "args={args:?} stderr={}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+
+    // Bounded `timeline --sizes` discloses the 4 MiB FileTail and shifted ordinals at top & bottom.
+    let tl_bounded = run_installed(&["timeline", "large-claude", "--sizes"]);
+    let tl_first = tl_bounded.lines().next().unwrap();
+    let tl_last = tl_bounded.lines().last().unwrap();
+    assert!(
+        tl_first.contains("partial: final 4 MiB read")
+            && tl_first.contains("pass --full for whole-recording ordinals"),
+        "{tl_first}"
+    );
+    assert!(tl_last.contains("partial: final 4 MiB read"), "{tl_last}");
+    assert!(tl_bounded.contains(" chars"), "{tl_bounded}");
+
+    let tl_bounded_json: Value = serde_json::from_str(&run_installed(&[
+        "timeline",
+        "large-claude",
+        "--sizes",
+        "--json",
+    ]))
+    .unwrap();
+    assert_eq!(tl_bounded_json["schema"], "tapes-timeline/2");
+    assert_eq!(tl_bounded_json["sessions"][0]["truncated"], true);
+    assert_eq!(
+        tl_bounded_json["sessions"][0]["truncation"]["source"][0]["kind"],
+        "file-tail"
+    );
+    assert!(tl_bounded_json["sessions"][0]["records"][0]["chars"].is_u64());
+
+    // `--full --sizes` gives whole-recording ordinals 0..49 with truncated: false.
+    let tl_full_json: Value = serde_json::from_str(&run_installed(&[
+        "timeline",
+        "large-claude",
+        "--full",
+        "--sizes",
+        "--json",
+    ]))
+    .unwrap();
+    assert_eq!(tl_full_json["sessions"][0]["truncated"], false);
+    assert_eq!(
+        tl_full_json["sessions"][0]["records"]
+            .as_array()
+            .unwrap()
+            .len(),
+        50
+    );
+
+    // `show --turns 0..2` streams whole-recording ordinals and retrieves turn #0 past the 4 MiB bound.
+    let slice_json: Value = serde_json::from_str(&run_installed(&[
+        "show",
+        "large-claude",
+        "--turns",
+        "0..2",
+        "--json",
+    ]))
+    .unwrap();
+    assert_eq!(slice_json["schema"], "tapes-session/25");
+    assert_eq!(slice_json["truncated"], true);
+    assert_eq!(
+        slice_json["truncation"]["range"],
+        serde_json::json!({"first": 0, "last": 2, "omitted_before": 0, "omitted_after": 47})
+    );
+    let turns = slice_json["turns"].as_array().unwrap();
+    assert_eq!(turns.len(), 3);
+    assert_eq!(turns[0]["ordinal"], 0);
+    assert!(turns[0]["text"]
+        .as_str()
+        .unwrap()
+        .starts_with("opening turn zero"));
+    assert_eq!(turns[2]["ordinal"], 2);
+    assert!(turns[2]["text"]
+        .as_str()
+        .unwrap()
+        .starts_with("turn two target"));
+
+    // Single turn `--turns 2` and open-ended `--turns 48..` and `--turns 0..10 --tail 2`.
+    let single: Value = serde_json::from_str(&run_installed(&[
+        "show",
+        "large-claude",
+        "--turns",
+        "2",
+        "--json",
+    ]))
+    .unwrap();
+    assert_eq!(single["turns"].as_array().unwrap().len(), 1);
+    assert_eq!(single["turns"][0]["ordinal"], 2);
+
+    let open_end: Value = serde_json::from_str(&run_installed(&[
+        "show",
+        "large-claude",
+        "--turns",
+        "48..",
+        "--json",
+    ]))
+    .unwrap();
+    assert_eq!(open_end["turns"].as_array().unwrap().len(), 2);
+    assert_eq!(open_end["turns"][0]["ordinal"], 48);
+    assert_eq!(open_end["turns"][1]["ordinal"], 49);
+
+    let ranged_tail: Value = serde_json::from_str(&run_installed(&[
+        "show",
+        "large-claude",
+        "--turns",
+        "0..10",
+        "--tail",
+        "2",
+        "--json",
+    ]))
+    .unwrap();
+    assert_eq!(ranged_tail["turns"].as_array().unwrap().len(), 2);
+    assert_eq!(ranged_tail["turns"][0]["ordinal"], 9);
+    assert_eq!(ranged_tail["turns"][1]["ordinal"], 10);
+    assert!(ranged_tail["truncation"]["range"].is_object());
+    assert!(ranged_tail["truncation"]["window"].is_object());
+
+    // Bounded `show --tail all` lifts the 100-turn display window while reporting the 4 MiB file tail.
+    let tail_all = run_installed(&[
+        "show",
+        "large-claude",
+        "--tail",
+        "all",
+        "--turn-chars",
+        "40",
+    ]);
+    let head_line = tail_all.lines().nth(1).unwrap();
+    let foot_line = tail_all.lines().last().unwrap();
+    assert!(head_line.contains("final 4 MiB read"), "{head_line}");
+    assert!(!head_line.contains("Use --tail"), "{head_line}");
+    assert!(foot_line.contains("final 4 MiB read"), "{foot_line}");
+
+    // Part 2: COS supplied input verifying `--full`, `--tail all`, `--turns`, `--sizes`,
+    // parentId ordering, pipe-resilient gap tags, and post-filter `--output-bytes`.
+    let cos_root = tempfile::tempdir().unwrap();
+    let cos_session = cos_root.path().join("2026-10-27-a874fd0e");
+    fs::create_dir_all(cos_session.join("messages")).unwrap();
+    const COS_ID: &str = "69000000-0000-8000-a000-000000000001";
+    fs::write(
+        cos_session.join("meta.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "conversationId": COS_ID,
+            "title": "COS ergonomics",
+            "startedAt": 1793109249000_i64,
+            "updatedAt": 1793109250000_i64
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let huge_answer = "huge-body ".repeat(800);
+    for (name, msg) in [
+        (
+            "a1.json",
+            serde_json::json!({
+                "kind": "assistant_message", "messageId": "a1", "seq": 3, "contentSeq": 3, "origin": 3,
+                "message": {"text": huge_answer}
+            }),
+        ),
+        (
+            "a2.json",
+            serde_json::json!({
+                "kind": "assistant_message", "messageId": "a2", "seq": 5, "contentSeq": 5, "origin": 5,
+                "message": {"text": "second answer"}
+            }),
+        ),
+        (
+            "u1.json",
+            serde_json::json!({
+                "kind": "user_message", "messageId": "u1", "parentId": "root", "seq": 6, "contentSeq": 2, "origin": 2,
+                "message": {"text": "first prompt"}
+            }),
+        ),
+        (
+            "u2.json",
+            serde_json::json!({
+                "kind": "user_message", "messageId": "u2", "parentId": "a1", "seq": 7, "contentSeq": 4, "origin": 4,
+                "message": {"text": "second prompt"}
+            }),
+        ),
+    ] {
+        fs::write(
+            cos_session.join("messages").join(name),
+            serde_json::to_vec(&msg).unwrap(),
+        )
+        .unwrap();
+    }
+    let cos_path = cos_root.path().to_str().unwrap();
+
+    // `timeline --sizes --full` succeeds on supplied COS even under tight `--output-bytes`.
+    let cos_tl = tapes()
+        .args([
+            "timeline",
+            COS_ID,
+            "--input",
+            cos_path,
+            "--input-format",
+            "cos",
+            "--full",
+            "--sizes",
+            "--output-bytes",
+            "1024",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        cos_tl.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cos_tl.stderr)
+    );
+    let cos_tl_text = String::from_utf8(cos_tl.stdout).unwrap();
+    assert!(
+        cos_tl_text
+            .lines()
+            .next()
+            .unwrap()
+            .contains("cos-observation-only"),
+        "{cos_tl_text}"
+    );
+    assert!(cos_tl_text.contains("8000 chars"), "{cos_tl_text}");
+
+    // `show --full` on COS succeeds, reorders by parentId, surfaces gap tag top+bottom,
+    // and emits the coverage-gap note exactly once.
+    let cos_full = tapes()
+        .args([
+            "show",
+            COS_ID,
+            "--input",
+            cos_path,
+            "--input-format",
+            "cos",
+            "--full",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        cos_full.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cos_full.stderr)
+    );
+    let cos_text = String::from_utf8(cos_full.stdout).unwrap();
+    let p1 = cos_text.find("first prompt").unwrap();
+    let a1 = cos_text.find("huge-body").unwrap();
+    let p2 = cos_text.find("second prompt").unwrap();
+    let a2 = cos_text.find("second answer").unwrap();
+    assert!(p1 < a1 && a1 < p2 && p2 < a2, "{cos_text}");
+    assert!(
+        cos_text
+            .lines()
+            .nth(1)
+            .unwrap()
+            .contains("1 coverage gap (cos-observation-only)"),
+        "{cos_text}"
+    );
+    assert!(
+        cos_text
+            .lines()
+            .last()
+            .unwrap()
+            .contains("1 coverage gap (cos-observation-only)"),
+        "{cos_text}"
+    );
+    assert_eq!(
+        cos_text.matches("explicit coverage gap").count(),
+        1,
+        "{cos_text}"
+    );
+
+    // Narrow `--turns 0..0` succeeds under `--output-bytes 4096` even though the full session exceeds 8 KiB.
+    let cos_narrow = tapes()
+        .args([
+            "show",
+            COS_ID,
+            "--input",
+            cos_path,
+            "--input-format",
+            "cos",
+            "--turns",
+            "0..0",
+            "--output-bytes",
+            "4096",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        cos_narrow.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cos_narrow.stderr)
+    );
+    let narrow_json: Value = serde_json::from_slice(&cos_narrow.stdout).unwrap();
+    assert_eq!(narrow_json["turns"].as_array().unwrap().len(), 1);
+    assert_eq!(narrow_json["turns"][0]["text"], "first prompt");
+
+    // Full session under tight `--output-bytes` fails with an actionable recovery hint.
+    let cos_too_big = tapes()
+        .args([
+            "show",
+            COS_ID,
+            "--input",
+            cos_path,
+            "--input-format",
+            "cos",
+            "--output-bytes",
+            "4096",
+        ])
+        .output()
+        .unwrap();
+    assert!(!cos_too_big.status.success());
+    let big_err = String::from_utf8_lossy(&cos_too_big.stderr);
+    assert!(big_err.contains("--turns FIRST..LAST"), "{big_err}");
 }

@@ -966,6 +966,7 @@ pub fn streamed(session: &Session, mut turns: TurnTally, read: &StreamedTranscri
     notes.extend(read.notes.iter().cloned());
     let truncation = Truncation {
         window: None,
+        range: None,
         source: read.source_bounds.clone(),
     };
     turns.counts.coverage = turn_coverage(&truncation);
@@ -2363,6 +2364,7 @@ mod tests {
                 vec![turn(Role::User)],
                 Truncation {
                     window: None,
+                    range: None,
                     source,
                 },
                 None,

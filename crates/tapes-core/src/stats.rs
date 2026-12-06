@@ -1037,6 +1037,7 @@ mod tests {
             turns,
             Truncation {
                 window: None,
+                range: None,
                 source,
             },
             None,
