@@ -2,9 +2,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use agent_tapes_core::backend::{Backend, Query};
+use agent_tapes_core::content::ContentPart;
 use agent_tapes_core::evidence;
 use agent_tapes_core::input::{InputBackend, InputFormat, InputOptions};
-use agent_tapes_core::model::{EmptyTextTailReason, TurnKind};
+use agent_tapes_core::model::{EmptyTextTailReason, TurnKind, TurnSelection};
+use base64::Engine as _;
 use serde_json::Value;
 use tempfile::TempDir;
 
@@ -51,7 +53,7 @@ fn cos_reads_observed_messages_and_preserves_partial_coverage() {
         1796457600000
     );
     let transcript = backend.transcript(session, 10).unwrap();
-    assert_eq!(transcript.turns.len(), 2);
+    assert_eq!(transcript.turns.len(), 3);
     assert_eq!(transcript.turns[0].kind, TurnKind::Operator);
     assert_eq!(transcript.turns[0].text, "hello from user");
     assert_eq!(transcript.turns[1].kind, TurnKind::Assistant);
@@ -61,17 +63,26 @@ fn cos_reads_observed_messages_and_preserves_partial_coverage() {
         transcript.turns[1].ts.unwrap().timestamp_millis(),
         1796457590000
     );
+    assert_eq!(transcript.turns[2].kind, TurnKind::Tool);
+    assert!(transcript.turns[2]
+        .text
+        .contains("file_00000000000000000000000000000001"));
+    assert!(transcript.turns[2].text.contains("1024x1024"));
+    assert_eq!(transcript.artifacts.len(), 1);
+    assert_eq!(transcript.artifacts[0].kind, "cos-native-image");
+    assert_eq!(
+        transcript.artifacts[0].identity.as_deref(),
+        Some("file_00000000000000000000000000000001")
+    );
+    let exchange = transcript.clone().project(TurnSelection::EXCHANGE, 10);
+    assert_eq!(exchange.turns.len(), 2);
     let read = transcript.read.unwrap();
-    assert_eq!(read.records.len(), 2);
-    assert_eq!(read.record_sha256.len(), 2);
+    assert_eq!(read.records.len(), 3);
+    assert_eq!(read.record_sha256.len(), 3);
     assert!(read
         .gaps
         .iter()
         .any(|gap| gap.reason.contains("observation-only")));
-    assert!(read
-        .gaps
-        .iter()
-        .any(|gap| gap.reason == "messages/ddd444.json: native-image-not-imported"));
     assert!(!read
         .gaps
         .iter()
@@ -350,4 +361,242 @@ fn cos_source_truncation_is_not_silently_expanded() {
     assert_eq!(read.turns[0].text, "only prefix");
     assert_eq!(read.turns[0].text_truncated, Some(true));
     assert_eq!(read.turns[0].text_chars, Some(999));
+}
+
+#[test]
+fn cos_projects_genui_charts_writing_blocks_pua_tokens_and_references() {
+    let root = TempDir::new().unwrap();
+    let path = root.path().join("2026-12-05-rich0001");
+    fs::create_dir_all(path.join("messages")).unwrap();
+    fs::copy(
+        fixture_root().join("2026-12-05-aabb1234/meta.json"),
+        path.join("meta.json"),
+    )
+    .unwrap();
+
+    let chart_json = serde_json::json!({
+        "charts_widget_v2": {
+            "content": {
+                "chartType": "bar",
+                "meta": {"title": "Latency Comparison"},
+                "xKey": "engine",
+                "series": [{"dataKey": "ms", "label": "Latency (ms)"}],
+                "data": [
+                    {"engine": "Alpha", "ms": 12},
+                    {"engine": "Beta", "ms": 27}
+                ]
+            }
+        }
+    });
+    let unknown_widget = serde_json::json!({
+        "timeline_widget_v1": {"steps": ["collect", "render"]}
+    });
+    let text = format!(
+        "See \u{E200}url\u{E202}Docs\u{E202}https://example.test/docs\u{E201} about \u{E200}entity\u{E202}[\"tool\",\"Tapes\"]\u{E201}\u{E200}cite\u{E202}turn1search0\u{E201}.\n\n\u{E200}genui\u{E202}{chart_json}\u{E201}\n\n\u{E200}genui\u{E202}{unknown_widget}\u{E201}\n\n:::writing{{id=\"doc-1\" title=\"Summary Note\"}}\nDraft body line.\n:::"
+    );
+    let record = serde_json::json!({
+        "kind": "assistant_message",
+        "messageId": "msg-rich-1",
+        "seq": 2,
+        "time": 1796457601000_i64,
+        "state": "final",
+        "final": true,
+        "message": {"text": text, "chars": text.chars().count(), "truncated": false},
+        "renderedHtml": {
+            "text": "<div class=\"recharts-wrapper\"><svg class=\"recharts-surface\" width=\"658\" height=\"300\" viewBox=\"0 0 658 300\"><text>Alpha</text><text>Beta</text></svg></div>",
+            "chars": 150,
+            "truncated": false
+        },
+        "references": [
+            {
+                "index": 1,
+                "sources": [
+                    {"title": "Docs", "url": "https://example.test/docs", "source": "example.test"}
+                ]
+            }
+        ]
+    });
+    fs::write(
+        path.join("messages/rich1.json"),
+        serde_json::to_vec(&record).unwrap(),
+    )
+    .unwrap();
+
+    let b = backend(root.path());
+    let session = b.locate(ID).unwrap().unwrap();
+    let transcript = b.transcript(&session, 10).unwrap();
+    assert_eq!(transcript.turns.len(), 1);
+    let turn = &transcript.turns[0];
+    assert!(
+        !turn
+            .text
+            .chars()
+            .any(|c| ('\u{E200}'..='\u{E20F}').contains(&c)),
+        "raw PUA markers leaked into text: {}",
+        turn.text
+    );
+    assert!(turn.text.contains("[Docs](https://example.test/docs)"));
+    assert!(turn.text.contains("Tapes"));
+    assert!(turn.text.contains("Latency Comparison"));
+    assert!(turn.text.contains("Alpha"));
+    assert!(turn.text.contains("timeline_widget_v1"));
+    assert!(turn.text.contains("Draft body line."));
+    // Recharts SVG in renderedHtml is NOT duplicated because charts_widget_v2 was already extracted.
+    assert!(!turn.text.contains("```svg"));
+
+    let kinds: Vec<&str> = transcript
+        .artifacts
+        .iter()
+        .map(|artifact| artifact.kind.as_str())
+        .collect();
+    assert!(
+        kinds.contains(&"chart"),
+        "missing chart artifact: {kinds:?}"
+    );
+    assert!(
+        kinds.contains(&"timeline_widget_v1"),
+        "missing unknown genui artifact: {kinds:?}"
+    );
+    assert!(
+        kinds.contains(&"writing-block"),
+        "missing writing-block artifact: {kinds:?}"
+    );
+    assert!(
+        kinds.contains(&"cos-citations"),
+        "missing citations artifact: {kinds:?}"
+    );
+    assert!(
+        !kinds.contains(&"svg"),
+        "recharts SVG should not duplicate chart: {kinds:?}"
+    );
+    for artifact in &transcript.artifacts {
+        let domain = &artifact.source.as_ref().unwrap().domain;
+        assert!(
+            domain.starts_with("cos-session:"),
+            "artifact source domain was not stamped: {domain}"
+        );
+    }
+    for part in &turn.parts {
+        let domain = &part.record_ref().unwrap().domain;
+        assert!(
+            domain.starts_with("cos-session:"),
+            "part record_ref domain was not stamped: {domain}"
+        );
+    }
+}
+
+#[test]
+fn cos_extracts_rendered_html_svgs_deduplicates_fenced_and_skips_icons() {
+    let root = TempDir::new().unwrap();
+    let path = root.path().join("2026-12-05-svg00001");
+    fs::create_dir_all(path.join("messages")).unwrap();
+    fs::copy(
+        fixture_root().join("2026-12-05-aabb1234/meta.json"),
+        path.join("meta.json"),
+    )
+    .unwrap();
+
+    // 1. Message whose diagram lives ONLY in renderedHtml (percent-encoded data:image/svg+xml + base64 SVG
+    //    + fallback Recharts SVG without charts_widget_v2 + UI chrome icons + embedded image card).
+    let encoded_svg = "%3Csvg%20viewBox%3D%220%200%20340%20200%22%3E%3Crect%20width%3D%22340%22%20height%3D%22200%22/%3E%3Ctext%3ENode%20A%3C/text%3E%3Ctext%3ENode%20B%3C/text%3E%3C/svg%3E";
+    let b64_raw = "<svg viewBox=\"0 0 240 120\"><circle cx=\"60\" cy=\"60\" r=\"40\"/><text>Ring</text><text>Core</text></svg>";
+    let b64_svg = base64::engine::general_purpose::STANDARD.encode(b64_raw);
+    let html_only = format!(
+        "<svg class=\"Icon-X4VkKC\" width=\"20\" height=\"20\" viewBox=\"0 0 20 20\"><path d=\"M0 0\"/></svg>\
+         <svg width=\"1em\" height=\"1em\" viewBox=\"0 0 24 24\"><path d=\"M1 1\"/></svg>\
+         <img alt=\"Flow diagram\" data-d-component=\"svg\" src=\"data:image/svg+xml;charset=utf-8,{encoded_svg}\">\
+         <img alt=\"\" data-d-component=\"svg\" src=\"data:image/svg+xml;base64,{b64_svg}\">\
+         <div class=\"recharts-wrapper\"><svg class=\"recharts-surface\" width=\"640\" height=\"300\" viewBox=\"0 0 640 300\"><text>Q1</text><text>Q2</text></svg></div>\
+         <div data-d-component=\"image\"><img src=\"https://images.openai.com/pic1.png\" alt=\"Sample chart\"></div>\
+         <div data-d-component=\"image\"><img src=\"https://www.google.com/s2/favicons?domain=example.test\" alt=\"icon\"></div>"
+    );
+    let msg1 = serde_json::json!({
+        "kind": "assistant_message",
+        "messageId": "msg-html-svgs",
+        "seq": 2,
+        "time": 1796457601000_i64,
+        "message": {"text": "Here are the diagrams.", "chars": 22, "truncated": false},
+        "renderedHtml": {"text": html_only, "chars": html_only.len(), "truncated": true}
+    });
+    fs::write(
+        path.join("messages/m1.json"),
+        serde_json::to_vec(&msg1).unwrap(),
+    )
+    .unwrap();
+
+    // 2. Message whose message.text ALREADY has the fenced SVG matching renderedHtml's data URI
+    //    (including typographic minus normalization `-` vs U+2212).
+    let fenced_text = "Diagram:\n\n```svg\n<svg viewBox=\"0 0 340 200\"><rect width=\"340\" height=\"200\"/><text>Input</text><text>-1</text></svg>\n```";
+    let dup_uri = "%3Csvg%20font-family%3D%22sans%22%20viewBox%3D%220%200%20340%20200%22%3E%3Crect%20width%3D%22340%22%20height%3D%22200%22/%3E%3Ctext%3EInput%3C/text%3E%3Ctext%3E%E2%88%921%3C/text%3E%3C/svg%3E";
+    let msg2 = serde_json::json!({
+        "kind": "assistant_message",
+        "messageId": "msg-dedup-svg",
+        "seq": 3,
+        "time": 1796457602000_i64,
+        "message": {"text": fenced_text, "chars": fenced_text.len(), "truncated": false},
+        "renderedHtml": {
+            "text": format!("<img data-d-component=\"svg\" src=\"data:image/svg+xml;charset=utf-8,{dup_uri}\">"),
+            "chars": 220,
+            "truncated": false
+        }
+    });
+    fs::write(
+        path.join("messages/m2.json"),
+        serde_json::to_vec(&msg2).unwrap(),
+    )
+    .unwrap();
+
+    let b = backend(root.path());
+    let session = b.locate(ID).unwrap().unwrap();
+    let transcript = b.transcript(&session, 10).unwrap();
+    assert_eq!(transcript.turns.len(), 2);
+
+    // Turn 1: 3 distinct rendered SVGs appended (percent, base64, fallback recharts), 0 icons, 1 non-favicon image part.
+    let t1 = &transcript.turns[0];
+    assert_eq!(
+        t1.text.matches("```svg").count(),
+        3,
+        "turn1 text: {}",
+        t1.text
+    );
+    assert!(t1.text.contains("Flow diagram"));
+    assert!(t1.text.contains("Node A"));
+    assert!(t1.text.contains("Ring"));
+    assert!(t1.text.contains("recharts-surface"));
+    assert!(!t1.text.contains("Icon-X4VkKC"));
+    let media_parts: Vec<&ContentPart> = t1
+        .parts
+        .iter()
+        .filter(|part| matches!(part, ContentPart::MediaReference { .. }))
+        .collect();
+    assert_eq!(media_parts.len(), 1);
+    if let ContentPart::MediaReference { reference, .. } = media_parts[0] {
+        assert_eq!(
+            reference.uri.as_deref(),
+            Some("https://images.openai.com/pic1.png")
+        );
+        assert_eq!(reference.action.as_deref(), Some("Sample chart"));
+    }
+
+    // Turn 2: fenced SVG already present -> NOT duplicated in turn text, 1 svg artifact emitted.
+    let t2 = &transcript.turns[1];
+    assert_eq!(
+        t2.text.matches("```svg").count(),
+        1,
+        "turn2 text: {}",
+        t2.text
+    );
+    let t2_svgs = t2
+        .parts
+        .iter()
+        .filter(|part| matches!(part, ContentPart::StructuredArtifact { native_kind, .. } if native_kind.contains("svg")))
+        .count();
+    assert_eq!(t2_svgs, 1);
+
+    // Rendered HTML truncation was reported as an explicit gap.
+    let read = transcript.read.unwrap();
+    assert!(read
+        .gaps
+        .iter()
+        .any(|gap| gap.reason == "messages/m1.json: rendered-html-truncated"));
 }

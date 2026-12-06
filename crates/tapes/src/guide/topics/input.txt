@@ -34,9 +34,16 @@ READ A SUPPLIED EXPORT
   The native `meta.json` supplies identity and COS session times;
   `messages/*.json` supplies observed user and assistant messages, with
   native message IDs, observation sequence, authored timestamps where present,
-  text truncation, and per-file source references and hashes. Native tool_call
-  records, native_image records, and events.jsonl are not yet imported as
-  transcript turns; native_image records emit explicit gaps. Native
+  text truncation, and per-file source references and hashes. Observed text is
+  projected through the DIL/GenUI and citation normalizer (charts, writing
+  blocks, inline SVGs, resolved URLs/entities, stripped PUA markers); rendered
+  SVG diagrams (`data:image/svg+xml` and non-icon inline SVGs) and embedded
+  image references are extracted from `renderedHtml`, structured `references`
+  are retained as citation artifacts, and `native_image` records normalize as
+  tool-role image-reference turns and artifacts (keeping `--exchange` and
+  `.context.md` focused on visible conversation; image binaries are not
+  fetched or extracted). Native tool_call records and events.jsonl are not yet
+  imported as transcript turns. Native
   files are read as regular files under the same scan, record, resident and
   member bounds as supplied exports; malformed or skipped messages report gaps.
   No network is used. This is *observed* conversation coverage only: ChatGPT

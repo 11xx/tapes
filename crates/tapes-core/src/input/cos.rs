@@ -5,11 +5,23 @@
 //! opening an old chat does not prove every historical message was captured.
 //! Never claim an account export or a complete native conversation graph.
 
+use super::dil;
 use super::*;
+use crate::content::{ArtifactCitation, ArtifactCitationSource, MAX_ARTIFACT_REFERENCES};
+use crate::model::BoundedText;
+use base64::Engine as _;
+use serde_json::json;
+use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::{self, Read};
 
 const OBSERVATION_GAP: &str = "cos-observation-only: history not observed by COS is unknown";
+const MAX_RENDERED_HTML_SCAN_BYTES: usize = 512 * 1024;
+const MAX_RENDERED_SVG_BYTES: usize = 256 * 1024;
+const MAX_RENDERED_VISUALS_PER_MESSAGE: usize = 16;
+const MAX_RENDERED_IMAGES_PER_MESSAGE: usize = 16;
+const MAX_HTML_SCAN_ITERATIONS: usize = 4_096;
+const MAX_EXTRACTED_PARTS: usize = 64;
 
 struct FileObservation {
     value: Value,
@@ -466,22 +478,14 @@ fn session_record(
                     end: offset.saturating_add(record.len),
                 };
                 offset = span.end;
-                match record.value["kind"].as_str() {
-                    Some("user_message" | "assistant_message") => {}
+                let record_kind = match record.value["kind"].as_str() {
+                    Some(kind @ ("user_message" | "assistant_message" | "native_image")) => kind,
                     Some("tool_call") => continue, // COS tool-call metadata is not provider-authored conversation text.
-                    Some("native_image") => {
-                        gap(
-                            span,
-                            format!("{member}: native-image-not-imported"),
-                            &mut gaps,
-                        );
-                        continue;
-                    }
                     _ => {
                         gap(span, format!("{member}: unrecognized-kind"), &mut gaps);
                         continue;
                     }
-                }
+                };
                 if record.value["retracted"].as_bool() == Some(true) {
                     continue;
                 }
@@ -496,6 +500,19 @@ fn session_record(
                     );
                     continue;
                 }
+                if record_kind == "native_image" {
+                    let (turn, msg_artifacts) =
+                        normalize_native_image(&record.value, path, &member, span, record.revision);
+                    message_records.push((
+                        record.value["seq"].as_u64(),
+                        member,
+                        turn,
+                        span,
+                        record.digest,
+                        msg_artifacts,
+                    ));
+                    continue;
+                }
                 let Some(message_id) = record.value["messageId"]
                     .as_str()
                     .filter(|id| !id.is_empty())
@@ -507,7 +524,14 @@ fn session_record(
                     gap(span, format!("{member}: missing-message-text"), &mut gaps);
                     continue;
                 };
-                let kind = if record.value["kind"] == "user_message" {
+                if record.value["renderedHtml"]["truncated"].as_bool() == Some(true) {
+                    gap(
+                        span,
+                        format!("{member}: rendered-html-truncated"),
+                        &mut gaps,
+                    );
+                }
+                let kind = if record_kind == "user_message" {
                     TurnKind::Operator
                 } else {
                     TurnKind::Assistant
@@ -527,8 +551,10 @@ fn session_record(
                     native_id: Some(message_id.to_owned()),
                     part_index: 0,
                     content_part_index: None,
-                    pointer: Some(pointer),
+                    pointer: Some(pointer.clone()),
                 };
+                let projected =
+                    project_cos_message(text, &record.value, record_kind, &pointer, &reference);
                 let truncated = record.value["message"]["truncated"].as_bool() == Some(true);
                 let chars = record.value["message"]["chars"]
                     .as_u64()
@@ -544,7 +570,7 @@ fn session_record(
                         model: None,
                         role,
                         kind,
-                        text: text.to_owned(),
+                        text: projected.text,
                         ts,
                         ordinal: 0,
                         native_id: Some(message_id.to_owned()),
@@ -553,12 +579,13 @@ fn session_record(
                         record_ref: Some(reference),
                         channel: None,
                         recipient: None,
-                        parts: Vec::new(),
-                        coverage: None,
+                        parts: projected.parts,
+                        coverage: projected.coverage,
                         tool: None,
                     },
                     span,
                     record.digest,
+                    projected.artifacts,
                 ));
             }
         }
@@ -568,13 +595,23 @@ fn session_record(
             .cmp(&b.0.unwrap_or(u64::MAX))
             .then(a.1.cmp(&b.1))
     });
-    for (_, _, mut turn, span, digest) in message_records {
+    let mut session_artifacts = Vec::new();
+    for (_, _, mut turn, span, digest, msg_artifacts) in message_records {
         turn.ordinal = turns.len();
         turns.push(turn);
         read_spans.push(span);
         read_hashes.push(digest);
+        for artifact in msg_artifacts {
+            if session_artifacts.len() >= MAX_ARTIFACT_REFERENCES {
+                break;
+            }
+            session_artifacts.push(artifact);
+        }
     }
-    if turns.is_empty() {
+    if !turns
+        .iter()
+        .any(|turn| matches!(turn.kind, TurnKind::Operator | TurnKind::Assistant))
+    {
         notes.push("COS has no captured user/assistant messages in this session".to_owned());
     }
     let scope = options.source_scope.clone().map(|value| SourceScope {
@@ -656,7 +693,7 @@ fn session_record(
     Ok(Some(InputOccurrence {
         session,
         turns,
-        artifacts: Vec::new(),
+        artifacts: session_artifacts,
         graph: None,
         evidence,
         terminal: None,
@@ -749,6 +786,1054 @@ pub(super) fn load(options: &InputOptions) -> Result<InputDataset> {
         scan_truncated: scan_truncated || !identity_complete,
         identity_coverage_complete: identity_complete,
     })
+}
+
+struct ProjectedCosMessage {
+    text: String,
+    parts: Vec<ContentPart>,
+    artifacts: Vec<ArtifactReference>,
+    coverage: Option<ContentCoverage>,
+}
+
+fn project_cos_message(
+    raw_text: &str,
+    record: &Value,
+    record_kind: &str,
+    pointer: &str,
+    reference: &RecordRef,
+) -> ProjectedCosMessage {
+    let projected = dil::project_text_message(raw_text, &Value::Null, pointer);
+    let mut text = projected.text;
+    let mut parts = projected.parts;
+    let mut artifacts = projected.artifacts;
+    let mut used_encoded_widget = projected.used_encoded_widget;
+
+    let has_chart_artifact = artifacts.iter().any(|artifact| artifact.kind == "chart");
+    let mut seen_svg_exact = HashSet::new();
+    let mut seen_svg_text_sigs = Vec::new();
+
+    for artifact in &artifacts {
+        if artifact.kind == "svg" {
+            if let Some(body) = &artifact.body {
+                record_seen_svg(&body.text, &mut seen_svg_exact, &mut seen_svg_text_sigs);
+            }
+        }
+    }
+    extract_fenced_svgs(
+        &text,
+        pointer,
+        &mut seen_svg_exact,
+        &mut seen_svg_text_sigs,
+        &mut parts,
+        &mut artifacts,
+        &mut used_encoded_widget,
+    );
+
+    if let Some(html) = record
+        .pointer("/renderedHtml/text")
+        .and_then(Value::as_str)
+        .filter(|html| !html.is_empty())
+    {
+        extract_rendered_html_visuals(
+            html,
+            pointer,
+            has_chart_artifact,
+            &mut text,
+            &mut seen_svg_exact,
+            &mut seen_svg_text_sigs,
+            &mut parts,
+            &mut artifacts,
+            &mut used_encoded_widget,
+        );
+    }
+
+    extract_cos_references(record, pointer, &mut parts, &mut artifacts);
+
+    for (artifact_index, artifact) in artifacts.iter_mut().enumerate() {
+        stamp_artifact_ref(artifact, reference, pointer, artifact_index);
+    }
+
+    let coverage = if parts.is_empty() {
+        None
+    } else {
+        let mut all_parts = Vec::with_capacity(parts.len() + 1);
+        all_parts.push(ContentPart::Text {
+            text: text.clone(),
+            source_field: "message.text".to_owned(),
+            native_kind: record_kind.to_owned(),
+            record_ref: None,
+        });
+        for mut part in parts {
+            stamp_part_artifact_ref(&mut part, reference, pointer);
+            all_parts.push(part);
+        }
+        for (content_part_index, part) in all_parts.iter_mut().enumerate() {
+            part.set_record_ref_part(reference.clone(), content_part_index);
+        }
+        let retained_parts = all_parts.len();
+        parts = all_parts;
+        Some(ContentCoverage {
+            carrier: if used_encoded_widget {
+                ContentCarrier::EncodedWidget
+            } else {
+                ContentCarrier::RecordedReference
+            },
+            availability: if used_encoded_widget {
+                ContentAvailability::RetainedBody
+            } else {
+                ContentAvailability::ReferenceOnly
+            },
+            retained_parts,
+            omitted_parts: 0,
+            omitted_reason: None,
+        })
+    };
+
+    ProjectedCosMessage {
+        text,
+        parts,
+        artifacts,
+        coverage,
+    }
+}
+
+fn stamp_artifact_ref(
+    artifact: &mut ArtifactReference,
+    base: &RecordRef,
+    fallback_pointer: &str,
+    part_index: usize,
+) {
+    let existing_pointer = artifact
+        .source
+        .as_ref()
+        .and_then(|source| source.pointer.clone())
+        .unwrap_or_else(|| fallback_pointer.to_owned());
+    let existing_native_id = artifact
+        .source
+        .as_ref()
+        .and_then(|source| source.native_id.clone())
+        .or_else(|| base.native_id.clone());
+    artifact.source = Some(RecordRef {
+        domain: base.domain.clone(),
+        revision: base.revision.clone(),
+        span: base.span,
+        native_id: existing_native_id,
+        part_index,
+        content_part_index: None,
+        pointer: Some(existing_pointer),
+    });
+}
+
+fn stamp_part_artifact_ref(part: &mut ContentPart, base: &RecordRef, fallback_pointer: &str) {
+    match part {
+        ContentPart::StructuredArtifact {
+            reference: Some(artifact),
+            ..
+        }
+        | ContentPart::MediaReference {
+            reference: artifact,
+            ..
+        }
+        | ContentPart::FileReference {
+            reference: artifact,
+            ..
+        } => {
+            let part_index = artifact
+                .source
+                .as_ref()
+                .map_or(0, |source| source.part_index);
+            stamp_artifact_ref(artifact, base, fallback_pointer, part_index);
+        }
+        _ => {}
+    }
+}
+
+fn cos_artifact(kind: &str, origin: &str, pointer: &str, part_index: usize) -> ArtifactReference {
+    ArtifactReference {
+        kind: kind.to_owned(),
+        origin: Some(origin.to_owned()),
+        source: Some(RecordRef {
+            domain: "input-pending".to_owned(),
+            revision: None,
+            span: None,
+            native_id: None,
+            pointer: Some(pointer.to_owned()),
+            part_index,
+            content_part_index: None,
+        }),
+        ..ArtifactReference::default()
+    }
+}
+
+fn record_seen_svg(
+    svg: &str,
+    seen_exact: &mut HashSet<String>,
+    seen_text_sigs: &mut Vec<BTreeSet<String>>,
+) {
+    seen_exact.insert(svg.trim().to_owned());
+    let sig = svg_text_signature(svg);
+    if sig.len() >= 2 {
+        seen_text_sigs.push(sig);
+    }
+}
+
+fn is_duplicate_svg(
+    svg: &str,
+    seen_exact: &HashSet<String>,
+    seen_text_sigs: &[BTreeSet<String>],
+) -> bool {
+    if seen_exact.contains(svg.trim()) {
+        return true;
+    }
+    let sig = svg_text_signature(svg);
+    if sig.len() >= 2 && seen_text_sigs.iter().any(|existing| existing == &sig) {
+        return true;
+    }
+    false
+}
+
+fn svg_text_signature(svg: &str) -> BTreeSet<String> {
+    let lower = svg.to_ascii_lowercase();
+    let mut nodes = BTreeSet::new();
+    let mut cursor = 0usize;
+    let mut steps = 0usize;
+    while let Some(rel) = lower[cursor..].find("<text") {
+        steps += 1;
+        if steps > 512 {
+            break;
+        }
+        let start = cursor + rel;
+        let next = lower.as_bytes().get(start + 5).copied();
+        if !matches!(next, Some(b' ' | b'\t' | b'\n' | b'\r' | b'>')) {
+            cursor = start + 5;
+            continue;
+        }
+        let Some(open_end) = find_html_tag_end(svg, start) else {
+            break;
+        };
+        let Some(close_rel) = lower[open_end + 1..].find("</text>") else {
+            break;
+        };
+        let inner = &svg[open_end + 1..open_end + 1 + close_rel];
+        let plain = strip_html_tags(inner)
+            .replace("&minus;", "-")
+            .replace(['\u{2212}', '\u{2013}', '\u{2014}'], "-")
+            .replace(['\u{2018}', '\u{2019}'], "'")
+            .replace(['\u{201C}', '\u{201D}'], "\"");
+        let collapsed: String = plain.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !collapsed.is_empty() {
+            nodes.insert(collapsed);
+        }
+        cursor = open_end + 1 + close_rel + "</text>".len();
+    }
+    nodes
+}
+
+fn extract_fenced_svgs(
+    text: &str,
+    pointer: &str,
+    seen_exact: &mut HashSet<String>,
+    seen_text_sigs: &mut Vec<BTreeSet<String>>,
+    parts: &mut Vec<ContentPart>,
+    artifacts: &mut Vec<ArtifactReference>,
+    used_encoded_widget: &mut bool,
+) {
+    let mut in_svg_fence = false;
+    let mut current = String::new();
+    let mut idx = 0usize;
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        if !in_svg_fence {
+            if let Some(rest) = trimmed.strip_prefix("```") {
+                let lang = rest.trim().to_ascii_lowercase();
+                if lang == "svg" {
+                    in_svg_fence = true;
+                    current.clear();
+                }
+            }
+        } else if trimmed.starts_with("```") {
+            in_svg_fence = false;
+            let raw = current.trim();
+            if raw.len() <= MAX_RENDERED_SVG_BYTES {
+                let lower = raw.to_ascii_lowercase();
+                if lower.starts_with("<svg") && lower.contains("</svg>") {
+                    let normalized = dil::normalize_svg_markup(raw);
+                    if !is_duplicate_svg(&normalized, seen_exact, seen_text_sigs) {
+                        record_seen_svg(&normalized, seen_exact, seen_text_sigs);
+                        let source_field = format!("message.text#fenced-svg[{idx}]");
+                        let art_pointer = format!("{pointer}#fenced-svg[{idx}]");
+                        idx += 1;
+                        *used_encoded_widget = true;
+                        push_cos_svg_artifact(
+                            &normalized,
+                            None,
+                            "cos-message-text",
+                            "cos-fenced-svg",
+                            &source_field,
+                            &art_pointer,
+                            parts,
+                            artifacts,
+                        );
+                    }
+                }
+            }
+            current.clear();
+        } else {
+            if current.len().saturating_add(line.len()) < MAX_RENDERED_SVG_BYTES {
+                current.push_str(line);
+                current.push('\n');
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_cos_svg_artifact(
+    normalized_svg: &str,
+    label: Option<String>,
+    origin: &str,
+    native_kind: &str,
+    source_field: &str,
+    pointer: &str,
+    parts: &mut Vec<ContentPart>,
+    artifacts: &mut Vec<ArtifactReference>,
+) {
+    let svg_number = artifacts.iter().filter(|a| a.kind == "svg").count() + 1;
+    let mut artifact = cos_artifact("svg", origin, pointer, artifacts.len());
+    artifact.identity = Some(format!("svg-{svg_number}"));
+    artifact.action = label;
+    artifact.bytes = Some(normalized_svg.len() as u64);
+    artifact.body = Some(content::bounded_text(
+        normalized_svg,
+        MAX_ARTIFACT_BODY_CHARS,
+    ));
+    artifact.body_availability = Some(ContentAvailability::RetainedBody);
+    if parts.len() < MAX_EXTRACTED_PARTS {
+        parts.push(ContentPart::StructuredArtifact {
+            descriptor: content::bounded_shape(&json!({
+                "kind": "svg",
+                "identity": artifact.identity,
+                "label": artifact.action,
+                "bytes": normalized_svg.len(),
+            })),
+            source_field: source_field.to_owned(),
+            native_kind: native_kind.to_owned(),
+            reference: Some(artifact.clone()),
+            record_ref: None,
+        });
+    }
+    if artifacts.len() < MAX_ARTIFACT_REFERENCES {
+        artifacts.push(artifact);
+    }
+}
+
+fn truncate_utf8(input: &str, max_bytes: usize) -> &str {
+    if input.len() <= max_bytes {
+        return input;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !input.is_char_boundary(end) {
+        end -= 1;
+    }
+    &input[..end]
+}
+
+#[allow(clippy::too_many_arguments)]
+fn extract_rendered_html_visuals(
+    raw_html: &str,
+    pointer: &str,
+    has_chart_artifact: bool,
+    text: &mut String,
+    seen_svg_exact: &mut HashSet<String>,
+    seen_svg_text_sigs: &mut Vec<BTreeSet<String>>,
+    parts: &mut Vec<ContentPart>,
+    artifacts: &mut Vec<ArtifactReference>,
+    used_encoded_widget: &mut bool,
+) {
+    let html = truncate_utf8(raw_html, MAX_RENDERED_HTML_SCAN_BYTES);
+    let lower = html.to_ascii_lowercase();
+    let mut visual_count = 0usize;
+
+    // 1. Extract `<img ... src="data:image/svg+xml..." ...>` diagrams (e.g. DIL `data-d-component="svg"`).
+    let mut cursor = 0usize;
+    let mut steps = 0usize;
+    let mut data_svg_idx = 0usize;
+    while let Some(rel) = lower[cursor..].find("<img") {
+        steps += 1;
+        if steps > MAX_HTML_SCAN_ITERATIONS || visual_count >= MAX_RENDERED_VISUALS_PER_MESSAGE {
+            break;
+        }
+        let start = cursor + rel;
+        let next = lower.as_bytes().get(start + 4).copied();
+        if !matches!(next, Some(b' ' | b'\t' | b'\n' | b'\r' | b'>')) {
+            cursor = start + 4;
+            continue;
+        }
+        let Some(tag_end) = find_html_tag_end(html, start) else {
+            break;
+        };
+        let tag = &html[start..=tag_end];
+        cursor = tag_end + 1;
+        let Some(src) = extract_html_attr(tag, "src") else {
+            continue;
+        };
+        let Some(svg) = decode_svg_data_uri(&src) else {
+            continue;
+        };
+        if is_duplicate_svg(&svg, seen_svg_exact, seen_svg_text_sigs) {
+            continue;
+        }
+        record_seen_svg(&svg, seen_svg_exact, seen_svg_text_sigs);
+        let label = extract_html_attr(tag, "alt")
+            .filter(|alt| !alt.trim().is_empty())
+            .or_else(|| nearby_html_caption(html, &lower, tag_end + 1));
+        let source_field = format!("renderedHtml.text#svg[{data_svg_idx}]");
+        let art_pointer = format!("{pointer}#renderedHtml/svg[{data_svg_idx}]");
+        data_svg_idx += 1;
+        visual_count += 1;
+        *used_encoded_widget = true;
+        push_cos_svg_artifact(
+            &svg,
+            label.clone(),
+            "cos-rendered-html",
+            "cos-rendered-svg",
+            &source_field,
+            &art_pointer,
+            parts,
+            artifacts,
+        );
+        append_svg_block(text, &svg, label.as_deref());
+    }
+
+    // 2. Extract non-icon inline `<svg>...</svg>` elements (e.g. rendered Recharts when no `charts_widget_v2`
+    //    JSON was present, or standalone visual diagrams).
+    cursor = 0;
+    steps = 0;
+    let mut inline_svg_idx = 0usize;
+    while let Some(rel) = lower[cursor..].find("<svg") {
+        steps += 1;
+        if steps > MAX_HTML_SCAN_ITERATIONS || visual_count >= MAX_RENDERED_VISUALS_PER_MESSAGE {
+            break;
+        }
+        let start = cursor + rel;
+        let next = lower.as_bytes().get(start + 4).copied();
+        if !matches!(next, Some(b' ' | b'\t' | b'\n' | b'\r' | b'>')) {
+            cursor = start + 4;
+            continue;
+        }
+        let Some(open_end) = find_html_tag_end(html, start) else {
+            break;
+        };
+        let Some(close_end) = find_matching_svg_close(&lower, open_end + 1) else {
+            cursor = open_end + 1;
+            continue;
+        };
+        cursor = close_end;
+        if close_end - start > MAX_RENDERED_SVG_BYTES {
+            continue;
+        }
+        let open_tag = &html[start..=open_end];
+        let body = &html[open_end + 1..close_end - "</svg>".len()];
+        if !is_visual_inline_svg(open_tag, body, has_chart_artifact) {
+            continue;
+        }
+        let normalized = dil::normalize_svg_markup(&html[start..close_end]);
+        if is_duplicate_svg(&normalized, seen_svg_exact, seen_svg_text_sigs) {
+            continue;
+        }
+        record_seen_svg(&normalized, seen_svg_exact, seen_svg_text_sigs);
+        let label = extract_html_attr(open_tag, "aria-label")
+            .filter(|label| !label.trim().is_empty())
+            .or_else(|| nearby_html_caption(html, &lower, close_end));
+        let source_field = format!("renderedHtml.text#inline-svg[{inline_svg_idx}]");
+        let art_pointer = format!("{pointer}#renderedHtml/inline-svg[{inline_svg_idx}]");
+        inline_svg_idx += 1;
+        visual_count += 1;
+        *used_encoded_widget = true;
+        push_cos_svg_artifact(
+            &normalized,
+            label.clone(),
+            "cos-rendered-html",
+            "cos-rendered-svg",
+            &source_field,
+            &art_pointer,
+            parts,
+            artifacts,
+        );
+        append_svg_block(text, &normalized, label.as_deref());
+    }
+
+    // 3. Extract embedded search/inline image references from `data-d-component="image"` containers.
+    let mut seen_img_urls = HashSet::new();
+    let mut image_idx = 0usize;
+    cursor = 0;
+    steps = 0;
+    while let Some(rel) = lower[cursor..].find("data-d-component=\"image\"") {
+        steps += 1;
+        if steps > MAX_HTML_SCAN_ITERATIONS || image_idx >= MAX_RENDERED_IMAGES_PER_MESSAGE {
+            break;
+        }
+        let marker = cursor + rel;
+        let window_start = marker + "data-d-component=\"image\"".len();
+        let next_marker = lower[window_start..]
+            .find("data-d-component=\"image\"")
+            .map_or(html.len(), |offset| window_start + offset);
+        let window_end = next_marker.min(window_start.saturating_add(4_096));
+        cursor = window_start;
+        let mut img_cur = window_start;
+        while let Some(img_rel) = lower[img_cur..window_end].find("<img") {
+            let img_start = img_cur + img_rel;
+            let Some(img_end) = find_html_tag_end(html, img_start) else {
+                break;
+            };
+            img_cur = img_end + 1;
+            let tag = &html[img_start..=img_end];
+            let Some(src) = extract_html_attr(tag, "src") else {
+                continue;
+            };
+            let src_lower = src.to_ascii_lowercase();
+            if !(src_lower.starts_with("https://") || src_lower.starts_with("http://"))
+                || src_lower.contains("google.com/s2/favicons")
+                || src_lower.contains("gstatic.com/favicon")
+            {
+                continue;
+            }
+            if !seen_img_urls.insert(src.clone()) {
+                continue;
+            }
+            let alt = extract_html_attr(tag, "alt").filter(|alt| !alt.trim().is_empty());
+            let source_field = format!("renderedHtml.text#image[{image_idx}]");
+            let art_pointer = format!("{pointer}#renderedHtml/image[{image_idx}]");
+            image_idx += 1;
+            let mut artifact =
+                cos_artifact("image", "cos-rendered-html", &art_pointer, artifacts.len());
+            artifact.uri = Some(src);
+            artifact.action = alt;
+            artifact.body_availability = Some(ContentAvailability::ReferenceOnly);
+            if parts.len() < MAX_EXTRACTED_PARTS {
+                parts.push(ContentPart::MediaReference {
+                    reference: artifact,
+                    source_field,
+                    native_kind: "cos-rendered-image".to_owned(),
+                    record_ref: None,
+                });
+            }
+            break;
+        }
+    }
+}
+
+fn append_svg_block(text: &mut String, svg: &str, label: Option<&str>) {
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    if !text.is_empty() {
+        text.push('\n');
+    }
+    if let Some(label) = label.filter(|label| !label.is_empty() && !text.contains(*label)) {
+        text.push_str(label);
+        text.push('\n');
+    }
+    text.push_str("```svg\n");
+    text.push_str(svg);
+    if !svg.ends_with('\n') {
+        text.push('\n');
+    }
+    text.push_str("```");
+}
+
+fn find_html_tag_end(input: &str, start: usize) -> Option<usize> {
+    let bytes = input.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut i = start;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = Some(b);
+        } else if b == b'>' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_matching_svg_close(lower: &str, after_open: usize) -> Option<usize> {
+    let mut depth = 1usize;
+    let mut cursor = after_open;
+    let mut steps = 0usize;
+    while cursor < lower.len() {
+        steps += 1;
+        if steps > 512 {
+            return None;
+        }
+        let next_open = lower[cursor..].find("<svg").map(|rel| cursor + rel);
+        let next_close = lower[cursor..].find("</svg>").map(|rel| cursor + rel);
+        match (next_open, next_close) {
+            (_, None) => return None,
+            (Some(open), Some(close)) if open < close => {
+                let next = lower.as_bytes().get(open + 4).copied();
+                if matches!(next, Some(b' ' | b'\t' | b'\n' | b'\r' | b'>')) {
+                    depth += 1;
+                }
+                cursor = open + 4;
+            }
+            (_, Some(close)) => {
+                depth -= 1;
+                let end = close + "</svg>".len();
+                if depth == 0 {
+                    return Some(end);
+                }
+                cursor = end;
+            }
+        }
+    }
+    None
+}
+
+fn extract_html_attr(tag: &str, attr_name: &str) -> Option<String> {
+    let lower = tag.to_ascii_lowercase();
+    let needle = format!("{}=", attr_name.to_ascii_lowercase());
+    let mut cursor = 0usize;
+    while let Some(rel) = lower[cursor..].find(&needle) {
+        let pos = cursor + rel;
+        let preceded_by_ws = pos > 0 && lower.as_bytes()[pos - 1].is_ascii_whitespace();
+        let val_start = pos + needle.len();
+        if !preceded_by_ws {
+            cursor = val_start;
+            continue;
+        }
+        let bytes = tag.as_bytes();
+        let quote = bytes.get(val_start).copied()?;
+        if quote != b'"' && quote != b'\'' {
+            cursor = val_start;
+            continue;
+        }
+        let inner_start = val_start + 1;
+        let close_rel = tag[inner_start..].find(quote as char)?;
+        return Some(decode_html_entities(
+            &tag[inner_start..inner_start + close_rel],
+        ));
+    }
+    None
+}
+
+fn decode_html_entities(input: &str) -> String {
+    if !input.contains('&') {
+        return input.to_owned();
+    }
+    input
+        .replace("&amp;", "&")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&#x27;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&nbsp;", " ")
+}
+
+fn strip_html_tags(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut in_tag = false;
+    for ch in input.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    decode_html_entities(&out)
+}
+
+fn nearby_html_caption(html: &str, lower: &str, after_pos: usize) -> Option<String> {
+    let window_end = html.len().min(after_pos.saturating_add(512));
+    let rel = lower[after_pos..window_end].find("data-d-component=\"caption\"")?;
+    let cap_pos = after_pos + rel;
+    let open_end = find_html_tag_end(html, cap_pos)?;
+    let close_rel = lower[open_end + 1..window_end].find("</")?;
+    let text = strip_html_tags(&html[open_end + 1..open_end + 1 + close_rel]);
+    let trimmed = text.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+fn decode_svg_data_uri(uri: &str) -> Option<String> {
+    let trimmed = uri.trim();
+    if trimmed.len() < "data:image/svg+xml,".len()
+        || !trimmed[.."data:image/svg+xml".len()].eq_ignore_ascii_case("data:image/svg+xml")
+    {
+        return None;
+    }
+    let (header, payload) = trimmed.split_once(',')?;
+    let decoded = if header.to_ascii_lowercase().contains(";base64") {
+        if payload.len() > (MAX_RENDERED_SVG_BYTES * 4 / 3) + 64 {
+            return None;
+        }
+        let compact: String = payload
+            .chars()
+            .filter(|c| !c.is_ascii_whitespace())
+            .collect();
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(compact)
+            .ok()?;
+        if bytes.len() > MAX_RENDERED_SVG_BYTES {
+            return None;
+        }
+        String::from_utf8(bytes).ok()?
+    } else {
+        percent_decode_bounded(payload, MAX_RENDERED_SVG_BYTES)?
+    };
+    let trimmed_svg = decoded.trim();
+    let lower = trimmed_svg.to_ascii_lowercase();
+    if !lower.starts_with("<svg") || !lower.contains("</svg>") {
+        return None;
+    }
+    Some(dil::normalize_svg_markup(trimmed_svg))
+}
+
+fn percent_decode_bounded(input: &str, max_bytes: usize) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len().min(max_bytes));
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if out.len() >= max_bytes {
+            return None;
+        }
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).ok()
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn is_visual_inline_svg(open_tag: &str, body: &str, has_chart_artifact: bool) -> bool {
+    let class_lower = extract_html_attr(open_tag, "class")
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if class_lower.contains("recharts-surface") {
+        return !has_chart_artifact;
+    }
+    if class_lower.contains("icon-")
+        || class_lower.contains("inlineicon-")
+        || class_lower.contains("text-file-")
+        || class_lower
+            .split_whitespace()
+            .any(|token| matches!(token, "size-3" | "size-4" | "size-5"))
+    {
+        return false;
+    }
+    let width_attr = extract_html_attr(open_tag, "width");
+    let height_attr = extract_html_attr(open_tag, "height");
+    if width_attr.as_deref() == Some("1em") || height_attr.as_deref() == Some("1em") {
+        return false;
+    }
+    let mut max_dim = 0.0_f64;
+    if let Some(w) = width_attr.as_deref().and_then(parse_svg_px) {
+        max_dim = max_dim.max(w);
+    }
+    if let Some(h) = height_attr.as_deref().and_then(parse_svg_px) {
+        max_dim = max_dim.max(h);
+    }
+    if let Some(vb) = extract_html_attr(open_tag, "viewBox") {
+        let nums: Vec<f64> = vb
+            .split(|c: char| c.is_ascii_whitespace() || c == ',')
+            .filter(|s| !s.is_empty())
+            .filter_map(|s| s.parse::<f64>().ok())
+            .collect();
+        if nums.len() == 4 {
+            max_dim = max_dim.max(nums[2]).max(nums[3]);
+        }
+    }
+    if max_dim < 64.0 {
+        return false;
+    }
+    let body_lower = body.to_ascii_lowercase();
+    if body_lower.contains("<text") {
+        return true;
+    }
+    let primitives = [
+        "<path",
+        "<rect",
+        "<circle",
+        "<line",
+        "<polygon",
+        "<polyline",
+        "<ellipse",
+    ]
+    .iter()
+    .map(|tag| body_lower.matches(tag).count())
+    .sum::<usize>();
+    primitives >= 5
+}
+
+fn parse_svg_px(value: &str) -> Option<f64> {
+    let trimmed = value.trim();
+    let numeric = trimmed.strip_suffix("px").unwrap_or(trimmed).trim();
+    numeric.parse::<f64>().ok()
+}
+
+fn extract_cos_references(
+    record: &Value,
+    pointer: &str,
+    parts: &mut Vec<ContentPart>,
+    artifacts: &mut Vec<ArtifactReference>,
+) {
+    let Some(entries) = record.get("references").and_then(Value::as_array) else {
+        return;
+    };
+    if entries.is_empty() {
+        return;
+    }
+    let mut citations = Vec::new();
+    let mut omitted = 0usize;
+    let mut descriptor_truncated = false;
+    for entry in entries {
+        let Some(sources_arr) = entry.get("sources").and_then(Value::as_array) else {
+            continue;
+        };
+        if sources_arr.is_empty() {
+            continue;
+        }
+        if citations.len() >= MAX_ARTIFACT_REFERENCES {
+            omitted = omitted.saturating_add(1);
+            continue;
+        }
+        let index = entry
+            .get("index")
+            .and_then(Value::as_u64)
+            .and_then(|n| usize::try_from(n).ok());
+        let mut sources = Vec::new();
+        let mut omitted_sources = 0usize;
+        let mut first_uri = None;
+        let mut first_title = None;
+        for src in sources_arr {
+            let url = src
+                .get("url")
+                .and_then(Value::as_str)
+                .filter(|u| !u.is_empty());
+            let title = src
+                .get("title")
+                .and_then(Value::as_str)
+                .filter(|t| !t.is_empty());
+            let label = src
+                .get("source")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty());
+            if url.is_none() && title.is_none() {
+                continue;
+            }
+            if sources.len() >= MAX_ARTIFACT_REFERENCES {
+                omitted_sources = omitted_sources.saturating_add(1);
+                continue;
+            }
+            let uri_b =
+                url.map(|u| content::bounded_text_bytes(u, content::MAX_CITATION_FIELD_BYTES));
+            let title_b =
+                title.map(|t| content::bounded_text_bytes(t, content::MAX_CITATION_FIELD_BYTES));
+            let kind_b =
+                label.map(|s| content::bounded_text_bytes(s, content::MAX_CITATION_FIELD_BYTES));
+            descriptor_truncated |= uri_b.as_ref().is_some_and(|b| b.truncated)
+                || title_b.as_ref().is_some_and(|b| b.truncated)
+                || kind_b.as_ref().is_some_and(|b| b.truncated);
+            if first_uri.is_none() {
+                first_uri = uri_b.clone();
+            }
+            if first_title.is_none() {
+                first_title = title_b.clone();
+            }
+            sources.push(ArtifactCitationSource {
+                kind: kind_b,
+                uri: uri_b,
+                title: title_b,
+                start: None,
+                end: None,
+                sources: Vec::new(),
+                omitted_sources: 0,
+                source_traversal_incomplete: false,
+            });
+        }
+        if sources.is_empty() {
+            continue;
+        }
+        citations.push(ArtifactCitation {
+            kind: Some(BoundedText {
+                text: "cos-reference".to_owned(),
+                chars: "cos-reference".len(),
+                truncated: false,
+            }),
+            uri: first_uri,
+            title: first_title,
+            start: index,
+            end: None,
+            sources,
+            omitted_sources,
+            source_traversal_incomplete: false,
+        });
+    }
+    if citations.is_empty() {
+        return;
+    }
+    let art_pointer = format!("{pointer}#references");
+    let mut artifact = cos_artifact(
+        "cos-citations",
+        "cos-message-references",
+        &art_pointer,
+        artifacts.len(),
+    );
+    artifact.citation_count = Some(citations.len());
+    artifact.citations = citations;
+    artifact.omitted_citations = omitted;
+    artifact.descriptor_truncated = descriptor_truncated;
+    artifact.body_availability = Some(ContentAvailability::ReferenceOnly);
+    if parts.len() < MAX_EXTRACTED_PARTS {
+        parts.push(ContentPart::StructuredArtifact {
+            descriptor: content::bounded_shape(&json!({
+                "kind": "cos-citations",
+                "citation_count": artifact.citation_count,
+                "omitted_citations": artifact.omitted_citations,
+            })),
+            source_field: "references".to_owned(),
+            native_kind: "cos-citations".to_owned(),
+            reference: Some(artifact.clone()),
+            record_ref: None,
+        });
+    }
+    if artifacts.len() < MAX_ARTIFACT_REFERENCES {
+        artifacts.push(artifact);
+    }
+}
+
+fn normalize_native_image(
+    record: &Value,
+    session_path: &Path,
+    member: &str,
+    span: ByteSpan,
+    revision: String,
+) -> (Turn, Vec<ArtifactReference>) {
+    let asset_id = record["providerAssetId"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let message_id = record["messageId"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let native_id = message_id.clone().or_else(|| asset_id.clone());
+    let width = record["width"].as_u64();
+    let height = record["height"].as_u64();
+    let provider_role = record["providerRole"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let provider_status = record["providerStatus"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let preview_status = record["previewStatus"].as_str().filter(|s| !s.is_empty());
+    let preview_error = record["previewError"].as_str().filter(|s| !s.is_empty());
+    let ts = cos_time(&record["authoredAt"]).or_else(|| cos_time(&record["time"]));
+
+    let mut details = Vec::new();
+    if let (Some(w), Some(h)) = (width, height) {
+        details.push(format!("{w}x{h}"));
+    }
+    if let Some(status) = provider_status.as_deref() {
+        details.push(format!("status: {status}"));
+    }
+    if let Some(preview) = preview_status {
+        match preview_error {
+            Some(err) => details.push(format!("preview: {preview} ({err})")),
+            None => details.push(format!("preview: {preview}")),
+        }
+    }
+    let detail_str = details.join("; ");
+    let summary = match (asset_id.as_deref(), detail_str.is_empty()) {
+        (Some(id), false) => format!("[native image {id}: {detail_str}]"),
+        (Some(id), true) => format!("[native image {id}]"),
+        (None, false) => format!("[native image: {detail_str}]"),
+        (None, true) => "[native image]".to_owned(),
+    };
+
+    let pointer = format!("/{member}");
+    let reference = RecordRef {
+        domain: format!("cos-session:{}", session_path.display()),
+        revision: Some(revision),
+        span: Some(span),
+        native_id: native_id.clone(),
+        part_index: 0,
+        content_part_index: None,
+        pointer: Some(pointer),
+    };
+    let artifact = ArtifactReference {
+        kind: "cos-native-image".to_owned(),
+        reference: asset_id.clone(),
+        identity: asset_id,
+        origin: Some("cos-native-image".to_owned()),
+        author: provider_role,
+        completion: provider_status,
+        timestamp: ts,
+        action: (!detail_str.is_empty()).then_some(detail_str),
+        body_availability: Some(ContentAvailability::ReferenceOnly),
+        source: Some(reference.clone()),
+        ..ArtifactReference::default()
+    };
+    let mut part = ContentPart::MediaReference {
+        reference: artifact.clone(),
+        source_field: "native_image".to_owned(),
+        native_kind: "cos-native-image".to_owned(),
+        record_ref: None,
+    };
+    part.set_record_ref_part(reference.clone(), 0);
+    let turn = Turn {
+        origin: None,
+        text_truncated: None,
+        text_chars: None,
+        context_event: None,
+        model: None,
+        role: Role::Tool,
+        kind: TurnKind::Tool,
+        text: summary,
+        ts,
+        ordinal: 0,
+        native_id,
+        request_turn_id: record["turnId"].as_str().map(str::to_owned),
+        metadata: None,
+        record_ref: Some(reference),
+        channel: record["providerChannel"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        recipient: None,
+        parts: vec![part],
+        coverage: Some(ContentCoverage {
+            carrier: ContentCarrier::RecordedReference,
+            availability: ContentAvailability::ReferenceOnly,
+            retained_parts: 1,
+            omitted_parts: 0,
+            omitted_reason: None,
+        }),
+        tool: None,
+    };
+    (turn, vec![artifact])
 }
 
 #[cfg(test)]

@@ -199,7 +199,14 @@ pub(super) fn project_text_message(
     }
 
     // 4. Resolve OpenAI private-use markers (`\uE200...\uE201`) and legacy `【N†(...)】` footnotes.
-    text = resolve_pua_markers(&text);
+    text = resolve_pua_markers(
+        &text,
+        node_pointer,
+        &mut parts,
+        &mut artifacts,
+        &mut seen_chart_keys,
+        &mut used_encoded_widget,
+    );
     if has_footnotes {
         text = resolve_legacy_footnotes(&text, metadata);
     }
@@ -1199,7 +1206,7 @@ fn nearby_svg_label(before: &str, after: &str) -> Option<String> {
     None
 }
 
-fn normalize_svg_markup(raw: &str) -> String {
+pub(super) fn normalize_svg_markup(raw: &str) -> String {
     let mut svg = dedent_block(raw);
 
     // Replace JSX camelCase SVG attributes with standard kebab-case SVG attributes.
@@ -2831,13 +2838,23 @@ pub(super) fn format_chart_markdown(chart: &Value) -> String {
     let formatted_data = chart.get("formattedData").and_then(Value::as_array);
     let cell = |value: &str| value.replace('|', "\\|").replace('\n', " ");
     let mut lines = Vec::new();
-    if let Some(desc) = chart
+    let title = chart
+        .pointer("/meta/title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let desc = chart
         .pointer("/meta/description")
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+        .filter(|s| !s.is_empty());
+    if let Some(title) = title {
+        lines.push(format!("**{title}**"));
+    }
+    if let Some(desc) = desc.filter(|d| Some(*d) != title) {
         lines.push(desc.to_owned());
+    }
+    if !lines.is_empty() {
         lines.push(String::new());
     }
     let mut header = vec![cell(x_key)];
@@ -2949,13 +2966,25 @@ fn format_ask_user_input_markdown(widget: &Value) -> String {
     lines.join("\n")
 }
 
-fn resolve_pua_markers(input: &str) -> String {
+fn resolve_pua_markers(
+    input: &str,
+    node_pointer: &str,
+    parts: &mut Vec<ContentPart>,
+    artifacts: &mut Vec<ArtifactReference>,
+    seen_chart_keys: &mut HashSet<String>,
+    used_encoded_widget: &mut bool,
+) -> String {
     if !input
         .chars()
         .any(|c| ('\u{E200}'..='\u{E20F}').contains(&c))
     {
         return input.to_owned();
     }
+    let mut seen_widget_bodies: HashSet<String> = artifacts
+        .iter()
+        .filter_map(|artifact| artifact.body.as_ref().map(|body| body.text.clone()))
+        .collect();
+    let mut genui_index = 0usize;
     let mut out = String::with_capacity(input.len());
     let mut cursor = 0usize;
     while let Some(rel) = input[cursor..].find('\u{E200}') {
@@ -3006,17 +3035,94 @@ fn resolve_pua_markers(input: &str) -> String {
             }
             Some("genui") if segments.len() >= 2 => {
                 if let Ok(parsed) = serde_json::from_str::<Value>(segments[1]) {
+                    let source_field = format!("message.text#genui[{genui_index}]");
+                    let pointer = format!("{node_pointer}#genui[{genui_index}]");
+                    genui_index += 1;
+                    *used_encoded_widget = true;
                     if let Some(chart) = parsed.pointer("/charts_widget_v2/content") {
                         out.push_str(&format_chart_markdown(chart));
+                        if chart.is_object() {
+                            let key = serde_json::to_string(chart).unwrap_or_default();
+                            if seen_chart_keys.insert(key) {
+                                push_chart_artifact(
+                                    chart,
+                                    &source_field,
+                                    &pointer,
+                                    artifacts.len(),
+                                    parts,
+                                    artifacts,
+                                );
+                            }
+                        }
                     } else if let Some(map) = parsed.get("map_widget") {
                         out.push_str(&format_map_markdown(map));
+                        let body_text = serde_json::to_string(map).unwrap_or_default();
+                        let bounded = content::bounded_text(&body_text, MAX_ARTIFACT_BODY_CHARS);
+                        if !body_text.is_empty() && seen_widget_bodies.insert(bounded.text) {
+                            push_widget_artifact(
+                                "map",
+                                "openai-map",
+                                "openai-genui-marker",
+                                None,
+                                &body_text,
+                                map,
+                                &source_field,
+                                &pointer,
+                                parts,
+                                artifacts,
+                            );
+                        }
                     } else if let Some(ask) = parsed.get("ask_user_input") {
                         out.push_str(&format_ask_user_input_markdown(ask));
+                        let body_text = serde_json::to_string(ask).unwrap_or_default();
+                        let bounded = content::bounded_text(&body_text, MAX_ARTIFACT_BODY_CHARS);
+                        if !body_text.is_empty() && seen_widget_bodies.insert(bounded.text) {
+                            push_widget_artifact(
+                                "ask-user-input",
+                                "openai-ask-user-input",
+                                "openai-genui-marker",
+                                None,
+                                &body_text,
+                                ask,
+                                &source_field,
+                                &pointer,
+                                parts,
+                                artifacts,
+                            );
+                        }
                     } else if let Some(label) = parsed
                         .pointer("/suggest_automation/label")
                         .and_then(Value::as_str)
                     {
                         out.push_str(label);
+                    } else if let Some(obj) = parsed.as_object() {
+                        let widget_name = obj
+                            .keys()
+                            .next()
+                            .map(String::as_str)
+                            .unwrap_or("genui-widget");
+                        let body_text = serde_json::to_string(&parsed).unwrap_or_default();
+                        let bounded = content::bounded_text(&body_text, MAX_ARTIFACT_BODY_CHARS);
+                        if !body_text.is_empty() {
+                            out.push_str(&format!(
+                                "\n[widget: {widget_name}]\n```json\n{}\n```\n",
+                                bounded.text
+                            ));
+                            if seen_widget_bodies.insert(bounded.text) {
+                                push_widget_artifact(
+                                    widget_name,
+                                    "openai-genui-widget",
+                                    "openai-genui-marker",
+                                    Some(widget_name.to_owned()),
+                                    &body_text,
+                                    &parsed,
+                                    &source_field,
+                                    &pointer,
+                                    parts,
+                                    artifacts,
+                                );
+                            }
+                        }
                     }
                 }
             }
