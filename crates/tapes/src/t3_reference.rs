@@ -2,6 +2,7 @@
 //! listing. A T3 thread is a name for a native session, so a reference is
 //! rewritten to the native id before any selector is read.
 
+use agent_tapes_core::model::T3Thread;
 use agent_tapes_core::t3::{parse_link, NativeThread, Resolution, T3Index, T3Link, T3Store};
 use agent_tapes_core::SessionList;
 use anyhow::{anyhow, Result};
@@ -24,9 +25,9 @@ pub fn rewrite(
     exclude: &mut [String],
     harness: &mut Option<String>,
     origin: Origin,
-) -> Result<()> {
+) -> Result<Option<T3Thread>> {
     if origin == Origin::Remote {
-        return Ok(());
+        return Ok(None);
     }
     if origin == Origin::Supplied {
         for argument in session.iter().chain(exclude.iter()) {
@@ -37,13 +38,14 @@ pub fn rewrite(
                 "{argument} names a thread of the installed T3 store and selects nothing from a supplied input or --native-store"
             ));
         }
-        return Ok(());
+        return Ok(None);
     }
     let store = T3Store::from_env();
     let mut rewriter = Rewriter {
         store: store.as_ref(),
         warned: false,
     };
+    let mut resolved_thread = None;
     if let Some(argument) = session {
         if let Some(thread) = rewriter.resolve(argument)? {
             match harness.as_deref() {
@@ -58,6 +60,12 @@ pub fn rewrite(
                 _ => *harness = Some(thread.harness.to_owned()),
             }
             eprintln!("{}", note(&thread));
+            let env_id = store.as_ref().and_then(T3Store::environment_id);
+            resolved_thread = Some(T3Thread::new(
+                thread.thread_id.clone(),
+                env_id,
+                thread.title.clone(),
+            ));
             argument.clone_from(&thread.native_id);
         }
     }
@@ -67,7 +75,7 @@ pub fn rewrite(
             argument.clone_from(&thread.native_id);
         }
     }
-    Ok(())
+    Ok(resolved_thread)
 }
 
 struct Rewriter<'a> {
@@ -141,6 +149,54 @@ fn no_store(store: Option<&T3Store>) -> String {
         ),
         None => "there is no T3 store: neither T3CODE_HOME nor HOME is set".to_owned(),
     }
+}
+
+/// Resolve a T3 link or bare thread id for `tapes exchange`.
+/// Validates the local T3 store and checks link environment identity.
+pub fn resolve_exchange_target(argument: &str) -> Result<(T3Store, String)> {
+    let store = T3Store::from_env();
+    let link = parse_link(argument)?;
+    let thread_id = match &link {
+        Some(parsed) => parsed.thread_id.clone(),
+        None => {
+            let trimmed = argument.trim();
+            if trimmed.is_empty() {
+                return Err(anyhow!("a T3 thread link or thread id cannot be empty"));
+            }
+            trimmed.to_owned()
+        }
+    };
+    let readable = store
+        .as_ref()
+        .filter(|s| s.exists())
+        .cloned()
+        .ok_or_else(|| anyhow!("T3 thread {thread_id}: {}", no_store(store.as_ref())))?;
+    if let Some(parsed) = &link {
+        if let (Some(named), Some(served)) = (&parsed.environment_id, readable.environment_id()) {
+            if *named != served {
+                return Err(anyhow!(
+                    "T3 thread {thread_id}: the link names environment {named}, but the T3 store {} serves environment {served}; the thread is on the machine serving {named}",
+                    readable.database().display()
+                ));
+            }
+        }
+    }
+    Ok((readable, thread_id))
+}
+
+/// Best-effort lookup of the newest T3 thread associated with an installed
+/// native session. Returns `None` if no T3 store exists or cannot be read.
+pub fn thread_for_session(
+    session: &agent_tapes_core::model::Session,
+) -> Option<agent_tapes_core::model::T3Thread> {
+    let store = T3Store::from_env()?;
+    if !store.exists() {
+        return None;
+    }
+    store
+        .thread_for_native(session.harness(), &session.id)
+        .ok()
+        .flatten()
 }
 
 /// The line that reports what a reference became.

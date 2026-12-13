@@ -5,7 +5,7 @@ PROBE BEFORE EXPORTING
   tapes show <id> --turn-chars 2000  Cap each turn’s readable text, naming omitted characters.
   tapes show <id> --json         tapes-session/25 turns, typed context events, locations, and bounded read, graph, artifact, terminal, and recorded launch evidence.
   tapes show <id> --exchange     Operator and assistant turns only, timestamps and ordinals kept; the name for --only operator,assistant.
-  tapes show <id> --only operator --origin person  Operator turns with recorded person origin.
+  tapes show <id> --only operator --origin person  Operator turns with recorded person origin (strictly native evidence; when operator turns lack native origin, notes how many were omitted and points T3-annotated sessions to `tapes exchange <thread-link>`).
   tapes show <id> --omit tool    Every turn but tool calls and results; --only and --omit take kind labels, and export takes both.
   tapes show <id> --full         Every turn of an installed recording streamed past read bounds, or every read turn of a supplied --input within its byte budgets; --json streams installed reads too.
   tapes events <id> --json       Typed tool calls, results, pairs, and content parts.

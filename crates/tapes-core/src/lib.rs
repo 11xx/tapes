@@ -67,6 +67,7 @@ pub mod stats;
 pub mod stats_summary;
 pub mod stretch;
 pub mod t3;
+pub mod t3_exchange;
 #[cfg(test)]
 mod test_support;
 pub mod timeline;

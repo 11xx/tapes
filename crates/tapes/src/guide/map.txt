@@ -32,6 +32,7 @@ FIND A SESSION
 LOOK BEFORE EXPORTING
   tapes timeline <id> --sizes    turn map (ordinals, kinds, sizes; --full for whole)
   tapes show <id> --tail 40      newest N turns (--tail all, --turns A..B, --full, --exchange)
+  tapes exchange <t3-thread>     T3 host view of operator prompts and replies (mutable projection)
   tapes read <id> --kind user,assistant --json
                                  cursor-paged native recording (--before/--after; installed only)
   tapes events <id> --json       typed tool calls and results, paired

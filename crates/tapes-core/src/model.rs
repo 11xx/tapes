@@ -2217,12 +2217,23 @@ impl<'de> Deserialize<'de> for TurnSelection {
 /// Which turn kinds a projected transcript keeps, and how many turns of each
 /// other kind it left out. A turn missing from a projection says nothing about
 /// whether the session recorded one.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, Serialize, Deserialize)]
 pub struct Projection {
     pub kept: TurnSelection,
     pub omitted: BTreeMap<TurnKind, usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<OperatorOrigin>,
+    /// Operator turns omitted by an `--origin` filter solely because the native
+    /// recording carried no recorded `Turn.origin`. Kept out of the wire schema
+    /// so `tapes-session/25` stays unchanged.
+    #[serde(skip)]
+    operator_without_origin: usize,
+}
+
+impl PartialEq for Projection {
+    fn eq(&self, other: &Self) -> bool {
+        self.kept == other.kept && self.omitted == other.omitted && self.origin == other.origin
+    }
 }
 
 impl Projection {
@@ -2231,7 +2242,14 @@ impl Projection {
             kept,
             origin: kept.origin,
             omitted: BTreeMap::new(),
+            operator_without_origin: 0,
         }
+    }
+
+    /// How many operator turns were omitted because the native recording
+    /// carried no recorded sender origin while an `--origin` filter was active.
+    pub fn operator_without_origin(&self) -> usize {
+        self.operator_without_origin
     }
 
     /// Whether a turn of this kind stays, counting it under `omitted` when it
@@ -2240,6 +2258,13 @@ impl Projection {
         let kept = self.kept.keeps_turn(turn);
         if !kept {
             *self.omitted.entry(turn.kind).or_insert(0) += 1;
+            if self.origin.is_some()
+                && self.kept.keeps(TurnKind::Operator)
+                && turn.kind == TurnKind::Operator
+                && turn.origin.is_none()
+            {
+                self.operator_without_origin += 1;
+            }
         }
         kept
     }

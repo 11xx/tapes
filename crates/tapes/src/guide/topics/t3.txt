@@ -36,6 +36,40 @@ T3 CODE THREADS
   --native-store refuse a link and --t3, and do not look a bare id up.
 
 
+T3 HOST EXCHANGE VIEW
+  tapes exchange <t3-link|thread-id> [--prompts N] [--from ID|TS] [--to ID|TS]
+  tapes exchange <t3-link|thread-id> --turn-chars N --max-bytes BYTES --json
+
+  Reads T3 Code's local `statev2.sqlite` strictly read-only through
+  thread-indexed queries and emits a separate host view (`tapes-exchange/1`,
+  `basis: "t3-projection"`), carrying `read_at`, `database`, and a caveat that
+  T3 projection text is a mutable host read model rather than authoritative
+  provider bytes. For authoritative provider bytes, read the native recording
+  with `tapes show <native> --turns`. T3 host data never annotates or mutates
+  native `Turn.origin`.
+
+  Required tables and columns are probed before querying; missing tables or
+  columns fail clearly by name, and absent optional JSON fields are omitted.
+
+  Narrow operator classification: a user-role row is classified as `operator`
+  only when `createdBy == "user"`, `creationSource` is `"web"` or `"mobile"`,
+  and none of `senderThreadId`, `scheduledTaskId`, `delegatedCompletion`, or
+  `notification` are present. `user/server` rows stay raw and counted (never
+  promoted to `operator`). Missing `createdBy` is counted as `unrecorded`
+  (never defaulted to `user`). Raw `created_by`, `creation_source`,
+  `input_intent` (joined via `turn_items.messageId`), `sender_thread_id`,
+  `scheduled_task_id`, `delegated_completion`, `notification`, and
+  `native_item_ref` (with `strength`) are emitted when present.
+
+  Default window: the last 3 classified operator prompts ordered by
+  `(created_at, message_id)`, each paired with the closing assistant message
+  before the next user-role row (`input_intent` is metadata only; no
+  steer-walking heuristic), plus an 8-row compact operator-prompt index
+  (`message_id`, `created_at`, raw `input_intent`, 80-char snippet). Text and
+  response budgets (`--turn-chars`, default 4000; `--max-bytes`, default 64KiB)
+  mark cuts explicitly under `text_truncated`/`text_chars` and `truncation`.
+
+
 ANTIGRAVITY ACP AND CLI
   tapes list --global --t3 --harness antigravity
   tapes list --global --harness antigravity

@@ -442,7 +442,61 @@ impl T3Store {
         Ok(notes)
     }
 
-    fn query(&self, sql: &str, bound: u64) -> Result<Vec<Value>> {
+    /// Look up the newest T3 thread that ran a given native session, if any.
+    pub fn thread_for_native(&self, harness: &str, native_id: &str) -> Result<Option<T3Thread>> {
+        if !self.exists() {
+            return Ok(None);
+        }
+        let Some(driver) = driver_of(harness) else {
+            return Ok(None);
+        };
+        let driver_sql = sql_literal(driver)?;
+        let native_sql = sql_literal(native_id)?;
+        let driver_expr =
+            "CASE WHEN json_valid(p.payload_json) THEN json_extract(p.payload_json, '$.nativeThreadRef.driver') END";
+        let native_expr =
+            "CASE WHEN json_valid(p.payload_json) THEN json_extract(p.payload_json, '$.nativeThreadRef.nativeId') END";
+        let sql = if harness == "pi" {
+            let suffix = sql_literal(&format!("%_{native_id}.jsonl"))?;
+            format!(
+                "SELECT t.thread_id AS thread_id, t.title AS title, {native_expr} AS native \
+                 FROM {PROVIDER_THREADS} AS p \
+                 JOIN {THREADS} AS t ON t.thread_id = p.thread_id \
+                 WHERE {driver_expr} = {driver_sql} \
+                   AND ({native_expr} = {native_sql} OR {native_expr} LIKE {suffix}) \
+                 ORDER BY t.updated_at DESC, t.thread_id \
+                 LIMIT 16"
+            )
+        } else {
+            format!(
+                "SELECT t.thread_id AS thread_id, t.title AS title, {native_expr} AS native \
+                 FROM {PROVIDER_THREADS} AS p \
+                 JOIN {THREADS} AS t ON t.thread_id = p.thread_id \
+                 WHERE {driver_expr} = {driver_sql} AND {native_expr} = {native_sql} \
+                 ORDER BY t.updated_at DESC, t.thread_id \
+                 LIMIT 1"
+            )
+        };
+        let rows = self.query(&sql, MAX_RESOLVE_BYTES)?;
+        let environment = self.environment_id();
+        for row in &rows {
+            let (Some(thread_id), Some(raw_native)) = (text(row, "thread_id"), text(row, "native"))
+            else {
+                continue;
+            };
+            if native_session_id(harness, &raw_native) != native_id {
+                continue;
+            }
+            return Ok(Some(T3Thread::new(
+                thread_id,
+                environment,
+                text(row, "title").unwrap_or_default(),
+            )));
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn query(&self, sql: &str, bound: u64) -> Result<Vec<Value>> {
         query_sqlite(&self.database(), sql, bound)
     }
 }
@@ -592,7 +646,7 @@ fn exact_antigravity_ref(row: &Value, column: &str) -> Result<String> {
 }
 
 /// The tapes harness that reads a T3 provider driver's recordings.
-fn harness_of(driver: &str) -> Option<&'static str> {
+pub(crate) fn harness_of(driver: &str) -> Option<&'static str> {
     match driver {
         "antigravity" => Some("antigravity"),
         "codex" => Some("codex"),
@@ -603,9 +657,21 @@ fn harness_of(driver: &str) -> Option<&'static str> {
     }
 }
 
+/// The T3 provider driver name for a tapes harness.
+pub(crate) fn driver_of(harness: &str) -> Option<&'static str> {
+    match harness {
+        "antigravity" => Some("antigravity"),
+        "codex" => Some("codex"),
+        "claude" => Some("claudeAgent"),
+        "pi" => Some("pi"),
+        "opencode" => Some("opencode"),
+        _ => None,
+    }
+}
+
 /// The session id a driver's native reference names. Pi's reference is its
 /// recording file, whose name carries the id.
-fn native_session_id(harness: &str, native_id: &str) -> String {
+pub(crate) fn native_session_id(harness: &str, native_id: &str) -> String {
     if harness == "pi" {
         if let Some(id) = agent_tapes_discovery::pi_recording_id(Path::new(native_id)) {
             return id.to_owned();

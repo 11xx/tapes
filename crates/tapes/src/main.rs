@@ -887,6 +887,7 @@ trait SelfSelectable {
     fn harness_mut(&mut self) -> &mut Option<String>;
     fn input_supplied(&self) -> bool;
     fn input(&self) -> &InputArgs;
+    fn set_resolved_t3(&mut self, _thread: agent_tapes_core::model::T3Thread) {}
 }
 
 /// Replace `self` in a selector with the caller's own session id, reporting
@@ -937,7 +938,10 @@ fn apply_t3(selector: &mut dyn SelfSelectable, remote: Option<&str>) -> Result<(
     let (session, exclude) = selector.ids_mut();
     let rewritten = t3_reference::rewrite(session, exclude, &mut harness, origin);
     *selector.harness_mut() = harness;
-    rewritten
+    if let Some(thread) = rewritten? {
+        selector.set_resolved_t3(thread);
+    }
+    Ok(())
 }
 
 impl SelfSelectable for SelectionArgs {
@@ -955,6 +959,10 @@ impl SelfSelectable for SelectionArgs {
 
     fn input(&self) -> &InputArgs {
         &self.input
+    }
+
+    fn set_resolved_t3(&mut self, thread: agent_tapes_core::model::T3Thread) {
+        self.resolved_t3 = Some(thread);
     }
 }
 
@@ -1062,6 +1070,8 @@ struct SelectionArgs {
     scope: ScopeArgs,
     #[command(flatten)]
     input: InputArgs,
+    #[arg(skip)]
+    resolved_t3: Option<agent_tapes_core::model::T3Thread>,
 }
 
 impl SelectionArgs {
@@ -1598,6 +1608,65 @@ enum Command {
         /// session.
         #[arg(long, value_name = "SSH-DESTINATION", conflicts_with = "input")]
         remote: Option<String>,
+    },
+    /// Read a T3 Code thread's host-projected operator prompts and closing
+    /// assistant replies (`tapes-exchange/1`).
+    ///
+    /// Reads T3 Code's local `statev2.sqlite` strictly read-only through
+    /// thread-indexed queries and emits a separate host view (`basis:
+    /// "t3-projection"`). T3 projection text is a mutable host read model, not
+    /// an authoritative provider recording; this command never mutates native
+    /// `Turn.origin`. For authoritative provider bytes, read the native
+    /// recording with `tapes show <native> --turns`.
+    ///
+    /// Probes required tables and columns before querying and refuses clearly
+    /// by name when any are missing; absent optional JSON fields are omitted.
+    ///
+    /// Narrow operator classification: a user-role message is classified as
+    /// `operator` ONLY when `createdBy == "user"`, `creationSource` is `"web"`
+    /// or `"mobile"`, and none of `senderThreadId`, `scheduledTaskId`,
+    /// `delegatedCompletion`, or `notification` are present. `user/server` rows
+    /// are kept raw and counted (never promoted to `operator`). Missing
+    /// `createdBy` is counted as `unrecorded` (never defaulted to `user`).
+    ///
+    /// Default window: the last 3 classified operator prompts ordered by
+    /// `(created_at, message_id)`, each paired with the closing assistant
+    /// message before the next user-role row (`input_intent` joined from
+    /// `turn_items.messageId` is metadata only; no steer-walking heuristic),
+    /// plus an 8-row compact operator-prompt index (`message_id`, `created_at`,
+    /// raw `input_intent`, 80-char snippet).
+    Exchange {
+        /// T3 Code thread link (`http(s)://<origin>/<env>/<thread>`,
+        /// `t3-thread://v2/<env>/<thread>`, `t3-thread://v1/<thread>`, also
+        /// inside `<...>`) or bare thread id.
+        #[arg(value_name = "T3-LINK|THREAD-ID")]
+        thread: String,
+        /// Number of classified operator prompts to return in the exchange
+        /// window [default: 3, max: 200].
+        #[arg(long, default_value_t = agent_tapes_core::t3_exchange::DEFAULT_EXCHANGE_PROMPTS, value_name = "N")]
+        prompts: usize,
+        /// Inclusive lower bound on classified operator prompts: a `message_id`
+        /// in this thread or an RFC 3339 timestamp. When set, takes the first
+        /// `--prompts` prompts from this bound forward.
+        #[arg(long, value_name = "MESSAGE-ID|TS")]
+        from: Option<String>,
+        /// Inclusive upper bound on classified operator prompts: a `message_id`
+        /// in this thread or an RFC 3339 timestamp.
+        #[arg(long, value_name = "MESSAGE-ID|TS")]
+        to: Option<String>,
+        /// Cap each prompt and assistant message's text at N Unicode
+        /// characters [default: 4000], marking capped messages with
+        /// `text_truncated: true` and original `text_chars`.
+        #[arg(long, default_value_t = agent_tapes_core::t3_exchange::DEFAULT_TURN_CHARS, value_name = "N")]
+        turn_chars: usize,
+        /// Maximum response byte budget [default: 64KiB, range: 1KiB..8MiB].
+        /// Excess text is capped and older pairs dropped with explicit
+        /// truncation markers.
+        #[arg(long, default_value_t = ByteSize::new(agent_tapes_core::t3_exchange::DEFAULT_MAX_BYTES as u64), value_name = "BYTES")]
+        max_bytes: ByteSize,
+        /// Render the host view as `tapes-exchange/1` JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Page typed items from one native recording with cursor positions.
     ///
@@ -3841,10 +3910,41 @@ fn dispatch(cli: Cli) -> Result<()> {
             if let Some(table) = prices.table()? {
                 transcript.session.price(&table);
             }
+            append_origin_person_note(
+                &mut transcript,
+                !selection.input.supplied() && !selection.input.native(),
+                selection.resolved_t3.as_ref(),
+            );
             if json {
                 print_json(&transcript, &selection.input)?;
             } else {
                 print_transcript(&transcript, by_latest, turns.map(|(_, flag)| flag));
+            }
+        }
+        Command::Exchange {
+            thread,
+            prompts,
+            from,
+            to,
+            turn_chars,
+            max_bytes,
+            json,
+        } => {
+            let options = agent_tapes_core::t3_exchange::ExchangeOptions {
+                prompts,
+                from,
+                to,
+                turn_chars,
+                max_bytes: usize::try_from(max_bytes.get())
+                    .map_err(|_| misuse("--max-bytes exceeds platform limit"))?,
+            };
+            options.validate().map_err(|e| misuse(format!("{e:#}")))?;
+            let (store, thread_id) = t3_reference::resolve_exchange_target(&thread)?;
+            let view = agent_tapes_core::t3_exchange::read(&store, &thread_id, &options)?;
+            if json {
+                println!("{}", serde_json::to_string(&view)?);
+            } else {
+                print!("{}", render_exchange_human(&view, options.max_bytes));
             }
         }
         Command::Read {
@@ -9423,6 +9523,8 @@ fn show_full(
         tail,
         range,
         projection: turns.map(|(kept, flag)| (Projection::new(kept), flag)),
+        installed: !selection.input.supplied() && !selection.input.native(),
+        resolved_t3: selection.resolved_t3.clone(),
         json,
         writer: None,
         session: None,
@@ -9692,6 +9794,8 @@ struct FullShow<W: std::io::Write> {
     range: Option<TurnsRangeArg>,
     /// The kinds kept, counting what they omit, and the flag that chose them.
     projection: Option<(Projection, &'static str)>,
+    installed: bool,
+    resolved_t3: Option<agent_tapes_core::model::T3Thread>,
     json: bool,
     /// The session object being written, under `--json`.
     writer: Option<agent_tapes_core::model::StreamedSessionJson>,
@@ -9827,6 +9931,7 @@ impl<W: std::io::Write> FullShow<W> {
             transcript.projection = Some(projection);
             flag
         });
+        append_origin_person_note(&mut transcript, self.installed, self.resolved_t3.as_ref());
         if let Some(mut writer) = self.writer.take() {
             if buffered_tail {
                 for turn in &transcript.turns {
@@ -10287,6 +10392,234 @@ fn render_latest_note(out: &mut String, session: &Session) {
 fn render_notes(out: &mut String, notes: &[String]) {
     for note in notes {
         out.push_str(&format!("Note: {note}\n"));
+    }
+}
+
+/// When `--origin person` omits operator turns solely because the native
+/// recording carried no recorded `Turn.origin`, report how many lacked native
+/// origin and, for a T3-annotated session, point explicitly to
+/// `tapes exchange <thread-link>`. Never mutates native `Turn.origin`.
+fn append_origin_person_note(
+    transcript: &mut Transcript,
+    installed: bool,
+    resolved_t3: Option<&agent_tapes_core::model::T3Thread>,
+) {
+    let Some(projection) = &transcript.projection else {
+        return;
+    };
+    if projection.origin != Some(agent_tapes_core::model::OperatorOrigin::Person) {
+        return;
+    }
+    let omitted_without_origin = projection.operator_without_origin();
+    if omitted_without_origin == 0 {
+        return;
+    }
+    let (noun, verb) = if omitted_without_origin == 1 {
+        ("turn", "was")
+    } else {
+        ("turns", "were")
+    };
+    let t3_link = transcript
+        .session
+        .t3
+        .as_ref()
+        .map(|t| t.link.clone())
+        .or_else(|| resolved_t3.map(|t| t.link.clone()))
+        .or_else(|| {
+            installed
+                .then(|| t3_reference::thread_for_session(&transcript.session))
+                .flatten()
+                .map(|t| t.link)
+        });
+    let mut note = format!(
+        "{omitted_without_origin} operator {noun} carried no recorded native origin and {verb} omitted by --origin person."
+    );
+    if let Some(link) = t3_link {
+        note.push_str(&format!(
+            " For T3 Code's host-recorded operator prompts, run: tapes exchange {link}"
+        ));
+    }
+    transcript.notes.push(note);
+}
+
+fn render_exchange_human(
+    view: &agent_tapes_core::t3_exchange::ExchangeView,
+    max_bytes: usize,
+) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "# T3 exchange ({}, mutable host read model) | thread: {} \"{}\" | read_at: {}",
+        view.basis,
+        view.thread.thread_id,
+        view.thread.title,
+        human_timestamp(view.read_at),
+    );
+    let _ = writeln!(out, "# database: {}", view.database.display());
+    let _ = writeln!(out, "# caveat: {}", view.caveat);
+    let c = &view.counts;
+    let _ = writeln!(
+        out,
+        "# counts: total={} non_user={} user={} (operator={}, user/server={}, agent={}, unrecorded={}, other={})",
+        c.total_messages,
+        c.non_user_messages,
+        c.user_role_messages,
+        c.operator,
+        c.user_server,
+        c.agent,
+        c.unrecorded,
+        c.other,
+    );
+    let w = &view.window;
+    let _ = writeln!(
+        out,
+        "# window: showing {} of {} operator prompt(s) in range (omitted: {} before, {} after; budgets: turn_chars={}, max_bytes={})",
+        w.prompts_returned,
+        w.operator_prompts_in_range,
+        w.omitted_before,
+        w.omitted_after,
+        w.turn_chars,
+        human_bytes(w.max_bytes as u64),
+    );
+    if !view.thread.native_sessions.is_empty() {
+        let providers: Vec<String> = view
+            .thread
+            .native_sessions
+            .iter()
+            .map(|s| {
+                let driver = s.driver.as_deref().unwrap_or("unknown");
+                let native = s.native_id.as_deref().unwrap_or("(pending)");
+                let active = if s.active { " [active]" } else { "" };
+                format!("{driver}:{native}{active}")
+            })
+            .collect();
+        let _ = writeln!(out, "# providers: {}", providers.join(", "));
+    }
+    if view.thread.deleted {
+        let _ = writeln!(out, "# status: T3 marks this thread deleted");
+    }
+
+    if !view.operator_index.is_empty() {
+        let _ = writeln!(
+            out,
+            "\nOperator prompt index (last {} of {}):",
+            view.operator_index.len(),
+            c.operator,
+        );
+        for entry in &view.operator_index {
+            let intent = entry
+                .input_intent
+                .as_deref()
+                .map_or_else(String::new, |i| format!(" [intent={i}]"));
+            let ellipsis = if entry.snippet_truncated == Some(true) {
+                "…"
+            } else {
+                ""
+            };
+            let _ = writeln!(
+                out,
+                "  {}  {}{intent}  {}{ellipsis}",
+                entry.created_at, entry.message_id, entry.snippet,
+            );
+        }
+    }
+
+    if view.exchanges.is_empty() {
+        let _ = writeln!(
+            out,
+            "\n(no classified operator prompts in the selected window)"
+        );
+    } else {
+        let total = view.exchanges.len();
+        for (idx, pair) in view.exchanges.iter().enumerate() {
+            let _ = writeln!(out, "\n--- Exchange {}/{total} ---", idx + 1);
+            render_exchange_message(&mut out, &pair.prompt, "operator");
+            if let Some(assistant) = &pair.assistant {
+                let _ = writeln!(out);
+                render_exchange_message(&mut out, assistant, "assistant");
+            } else {
+                let _ = writeln!(out, "\n[assistant: none before next user-role message]");
+            }
+        }
+    }
+
+    if view.truncated {
+        let t = &view.truncation;
+        let mut parts = Vec::new();
+        if t.window_omitted > 0 {
+            parts.push(format!(
+                "{} operator prompt(s) outside window",
+                t.window_omitted
+            ));
+        }
+        if t.turn_chars_truncated > 0 {
+            parts.push(format!("{} message(s) text-capped", t.turn_chars_truncated));
+        }
+        if t.omitted_by_byte_budget > 0 {
+            parts.push(format!(
+                "{} exchange(s) dropped by --max-bytes",
+                t.omitted_by_byte_budget
+            ));
+        }
+        if t.max_bytes_capped {
+            parts.push(format!(
+                "capped to --max-bytes {}",
+                human_bytes(w.max_bytes as u64)
+            ));
+        }
+        if t.max_bytes_exceeded {
+            parts.push("minimum envelope exceeded --max-bytes".to_owned());
+        }
+        let _ = writeln!(out, "\nNote: Truncated: {}.", parts.join("; "));
+    }
+
+    if out.len() > max_bytes {
+        let marker = format!("\n[output truncated to {max_bytes} bytes]\n");
+        let keep = max_bytes.saturating_sub(marker.len());
+        let mut boundary = keep.min(out.len());
+        while boundary > 0 && !out.is_char_boundary(boundary) {
+            boundary -= 1;
+        }
+        out.truncate(boundary);
+        out.push_str(&marker);
+    }
+    out
+}
+
+fn render_exchange_message(
+    out: &mut String,
+    msg: &agent_tapes_core::t3_exchange::ExchangeMessage,
+    label: &str,
+) {
+    use std::fmt::Write as _;
+
+    let mut meta = vec![msg.created_at.clone(), format!("id={}", msg.message_id)];
+    match (msg.created_by.as_deref(), msg.creation_source.as_deref()) {
+        (Some(by), Some(src)) => meta.push(format!("by={by}/{src}")),
+        (Some(by), None) => meta.push(format!("by={by}")),
+        (None, Some(src)) => meta.push(format!("by=unrecorded/{src}")),
+        (None, None) => {}
+    }
+    if let Some(intent) = &msg.input_intent {
+        meta.push(format!("intent={intent}"));
+    }
+    if let Some(native) = &msg.native_item_ref {
+        let driver = native.driver.as_deref().unwrap_or("unknown");
+        let nid = native.native_id.as_deref().unwrap_or("?");
+        match native.strength.as_deref() {
+            Some(strength) => meta.push(format!("native={driver}:{nid}({strength})")),
+            None => meta.push(format!("native={driver}:{nid}")),
+        }
+    }
+    let _ = writeln!(out, "[{label} {}]", meta.join(" "));
+    let _ = writeln!(out, "{}", msg.text);
+    if msg.text_truncated == Some(true) {
+        if let Some(original) = msg.text_chars {
+            let omitted = original.saturating_sub(msg.text.chars().count());
+            let _ = writeln!(out, "[{omitted} characters omitted]");
+        }
     }
 }
 
