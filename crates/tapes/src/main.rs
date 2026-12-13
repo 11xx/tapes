@@ -1635,6 +1635,14 @@ enum Command {
     /// `turn_items.messageId` is metadata only; no steer-walking heuristic),
     /// plus an 8-row compact operator-prompt index (`message_id`, `created_at`,
     /// raw `input_intent`, 80-char snippet).
+    ///
+    /// Pass `--delegates` to include host-projected delegates from
+    /// `orchestration_v2_projection_subagents` across all provider spans of
+    /// the thread (`delegates_summary` + `delegates`, still `basis:
+    /// "t3-projection"`). `provider_native` rows carry `native_lineage: true`;
+    /// `app_owned` rows carry `native_lineage: false`. This host section never
+    /// alters `tapes lineage` (`tapes-lineage/5`), which remains strictly
+    /// native-evidence-only.
     Exchange {
         /// T3 Code thread link (`http(s)://<origin>/<env>/<thread>`,
         /// `t3-thread://v2/<env>/<thread>`, `t3-thread://v1/<thread>`, also
@@ -1660,10 +1668,16 @@ enum Command {
         #[arg(long, default_value_t = agent_tapes_core::t3_exchange::DEFAULT_TURN_CHARS, value_name = "N")]
         turn_chars: usize,
         /// Maximum response byte budget [default: 64KiB, range: 1KiB..8MiB].
-        /// Excess text is capped and older pairs dropped with explicit
-        /// truncation markers.
+        /// Excess text is capped and older pairs or delegates dropped with
+        /// explicit truncation markers.
         #[arg(long, default_value_t = ByteSize::new(agent_tapes_core::t3_exchange::DEFAULT_MAX_BYTES as u64), value_name = "BYTES")]
         max_bytes: ByteSize,
+        /// Include T3 host-projected delegates (`orchestration_v2_projection_subagents`)
+        /// across all provider spans of the thread (`basis: "t3-projection"`).
+        /// Refuses cleanly by name if the subagents table or required columns
+        /// are absent. Never affects `tapes lineage`.
+        #[arg(long)]
+        delegates: bool,
         /// Render the host view as `tapes-exchange/1` JSON.
         #[arg(long)]
         json: bool,
@@ -3928,6 +3942,7 @@ fn dispatch(cli: Cli) -> Result<()> {
             to,
             turn_chars,
             max_bytes,
+            delegates,
             json,
         } => {
             let options = agent_tapes_core::t3_exchange::ExchangeOptions {
@@ -3937,6 +3952,7 @@ fn dispatch(cli: Cli) -> Result<()> {
                 turn_chars,
                 max_bytes: usize::try_from(max_bytes.get())
                     .map_err(|_| misuse("--max-bytes exceeds platform limit"))?,
+                delegates,
             };
             options.validate().map_err(|e| misuse(format!("{e:#}")))?;
             let (store, thread_id) = t3_reference::resolve_exchange_target(&thread)?;
@@ -10545,6 +10561,10 @@ fn render_exchange_human(
         }
     }
 
+    if let Some(summary) = &view.delegates_summary {
+        render_exchange_delegates(&mut out, summary, view.delegates.as_deref());
+    }
+
     if view.truncated {
         let t = &view.truncation;
         let mut parts = Vec::new();
@@ -10561,6 +10581,18 @@ fn render_exchange_human(
             parts.push(format!(
                 "{} exchange(s) dropped by --max-bytes",
                 t.omitted_by_byte_budget
+            ));
+        }
+        if t.delegates_omitted_by_byte_budget > 0 {
+            parts.push(format!(
+                "{} delegate(s) dropped by --max-bytes",
+                t.delegates_omitted_by_byte_budget
+            ));
+        }
+        if t.delegates_omitted_by_limit > 0 {
+            parts.push(format!(
+                "{} older delegate(s) omitted by row limit",
+                t.delegates_omitted_by_limit
             ));
         }
         if t.max_bytes_capped {
@@ -10619,6 +10651,118 @@ fn render_exchange_message(
         if let Some(original) = msg.text_chars {
             let omitted = original.saturating_sub(msg.text.chars().count());
             let _ = writeln!(out, "[{omitted} characters omitted]");
+        }
+    }
+}
+
+fn render_exchange_delegates(
+    out: &mut String,
+    summary: &agent_tapes_core::t3_exchange::DelegateSummary,
+    delegates: Option<&[agent_tapes_core::t3_exchange::ExchangeDelegate]>,
+) {
+    use std::fmt::Write as _;
+
+    let _ = writeln!(
+        out,
+        "\nHost delegates (basis: {}, mutable host state, not native stop-evidence):",
+        agent_tapes_core::t3_exchange::EXCHANGE_BASIS,
+    );
+    let mut origins = format!(
+        "app_owned={}, provider_native={}",
+        summary.app_owned, summary.provider_native
+    );
+    if summary.other_origin > 0 {
+        let _ = write!(origins, ", other={}", summary.other_origin);
+    }
+    if summary.by_status.is_empty() {
+        let _ = writeln!(out, "  summary: total={} ({origins})", summary.total);
+    } else {
+        let statuses: Vec<String> = summary
+            .by_status
+            .iter()
+            .map(|(status, count)| format!("{status}={count}"))
+            .collect();
+        let _ = writeln!(
+            out,
+            "  summary: total={} ({origins}) | status: {}",
+            summary.total,
+            statuses.join(", "),
+        );
+    }
+    let Some(rows) = delegates else {
+        return;
+    };
+    if rows.is_empty() {
+        if summary.total == 0 {
+            let _ = writeln!(out, "  (no host delegates recorded for this thread)");
+        } else {
+            let _ = writeln!(
+                out,
+                "  (0 of {} delegate rows shown within byte budget)",
+                summary.total
+            );
+        }
+        return;
+    }
+    if rows.len() < summary.total {
+        let _ = writeln!(
+            out,
+            "  showing newest {} of {} delegate(s):",
+            rows.len(),
+            summary.total
+        );
+    }
+    for d in rows {
+        let ts = d.started_at.as_deref().unwrap_or(&d.updated_at);
+        let origin = if d.native_lineage {
+            format!("{} [native_lineage]", d.origin)
+        } else {
+            d.origin.clone()
+        };
+        let provider = match (d.driver.as_deref(), d.provider_instance_id.as_deref()) {
+            (Some(drv), Some(inst)) if inst != drv => format!("{drv}({inst})"),
+            (Some(drv), _) => drv.to_owned(),
+            (None, Some(inst)) => inst.to_owned(),
+            (None, None) => "-".to_owned(),
+        };
+        let target = match (&d.child_link, &d.child_thread_id) {
+            (Some(link), _) => link.clone(),
+            (None, Some(cid)) => format!("{cid} [unresolved]"),
+            (None, None) => format!("{} [no-child-thread]", d.subagent_id),
+        };
+        let mut extras = Vec::new();
+        if let Some(title) = d.child_title.as_deref() {
+            extras.push(format!("\"{title}\""));
+        }
+        if d.child_deleted == Some(true) {
+            extras.push("[deleted]".to_owned());
+        }
+        if let Some(first) = d.child_native_sessions.first() {
+            let h = first
+                .harness
+                .as_deref()
+                .or(first.driver.as_deref())
+                .unwrap_or("unknown");
+            let nid = first.native_id.as_deref().unwrap_or("(pending)");
+            let more = if d.child_native_sessions.len() > 1 {
+                format!(" +{}", d.child_native_sessions.len() - 1)
+            } else {
+                String::new()
+            };
+            extras.push(format!("[native={h}:{nid}{more}]"));
+        }
+        if let Some(delivery) = d.completion_delivery_state.as_deref() {
+            extras.push(format!("[delivery={delivery}]"));
+        }
+        if extras.is_empty() {
+            let _ = writeln!(out, "  {ts}  {}  {origin}  {provider}  {target}", d.status);
+        } else {
+            let _ = writeln!(
+                out,
+                "  {ts}  {}  {origin}  {provider}  {target}  {}",
+                d.status,
+                extras.join(" "),
+            );
         }
     }
 }

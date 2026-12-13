@@ -29,12 +29,18 @@ pub const MAX_MAX_BYTES: usize = 8 * 1024 * 1024;
 
 const MAX_EXCHANGE_SQLITE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_PROVIDER_THREADS: usize = 64;
+const MAX_DELEGATE_ROWS: usize = 4096;
+/// Lower bound on the serialized JSON size of one `ExchangeDelegate` (including comma).
+/// Used to bound the SQL `LIMIT` safely without changing byte-budget results.
+const MIN_DELEGATE_JSON_BYTES: usize = 80;
 const SNIPPET_SQL_FETCH_CHARS: usize = 320;
 
 const THREADS: &str = "orchestration_v2_projection_threads";
 const PROVIDER_THREADS: &str = "orchestration_v2_projection_provider_threads";
 const MESSAGES: &str = "orchestration_v2_projection_messages";
 const TURN_ITEMS: &str = "orchestration_v2_projection_turn_items";
+const SUBAGENTS: &str = "orchestration_v2_projection_subagents";
+const RUNS: &str = "orchestration_v2_projection_runs";
 
 const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
     (
@@ -81,6 +87,48 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
     ),
 ];
 
+const REQUIRED_SUBAGENTS_SCHEMA: &[(&str, &[&str])] = &[(
+    SUBAGENTS,
+    &[
+        "subagent_id",
+        "thread_id",
+        "run_id",
+        "provider_thread_id",
+        "child_thread_id",
+        "origin",
+        "status",
+        "started_at",
+        "completed_at",
+        "updated_at",
+        "driver",
+        "provider_instance_id",
+        "completion_delivery_state",
+    ],
+)];
+
+const REQUIRED_CHILD_RESOLUTION_SCHEMA: &[(&str, &[&str])] = &[
+    (
+        THREADS,
+        &[
+            "thread_id",
+            "title",
+            "active_provider_thread_id",
+            "deleted_at",
+        ],
+    ),
+    (
+        PROVIDER_THREADS,
+        &[
+            "provider_thread_id",
+            "thread_id",
+            "last_run_ordinal",
+            "payload_json",
+        ],
+    ),
+];
+
+const OPTIONAL_RUNS_COLS: &[&str] = &["run_id", "thread_id", "provider_thread_id"];
+
 /// Options controlling one `tapes exchange` read.
 #[derive(Clone, Debug)]
 pub struct ExchangeOptions {
@@ -89,6 +137,7 @@ pub struct ExchangeOptions {
     pub to: Option<String>,
     pub turn_chars: usize,
     pub max_bytes: usize,
+    pub delegates: bool,
 }
 
 impl Default for ExchangeOptions {
@@ -99,6 +148,7 @@ impl Default for ExchangeOptions {
             to: None,
             turn_chars: DEFAULT_TURN_CHARS,
             max_bytes: DEFAULT_MAX_BYTES,
+            delegates: false,
         }
     }
 }
@@ -135,6 +185,68 @@ pub struct ExchangeView {
     pub truncation: ExchangeTruncation,
     pub operator_index: Vec<OperatorIndexEntry>,
     pub exchanges: Vec<ExchangePair>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegates_summary: Option<DelegateSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegates: Option<Vec<ExchangeDelegate>>,
+}
+
+/// Advisory rollup of T3 host-projected delegates for one T3 thread
+/// (`basis: "t3-projection"`, mutable host state rather than native stop evidence).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DelegateSummary {
+    pub total: usize,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub by_status: BTreeMap<String, usize>,
+    pub app_owned: usize,
+    pub provider_native: usize,
+    pub other_origin: usize,
+    pub drill_down_command: String,
+}
+
+/// One T3 host-projected subagent / delegated child row (`basis: "t3-projection"`).
+///
+/// Mutable host orchestration state from `orchestration_v2_projection_subagents`,
+/// kept strictly separate from native stop-evidence (`tapes-lineage/5`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExchangeDelegate {
+    pub subagent_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_thread_id: Option<String>,
+    pub origin: String,
+    pub native_lineage: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub driver: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_instance_id: Option<String>,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_at: Option<String>,
+    pub updated_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completion_delivery_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_provider_thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_provider_thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_link: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_deleted: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub child_native_sessions: Vec<ExchangeNativeSession>,
+}
+
+/// Read-only host-projected delegates and advisory summary for one T3 thread.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadDelegates {
+    pub basis: String,
+    pub summary: DelegateSummary,
+    pub delegates: Vec<ExchangeDelegate>,
 }
 
 /// Metadata for the T3 thread and the native sessions it has run on.
@@ -215,6 +327,10 @@ pub struct ExchangeTruncation {
     pub turn_chars_truncated: usize,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub omitted_by_byte_budget: usize,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub delegates_omitted_by_byte_budget: usize,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub delegates_omitted_by_limit: usize,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub max_bytes_capped: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -226,6 +342,8 @@ impl ExchangeTruncation {
         self.window_omitted == 0
             && self.turn_chars_truncated == 0
             && self.omitted_by_byte_budget == 0
+            && self.delegates_omitted_by_byte_budget == 0
+            && self.delegates_omitted_by_limit == 0
             && !self.max_bytes_capped
             && !self.max_bytes_exceeded
     }
@@ -329,7 +447,7 @@ pub fn read(store: &T3Store, thread_id: &str, options: &ExchangeOptions) -> Resu
         database.display()
     );
 
-    probe_schema(store)?;
+    let has_runs_join = probe_schema(store, options.delegates)?;
 
     let from_anchor = options
         .from
@@ -381,10 +499,11 @@ pub fn read(store: &T3Store, thread_id: &str, options: &ExchangeOptions) -> Resu
     let providers_val = embedded(row, "providers")?;
     let index_val = embedded(row, "prompt_index")?;
     let pairs_val = embedded(row, "pairs")?;
+    let env_id = store.environment_id();
 
     let (thread, native_command) = parse_thread(
         thread_id,
-        store.environment_id(),
+        env_id.clone(),
         thread_val.as_ref(),
         providers_val.as_ref(),
     );
@@ -425,6 +544,34 @@ pub fn read(store: &T3Store, thread_id: &str, options: &ExchangeOptions) -> Resu
     // Recompute user_role_by_origin completeness sanity (no mutation needed, just ensure counts ready).
     let _ = &mut counts;
 
+    let (delegates_summary, delegates, delegates_omitted_by_budget, delegates_omitted_by_limit) =
+        if options.delegates {
+            let row_limit =
+                (options.max_bytes / MIN_DELEGATE_JSON_BYTES).clamp(1, MAX_DELEGATE_ROWS);
+            let fetched = fetch_thread_delegates(
+                store,
+                thread_id,
+                &tid_sql,
+                env_id,
+                has_runs_join,
+                row_limit,
+            )?;
+            let omitted_by_limit = fetched.summary.total.saturating_sub(MAX_DELEGATE_ROWS);
+            let omitted_by_budget = fetched
+                .summary
+                .total
+                .min(MAX_DELEGATE_ROWS)
+                .saturating_sub(fetched.delegates.len());
+            (
+                Some(fetched.summary),
+                Some(fetched.delegates),
+                omitted_by_budget,
+                omitted_by_limit,
+            )
+        } else {
+            (None, None, 0, 0)
+        };
+
     let prompts_returned = exchange_pairs.len();
     let (omitted_before, omitted_after) = if options.from.is_some() {
         (0, operator_in_range.saturating_sub(prompts_returned))
@@ -460,9 +607,16 @@ pub fn read(store: &T3Store, thread_id: &str, options: &ExchangeOptions) -> Resu
             max_bytes: options.max_bytes,
         },
         truncated: false,
-        truncation: ExchangeTruncation::default(),
+        truncation: ExchangeTruncation {
+            delegates_omitted_by_byte_budget: delegates_omitted_by_budget,
+            delegates_omitted_by_limit,
+            max_bytes_capped: delegates_omitted_by_budget > 0,
+            ..ExchangeTruncation::default()
+        },
         operator_index: index_rows,
         exchanges: exchange_pairs,
+        delegates_summary,
+        delegates,
     };
 
     enforce_byte_budget(&mut view, options.max_bytes, options.from.is_some())?;
@@ -470,12 +624,101 @@ pub fn read(store: &T3Store, thread_id: &str, options: &ExchangeOptions) -> Resu
     Ok(view)
 }
 
-fn probe_schema(store: &T3Store) -> Result<()> {
-    let mut parts = Vec::with_capacity(REQUIRED_SCHEMA.len());
-    for (table, _) in REQUIRED_SCHEMA {
-        parts.push(format!(
-            "SELECT '{table}' AS tbl, name FROM pragma_table_info('{table}')"
-        ));
+/// Read a lightweight advisory summary of host-projected delegates for one T3
+/// thread (`basis: "t3-projection"`), without reading messages or full delegate
+/// rows. Intended for downstream advisory surfaces that need status counts plus
+/// one fixed `tapes exchange --delegates <link>` drill-down command.
+pub fn summarize_thread_delegates(store: &T3Store, thread_id: &str) -> Result<DelegateSummary> {
+    let database = store.database();
+    ensure!(
+        store.exists(),
+        "there is no T3 store at {}; T3CODE_HOME names its base directory",
+        database.display()
+    );
+    probe_tables(store, REQUIRED_SUBAGENTS_SCHEMA, &[])?;
+
+    let tid_sql = sql_literal(thread_id)?;
+    let sql = format!(
+        "SELECT status, origin, COUNT(*) AS count \
+         FROM {SUBAGENTS} \
+         WHERE thread_id = {tid_sql} \
+         GROUP BY status, origin \
+         ORDER BY status, origin"
+    );
+    let rows = store.query(&sql, MAX_EXCHANGE_SQLITE_BYTES)?;
+    Ok(build_delegate_summary(
+        thread_id,
+        store.environment_id(),
+        &rows,
+    ))
+}
+
+/// Read all host-projected delegates across all provider spans of one T3 thread
+/// along with their advisory `DelegateSummary` (`basis: "t3-projection"`).
+pub fn read_thread_delegates(store: &T3Store, thread_id: &str) -> Result<ThreadDelegates> {
+    let database = store.database();
+    ensure!(
+        store.exists(),
+        "there is no T3 store at {}; T3CODE_HOME names its base directory",
+        database.display()
+    );
+    let mut required = Vec::with_capacity(
+        REQUIRED_SUBAGENTS_SCHEMA.len() + REQUIRED_CHILD_RESOLUTION_SCHEMA.len(),
+    );
+    required.extend_from_slice(REQUIRED_SUBAGENTS_SCHEMA);
+    required.extend_from_slice(REQUIRED_CHILD_RESOLUTION_SCHEMA);
+    let present = probe_tables(store, &required, &[RUNS])?;
+    let has_runs_join = has_columns(&present, RUNS, OPTIONAL_RUNS_COLS);
+
+    let tid_sql = sql_literal(thread_id)?;
+    fetch_thread_delegates(
+        store,
+        thread_id,
+        &tid_sql,
+        store.environment_id(),
+        has_runs_join,
+        MAX_DELEGATE_ROWS,
+    )
+}
+
+fn probe_schema(store: &T3Store, include_delegates: bool) -> Result<bool> {
+    if !include_delegates {
+        probe_tables(store, REQUIRED_SCHEMA, &[])?;
+        return Ok(false);
+    }
+    let mut required = Vec::with_capacity(REQUIRED_SCHEMA.len() + REQUIRED_SUBAGENTS_SCHEMA.len());
+    required.extend_from_slice(REQUIRED_SCHEMA);
+    required.extend_from_slice(REQUIRED_SUBAGENTS_SCHEMA);
+    let present = probe_tables(store, &required, &[RUNS])?;
+    Ok(has_columns(&present, RUNS, OPTIONAL_RUNS_COLS))
+}
+
+fn has_columns(present: &HashMap<String, BTreeSet<String>>, table: &str, cols: &[&str]) -> bool {
+    present
+        .get(table)
+        .is_some_and(|set| cols.iter().all(|col| set.contains(*col)))
+}
+
+fn probe_tables(
+    store: &T3Store,
+    required: &[(&str, &[&str])],
+    optional: &[&str],
+) -> Result<HashMap<String, BTreeSet<String>>> {
+    let mut seen = BTreeSet::new();
+    let mut parts = Vec::with_capacity(required.len() + optional.len());
+    for (table, _) in required {
+        if seen.insert(*table) {
+            parts.push(format!(
+                "SELECT '{table}' AS tbl, name FROM pragma_table_info('{table}')"
+            ));
+        }
+    }
+    for table in optional {
+        if seen.insert(*table) {
+            parts.push(format!(
+                "SELECT '{table}' AS tbl, name FROM pragma_table_info('{table}')"
+            ));
+        }
     }
     let sql = parts.join(" UNION ALL ");
     let rows = store.query(&sql, MAX_EXCHANGE_SQLITE_BYTES)?;
@@ -490,7 +733,7 @@ fn probe_schema(store: &T3Store) -> Result<()> {
     }
 
     let db = store.database();
-    for (table, required_cols) in REQUIRED_SCHEMA {
+    for (table, required_cols) in required {
         let Some(cols) = present.get(*table) else {
             bail!(
                 "T3 store {} schema mismatch: missing required table {table}",
@@ -510,7 +753,240 @@ fn probe_schema(store: &T3Store) -> Result<()> {
             );
         }
     }
-    Ok(())
+    Ok(present)
+}
+
+fn fetch_thread_delegates(
+    store: &T3Store,
+    thread_id: &str,
+    tid_sql: &str,
+    environment_id: Option<String>,
+    has_runs_join: bool,
+    row_limit: usize,
+) -> Result<ThreadDelegates> {
+    let parent_pt_fallback = format!(
+        "CASE WHEN s.provider_thread_id IS NOT NULL AND EXISTS (\
+           SELECT 1 FROM {PROVIDER_THREADS} AS ppt \
+           WHERE ppt.thread_id = s.thread_id AND ppt.provider_thread_id = s.provider_thread_id\
+         ) THEN s.provider_thread_id END"
+    );
+    let (runs_join, parent_pt_expr) = if has_runs_join {
+        (
+            format!("LEFT JOIN {RUNS} AS r ON r.run_id = s.run_id AND r.thread_id = s.thread_id"),
+            format!("coalesce(r.provider_thread_id, {parent_pt_fallback})"),
+        )
+    } else {
+        (String::new(), parent_pt_fallback)
+    };
+
+    let sql = format!(
+        "SELECT
+           (SELECT json_group_array(json_object('status', status, 'origin', origin, 'count', n))
+            FROM (
+              SELECT status, origin, COUNT(*) AS n
+              FROM {SUBAGENTS}
+              WHERE thread_id = {tid_sql}
+              GROUP BY status, origin
+              ORDER BY status, origin
+            )) AS summary_rows,
+           (SELECT json_group_array(json_object(
+              'subagent_id', d.subagent_id,
+              'child_thread_id', d.child_thread_id,
+              'origin', d.origin,
+              'driver', d.driver,
+              'provider_instance_id', d.provider_instance_id,
+              'status', d.status,
+              'started_at', d.started_at,
+              'completed_at', d.completed_at,
+              'updated_at', d.updated_at,
+              'completion_delivery_state', d.completion_delivery_state,
+              'child_provider_thread_id', d.child_provider_thread_id,
+              'parent_provider_thread_id', d.parent_provider_thread_id,
+              'child_exists', d.child_exists,
+              'child_title', d.child_title,
+              'child_active_provider_thread_id', d.child_active_provider_thread_id,
+              'child_deleted', d.child_deleted,
+              'child_providers', json(d.child_providers)
+            ))
+            FROM (
+              SELECT
+                s.subagent_id,
+                s.child_thread_id,
+                s.origin,
+                s.driver,
+                s.provider_instance_id,
+                s.status,
+                s.started_at,
+                s.completed_at,
+                s.updated_at,
+                s.completion_delivery_state,
+                s.provider_thread_id AS child_provider_thread_id,
+                {parent_pt_expr} AS parent_provider_thread_id,
+                ct.thread_id IS NOT NULL AS child_exists,
+                ct.title AS child_title,
+                ct.active_provider_thread_id AS child_active_provider_thread_id,
+                ct.deleted_at IS NOT NULL AS child_deleted,
+                (SELECT json_group_array(json_object(
+                   'provider_thread_id', cpt.provider_thread_id,
+                   'last_run_ordinal', cpt.last_run_ordinal,
+                   'driver', CASE WHEN json_valid(cpt.payload_json) THEN json_extract(cpt.payload_json, '$.nativeThreadRef.driver') END,
+                   'native_id', CASE WHEN json_valid(cpt.payload_json) THEN json_extract(cpt.payload_json, '$.nativeThreadRef.nativeId') END
+                 ))
+                 FROM (
+                   SELECT provider_thread_id, last_run_ordinal, payload_json
+                   FROM {PROVIDER_THREADS}
+                   WHERE thread_id = s.child_thread_id
+                   ORDER BY last_run_ordinal DESC, provider_thread_id
+                   LIMIT {MAX_PROVIDER_THREADS}
+                 ) AS cpt) AS child_providers
+              FROM {SUBAGENTS} AS s
+              {runs_join}
+              LEFT JOIN {THREADS} AS ct
+                ON ct.thread_id = s.child_thread_id
+              WHERE s.thread_id = {tid_sql}
+              ORDER BY coalesce(s.started_at, s.updated_at) DESC, s.subagent_id DESC
+              LIMIT {row_limit}
+            ) AS d) AS delegates"
+    );
+
+    let rows = store.query(&sql, MAX_EXCHANGE_SQLITE_BYTES)?;
+    let row = rows
+        .first()
+        .ok_or_else(|| anyhow!("the T3 store returned no delegate row for thread {thread_id}"))?;
+    let summary_val = embedded(row, "summary_rows")?;
+    let summary_slice = summary_val
+        .as_ref()
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let summary = build_delegate_summary(thread_id, environment_id.clone(), summary_slice);
+
+    let delegates_val = embedded(row, "delegates")?;
+    let mut delegates = parse_delegate_rows(delegates_val.as_ref(), environment_id.as_deref());
+    // Query fetched newest first up to MAX_DELEGATE_ROWS; return ascending chronologically.
+    delegates.reverse();
+
+    Ok(ThreadDelegates {
+        basis: EXCHANGE_BASIS.to_owned(),
+        summary,
+        delegates,
+    })
+}
+
+fn delegate_drill_down_command(thread_id: &str, environment_id: Option<String>) -> String {
+    let link = T3Thread::new(thread_id.to_owned(), environment_id, String::new()).link;
+    format!("tapes exchange --delegates {link}")
+}
+
+fn build_delegate_summary(
+    thread_id: &str,
+    environment_id: Option<String>,
+    rows: &[Value],
+) -> DelegateSummary {
+    let mut total = 0usize;
+    let mut by_status: BTreeMap<String, usize> = BTreeMap::new();
+    let mut app_owned = 0usize;
+    let mut provider_native = 0usize;
+    let mut other_origin = 0usize;
+
+    for row in rows {
+        let count = row["count"].as_u64().unwrap_or(0) as usize;
+        if count == 0 {
+            continue;
+        }
+        total += count;
+        if let Some(status) = row["status"].as_str().filter(|s| !s.is_empty()) {
+            *by_status.entry(status.to_owned()).or_insert(0) += count;
+        }
+        match row["origin"].as_str() {
+            Some("app_owned") => app_owned += count,
+            Some("provider_native") => provider_native += count,
+            _ => other_origin += count,
+        }
+    }
+
+    DelegateSummary {
+        total,
+        by_status,
+        app_owned,
+        provider_native,
+        other_origin,
+        drill_down_command: delegate_drill_down_command(thread_id, environment_id),
+    }
+}
+
+fn parse_delegate_rows(
+    delegates_val: Option<&Value>,
+    environment_id: Option<&str>,
+) -> Vec<ExchangeDelegate> {
+    delegates_val
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|row| {
+            let subagent_id = non_empty_str(&row["subagent_id"])?;
+            let origin = row["origin"].as_str().unwrap_or_default().to_owned();
+            let native_lineage = origin == "provider_native";
+            let status = row["status"].as_str().unwrap_or_default().to_owned();
+            let updated_at = row["updated_at"].as_str().unwrap_or_default().to_owned();
+            let child_thread_id = non_empty_str(&row["child_thread_id"]);
+            let child_exists = row["child_exists"].as_i64().is_some_and(|flag| flag != 0);
+            let child_active = non_empty_str(&row["child_active_provider_thread_id"]);
+            let child_providers = parse_embedded_array(&row["child_providers"]);
+            let child_native_sessions =
+                parse_native_sessions(child_providers.as_ref(), child_active.as_deref());
+            let child_resolved = child_exists || !child_native_sessions.is_empty();
+
+            let (child_link, child_title, child_deleted) = match (&child_thread_id, child_resolved)
+            {
+                (Some(cid), true) => {
+                    let title = non_empty_str(&row["child_title"]);
+                    let link = T3Thread::new(
+                        cid.clone(),
+                        environment_id.map(str::to_owned),
+                        title.clone().unwrap_or_default(),
+                    )
+                    .link;
+                    let deleted = row["child_deleted"]
+                        .as_i64()
+                        .is_some_and(|flag| flag != 0)
+                        .then_some(true);
+                    (Some(link), title, deleted)
+                }
+                _ => (None, None, None),
+            };
+
+            let child_provider_thread_id = non_empty_str(&row["child_provider_thread_id"]);
+            let parent_provider_thread_id = non_empty_str(&row["parent_provider_thread_id"]);
+            // Avoid echoing a parent_provider_thread_id as child_provider_thread_id when a legacy row stored the parent id there.
+            let child_provider_thread_id = child_provider_thread_id
+                .filter(|cid| Some(cid) != parent_provider_thread_id.as_ref());
+
+            Some(ExchangeDelegate {
+                subagent_id,
+                child_thread_id,
+                origin,
+                native_lineage,
+                driver: non_empty_str(&row["driver"]),
+                provider_instance_id: non_empty_str(&row["provider_instance_id"]),
+                status,
+                started_at: non_empty_str(&row["started_at"]),
+                completed_at: non_empty_str(&row["completed_at"]),
+                updated_at,
+                completion_delivery_state: non_empty_str(&row["completion_delivery_state"]),
+                parent_provider_thread_id,
+                child_provider_thread_id,
+                child_link,
+                child_title,
+                child_deleted,
+                child_native_sessions: if child_resolved {
+                    child_native_sessions
+                } else {
+                    Vec::new()
+                },
+            })
+        })
+        .collect()
 }
 
 fn resolve_bound(store: &T3Store, thread_id: &str, flag: &str, raw: &str) -> Result<BoundAnchor> {
@@ -955,38 +1431,8 @@ fn parse_thread(
         .and_then(|v| v["deleted"].as_i64())
         .is_some_and(|flag| flag != 0);
 
-    let mut native_sessions: Vec<ExchangeNativeSession> = providers_val
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|row| {
-            let provider_thread_id = non_empty_str(&row["provider_thread_id"])?;
-            let driver = non_empty_str(&row["driver"]);
-            let harness = driver.as_deref().and_then(harness_of).map(str::to_owned);
-            let native_id = non_empty_str(&row["native_id"]).map(|raw| match harness.as_deref() {
-                Some(h) => native_session_id(h, &raw),
-                None => raw,
-            });
-            let last_run_ordinal = row["last_run_ordinal"].as_i64();
-            let active = active_provider_thread_id.as_deref() == Some(provider_thread_id.as_str());
-            Some(ExchangeNativeSession {
-                provider_thread_id,
-                driver,
-                harness,
-                native_id,
-                last_run_ordinal,
-                active,
-            })
-        })
-        .collect();
-
-    // Put active provider session first, preserving last_run_ordinal DESC order among the rest.
-    native_sessions.sort_by(|a, b| {
-        b.active
-            .cmp(&a.active)
-            .then_with(|| b.last_run_ordinal.cmp(&a.last_run_ordinal))
-            .then_with(|| a.provider_thread_id.cmp(&b.provider_thread_id))
-    });
+    let native_sessions =
+        parse_native_sessions(providers_val, active_provider_thread_id.as_deref());
 
     let native_command =
         native_sessions
@@ -1012,6 +1458,45 @@ fn parse_thread(
         },
         native_command,
     )
+}
+
+fn parse_native_sessions(
+    providers_val: Option<&Value>,
+    active_provider_thread_id: Option<&str>,
+) -> Vec<ExchangeNativeSession> {
+    let mut native_sessions: Vec<ExchangeNativeSession> = providers_val
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|row| {
+            let provider_thread_id = non_empty_str(&row["provider_thread_id"])?;
+            let driver = non_empty_str(&row["driver"]);
+            let harness = driver.as_deref().and_then(harness_of).map(str::to_owned);
+            let native_id = non_empty_str(&row["native_id"]).map(|raw| match harness.as_deref() {
+                Some(h) => native_session_id(h, &raw),
+                None => raw,
+            });
+            let last_run_ordinal = row["last_run_ordinal"].as_i64();
+            let active = active_provider_thread_id == Some(provider_thread_id.as_str());
+            Some(ExchangeNativeSession {
+                provider_thread_id,
+                driver,
+                harness,
+                native_id,
+                last_run_ordinal,
+                active,
+            })
+        })
+        .collect();
+
+    // Put active provider session first, preserving last_run_ordinal DESC order among the rest.
+    native_sessions.sort_by(|a, b| {
+        b.active
+            .cmp(&a.active)
+            .then_with(|| b.last_run_ordinal.cmp(&a.last_run_ordinal))
+            .then_with(|| a.provider_thread_id.cmp(&b.provider_thread_id))
+    });
+    native_sessions
 }
 
 fn parse_counts(counts_val: &Value, origins_val: Option<Value>) -> ExchangeCounts {
@@ -1197,17 +1682,41 @@ fn parse_embedded_object(val: &Value) -> Option<Value> {
     }
 }
 
+fn parse_embedded_array(val: &Value) -> Option<Value> {
+    match val {
+        Value::String(raw) => serde_json::from_str::<Value>(raw)
+            .ok()
+            .filter(Value::is_array),
+        Value::Array(_) => Some(val.clone()),
+        _ => None,
+    }
+}
+
 fn enforce_byte_budget(
     view: &mut ExchangeView,
     max_bytes: usize,
     forward_window: bool,
 ) -> Result<()> {
+    finalize_truncation(view);
+    if serde_json::to_vec(view)?.len() <= max_bytes {
+        return Ok(());
+    }
+
+    // If delegates are present and pushing us over max_bytes, hold them aside
+    // while sizing the exchange window, then binary-search the newest delegate
+    // suffix that fits the remaining budget in O(log N) serializations.
+    let held_delegates = view
+        .delegates
+        .as_mut()
+        .filter(|list| !list.is_empty())
+        .map(std::mem::take);
+
     // 1. Shrink message texts progressively while serialized JSON exceeds max_bytes.
     loop {
         finalize_truncation(view);
         let size = serde_json::to_vec(view)?.len();
         if size <= max_bytes {
-            return Ok(());
+            break;
         }
         let max_len = view
             .exchanges
@@ -1234,7 +1743,7 @@ fn enforce_byte_budget(
         finalize_truncation(view);
         let size = serde_json::to_vec(view)?.len();
         if size <= max_bytes {
-            return Ok(());
+            break;
         }
         view.truncation.max_bytes_capped = true;
         view.truncation.omitted_by_byte_budget += 1;
@@ -1248,7 +1757,37 @@ fn enforce_byte_budget(
         view.window.prompts_returned = view.exchanges.len();
     }
 
-    // 3. Final check: if even the envelope exceeds max_bytes, mark explicitly.
+    // 3. Fit as many trailing (newest) delegates as possible within max_bytes.
+    if let Some(all_delegates) = held_delegates {
+        let pre_omitted = view.truncation.delegates_omitted_by_byte_budget;
+        let total = all_delegates.len();
+        let mut lo = 0usize;
+        let mut hi = total;
+        let mut best = 0usize;
+        let prev_capped = view.truncation.max_bytes_capped;
+        while lo <= hi {
+            let mid = lo + (hi - lo) / 2;
+            let omitted = pre_omitted + (total - mid);
+            view.delegates = Some(all_delegates[total - mid..].to_vec());
+            view.truncation.delegates_omitted_by_byte_budget = omitted;
+            view.truncation.max_bytes_capped = prev_capped || omitted > 0;
+            finalize_truncation(view);
+            if serde_json::to_vec(view)?.len() <= max_bytes {
+                best = mid;
+                lo = mid + 1;
+            } else if mid == 0 {
+                break;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        let omitted = pre_omitted + (total - best);
+        view.delegates = Some(all_delegates[total - best..].to_vec());
+        view.truncation.delegates_omitted_by_byte_budget = omitted;
+        view.truncation.max_bytes_capped = prev_capped || omitted > 0;
+    }
+
+    // 4. Final check: if even the envelope exceeds max_bytes, mark explicitly.
     finalize_truncation(view);
     if serde_json::to_vec(view)?.len() > max_bytes {
         view.truncation.max_bytes_exceeded = true;

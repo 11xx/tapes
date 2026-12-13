@@ -41,6 +41,20 @@ CREATE TABLE orchestration_v2_projection_provider_threads (
   driver TEXT,
   provider_instance_id TEXT
 );
+CREATE TABLE orchestration_v2_projection_runs (
+  run_id TEXT PRIMARY KEY,
+  thread_id TEXT NOT NULL,
+  ordinal INTEGER NOT NULL,
+  provider TEXT NOT NULL,
+  provider_thread_id TEXT,
+  status TEXT NOT NULL,
+  requested_at TEXT NOT NULL,
+  completed_at TEXT,
+  payload_json TEXT NOT NULL,
+  provider_instance_id TEXT
+);
+CREATE INDEX orchestration_v2_projection_runs_provider_thread_idx
+  ON orchestration_v2_projection_runs(provider_thread_id);
 CREATE TABLE orchestration_v2_projection_subagents (
   subagent_id TEXT PRIMARY KEY,
   thread_id TEXT NOT NULL,
@@ -56,8 +70,13 @@ CREATE TABLE orchestration_v2_projection_subagents (
   updated_at TEXT NOT NULL,
   payload_json TEXT NOT NULL,
   driver TEXT,
-  provider_instance_id TEXT
+  provider_instance_id TEXT,
+  completion_delivery_state TEXT
 );
+CREATE INDEX orchestration_v2_projection_subagents_thread_idx
+  ON orchestration_v2_projection_subagents(thread_id, started_at, subagent_id);
+CREATE INDEX orchestration_v2_projection_subagents_child_thread_idx
+  ON orchestration_v2_projection_subagents(child_thread_id);
 CREATE TABLE orchestration_v2_projection_messages (
   message_id TEXT PRIMARY KEY,
   thread_id TEXT NOT NULL,
@@ -154,6 +173,31 @@ impl Fixture {
 
     fn db_path(&self) -> PathBuf {
         self.root.path().join("t3/userdata/statev2.sqlite")
+    }
+
+    fn t3_store(&self) -> agent_tapes_core::t3::T3Store {
+        agent_tapes_core::t3::T3Store::at(self.root.path().join("t3"))
+    }
+
+    fn exec_sql(&self, sql: &str) {
+        let mut sqlite = Command::new("sqlite3")
+            .arg(self.db_path())
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        sqlite
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(sql.as_bytes())
+            .unwrap();
+        let out = sqlite.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "sqlite3 exec_sql failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 
     fn cmd(&self) -> Command {
@@ -728,5 +772,440 @@ fn show_origin_person_stays_native_only_and_points_t3_sessions_to_exchange() {
             .filter_map(Value::as_str)
             .any(|n| n.contains("carried no recorded native origin")),
         "{pi_notes:?}"
+    );
+}
+
+fn delegates_fixture_sql() -> String {
+    let mut sql = rich_thread_sql();
+    sql.push_str(r#"
+-- Parent runs spanning all 3 provider sessions of thread-rich: pt-claude, pt-codex, pt-agy.
+INSERT INTO orchestration_v2_projection_runs VALUES
+  ('run-claude-1', 'thread-rich', 1, 'claudeAgent', 'pt-claude', 'completed', '2026-06-01T00:05:00.000Z', '2026-06-01T00:06:30.000Z', '{}', 'claudeAgent'),
+  ('run-codex-2', 'thread-rich', 2, 'codex', 'pt-codex', 'completed', '2026-06-01T00:07:00.000Z', '2026-06-01T00:08:00.000Z', '{}', 'codex'),
+  ('run-agy-3', 'thread-rich', 3, 'antigravity', 'pt-agy', 'running', '2026-06-01T00:09:00.000Z', NULL, '{}', 'antigravity_11xx');
+
+-- Child threads in projection_threads (note: child-missing is intentionally absent!).
+INSERT INTO orchestration_v2_projection_threads VALUES
+  ('child-app-codex', 'proj-1', 'App-owned Codex Worker', 'codex', 'full-access', 'default', 'pt-child-codex-2', '2026-06-01T00:05:05.000Z', '2026-06-01T00:05:50.000Z', NULL, NULL, '{}'),
+  ('child-native-claude', 'proj-1', 'Claude Native Subagent', 'claudeAgent', 'full-access', 'default', NULL, '2026-06-01T00:05:10.000Z', '2026-06-01T00:05:40.000Z', NULL, NULL, '{}'),
+  ('child-native-codex', 'proj-1', 'Codex Native Subagent', 'codex', 'full-access', 'default', 'pt-child-native-codex', '2026-06-01T00:07:05.000Z', '2026-06-01T00:07:30.000Z', NULL, NULL, '{}'),
+  ('child-app-deleted', 'proj-1', 'Deleted Antigravity Worker', 'antigravity', 'full-access', 'default', 'pt-child-agy-del', '2026-06-01T00:09:05.000Z', '2026-06-01T00:09:20.000Z', NULL, '2026-06-01T00:09:25.000Z', '{}'),
+  ('child-custom-origin', 'proj-1', 'Custom Origin Child', 'pi', 'full-access', 'default', 'pt-child-pi', '2026-06-01T00:09:30.000Z', '2026-06-01T00:09:40.000Z', NULL, NULL, '{}');
+
+-- Child provider threads (child-app-codex has 2 provider spans; active one must sort first).
+INSERT INTO orchestration_v2_projection_provider_threads
+  (provider_thread_id, thread_id, provider, status, last_run_ordinal, updated_at, payload_json, driver, provider_instance_id) VALUES
+  ('pt-child-codex-1', 'child-app-codex', 'claudeAgent', 'idle', 1, '2026-06-01T00:05:20.000Z', '{"nativeThreadRef":{"driver":"claudeAgent","nativeId":"child-claude-old","strength":"strong"}}', 'claudeAgent', 'claudeAgent'),
+  ('pt-child-codex-2', 'child-app-codex', 'codex', 'idle', 2, '2026-06-01T00:05:50.000Z', '{"nativeThreadRef":{"driver":"codex","nativeId":"child-codex-active","strength":"strong"}}', 'codex', 'codex'),
+  ('pt-child-native-codex', 'child-native-codex', 'codex', 'idle', 1, '2026-06-01T00:07:30.000Z', '{"nativeThreadRef":{"driver":"codex","nativeId":"native-codex-sub-1","strength":"strong"}}', 'codex', 'codex'),
+  ('pt-child-agy-del', 'child-app-deleted', 'antigravity', 'idle', 1, '2026-06-01T00:09:20.000Z', '{"nativeThreadRef":{"driver":"antigravity","nativeId":"agy-del-1","strength":"strong"}}', 'antigravity', 'antigravity'),
+  ('pt-child-pi', 'child-custom-origin', 'pi', 'idle', 1, '2026-06-01T00:09:40.000Z', '{"nativeThreadRef":{"driver":"pi","nativeId":"/tmp/2026-06-01T00-09-30-000Z_pi-child-1.jsonl","strength":"strong"}}', 'pi', 'pi');
+
+-- 6 subagent rows spanning pt-claude, pt-codex, and pt-agy:
+--   1. app_owned completed (pt-claude -> child-app-codex, delivery=delivered)
+--   2. provider_native completed (pt-claude -> child-native-claude, no provider_threads)
+--   3. provider_native failed (pt-codex -> child-native-codex, has provider_threads)
+--   4. app_owned running (pt-agy -> child-app-deleted, deleted_at set)
+--   5. app_owned failed (pt-agy -> child-missing, missing from threads & provider_threads!)
+--   6. future_custom completed (pt-agy -> child-custom-origin, exercises other_origin)
+INSERT INTO orchestration_v2_projection_subagents VALUES
+  ('sub-1-app-codex', 'thread-rich', 'run-claude-1', 'node-1', 'codex', 'pt-child-codex-2', 'child-app-codex', 'app_owned', 'completed', '2026-06-01T00:05:05.000Z', '2026-06-01T00:05:50.000Z', '2026-06-01T00:05:55.000Z', '{}', 'codex', 'codex', 'delivered'),
+  ('sub-2-native-claude', 'thread-rich', 'run-claude-1', 'node-1', 'claudeAgent', NULL, 'child-native-claude', 'provider_native', 'completed', '2026-06-01T00:05:10.000Z', '2026-06-01T00:05:40.000Z', '2026-06-01T00:05:40.000Z', '{"nativeTaskRef":{"driver":"claudeAgent","nativeId":"agent-xyz"}}', 'claudeAgent', 'claudeAgent', NULL),
+  ('sub-3-native-codex', 'thread-rich', 'run-codex-2', 'node-2', 'codex', 'pt-child-native-codex', 'child-native-codex', 'provider_native', 'failed', '2026-06-01T00:07:05.000Z', '2026-06-01T00:07:30.000Z', '2026-06-01T00:07:30.000Z', '{}', 'codex', 'codex', NULL),
+  ('sub-4-app-deleted', 'thread-rich', 'run-agy-3', 'node-3', 'antigravity_11xx', 'pt-child-agy-del', 'child-app-deleted', 'app_owned', 'running', '2026-06-01T00:09:05.000Z', NULL, '2026-06-01T00:09:15.000Z', '{}', 'antigravity', 'antigravity_11xx', 'pending'),
+  ('sub-5-app-missing', 'thread-rich', 'run-agy-3', 'node-3', 'agentDelegate', NULL, 'child-missing', 'app_owned', 'failed', '2026-06-01T00:09:20.000Z', '2026-06-01T00:09:25.000Z', '2026-06-01T00:09:25.000Z', '{}', 'acpRegistry', 'agentDelegate', 'acknowledged'),
+  ('sub-6-other', 'thread-rich', 'run-agy-3', 'node-3', 'pi', 'pt-child-pi', 'child-custom-origin', 'future_custom', 'completed', '2026-06-01T00:09:30.000Z', '2026-06-01T00:09:40.000Z', '2026-06-01T00:09:40.000Z', '{}', 'pi', 'pi', NULL);
+"#);
+    sql
+}
+
+#[test]
+fn exchange_delegates_across_provider_spans_resolution_summary_and_wire_compat() {
+    let Some(f) = Fixture::new(&delegates_fixture_sql()) else {
+        return;
+    };
+
+    // 1. Wire compatibility: WITHOUT --delegates, delegates_summary and delegates are omitted.
+    let plain = f.ok_json(&["exchange", "thread-rich", "--json"]);
+    assert_eq!(plain["schema"], "tapes-exchange/1");
+    assert!(plain.get("delegates_summary").is_none());
+    assert!(plain.get("delegates").is_none());
+
+    // 2. WITH --delegates: summary + all 6 rows across pt-claude, pt-codex, pt-agy.
+    let v = f.ok_json(&["exchange", "thread-rich", "--delegates", "--json"]);
+    assert_eq!(v["schema"], "tapes-exchange/1");
+    assert_eq!(v["basis"], "t3-projection");
+
+    let summary = &v["delegates_summary"];
+    assert_eq!(summary["total"], 6);
+    assert_eq!(summary["app_owned"], 3);
+    assert_eq!(summary["provider_native"], 2);
+    assert_eq!(summary["other_origin"], 1);
+    assert_eq!(summary["by_status"]["completed"], 3);
+    assert_eq!(summary["by_status"]["failed"], 2);
+    assert_eq!(summary["by_status"]["running"], 1);
+    assert_eq!(
+        summary["drill_down_command"],
+        format!("tapes exchange --delegates t3-thread://v2/{ENV}/thread-rich")
+    );
+
+    let delegates = v["delegates"].as_array().unwrap();
+    assert_eq!(delegates.len(), 6);
+
+    // Row 0: app_owned on pt-claude -> child-app-codex (multi-provider child, active first).
+    let d0 = &delegates[0];
+    assert_eq!(d0["subagent_id"], "sub-1-app-codex");
+    assert_eq!(d0["origin"], "app_owned");
+    assert_eq!(d0["native_lineage"], false);
+    assert_eq!(d0["driver"], "codex");
+    assert_eq!(d0["provider_instance_id"], "codex");
+    assert_eq!(d0["status"], "completed");
+    assert_eq!(d0["started_at"], "2026-06-01T00:05:05.000Z");
+    assert_eq!(d0["completed_at"], "2026-06-01T00:05:50.000Z");
+    assert_eq!(d0["updated_at"], "2026-06-01T00:05:55.000Z");
+    assert_eq!(d0["completion_delivery_state"], "delivered");
+    assert_eq!(d0["parent_provider_thread_id"], "pt-claude");
+    assert_eq!(d0["child_provider_thread_id"], "pt-child-codex-2");
+    assert_eq!(
+        d0["child_link"],
+        format!("t3-thread://v2/{ENV}/child-app-codex")
+    );
+    assert_eq!(d0["child_title"], "App-owned Codex Worker");
+    assert!(d0.get("child_deleted").is_none());
+    let d0_sessions = d0["child_native_sessions"].as_array().unwrap();
+    assert_eq!(d0_sessions.len(), 2);
+    assert_eq!(d0_sessions[0]["active"], true);
+    assert_eq!(d0_sessions[0]["harness"], "codex");
+    assert_eq!(d0_sessions[0]["native_id"], "child-codex-active");
+    assert_eq!(d0_sessions[1]["active"], false);
+    assert_eq!(d0_sessions[1]["harness"], "claude");
+    assert_eq!(d0_sessions[1]["native_id"], "child-claude-old");
+
+    // Verify child resolution agrees with T3Store::resolve on resolved child.
+    let store = f.t3_store();
+    let resolved = store.resolve("child-app-codex").unwrap();
+    match resolved {
+        agent_tapes_core::t3::Resolution::Native(native) => {
+            assert_eq!(native.title, "App-owned Codex Worker");
+            assert_eq!(native.harness, "codex");
+            assert_eq!(native.native_id, "child-codex-active");
+        }
+        other => panic!("expected Resolution::Native, got {other:?}"),
+    }
+
+    // Row 1: provider_native Claude child -> native_lineage=true, no standalone provider_threads.
+    let d1 = &delegates[1];
+    assert_eq!(d1["subagent_id"], "sub-2-native-claude");
+    assert_eq!(d1["origin"], "provider_native");
+    assert_eq!(d1["native_lineage"], true);
+    assert_eq!(d1["parent_provider_thread_id"], "pt-claude");
+    assert!(d1.get("completion_delivery_state").is_none());
+    assert_eq!(
+        d1["child_link"],
+        format!("t3-thread://v2/{ENV}/child-native-claude")
+    );
+    assert_eq!(d1["child_title"], "Claude Native Subagent");
+    assert!(d1.get("child_native_sessions").is_none());
+
+    // Row 2: provider_native Codex child on pt-codex -> native_lineage=true + child_native_sessions.
+    let d2 = &delegates[2];
+    assert_eq!(d2["subagent_id"], "sub-3-native-codex");
+    assert_eq!(d2["origin"], "provider_native");
+    assert_eq!(d2["native_lineage"], true);
+    assert_eq!(d2["status"], "failed");
+    assert_eq!(d2["parent_provider_thread_id"], "pt-codex");
+    assert_eq!(d2["child_native_sessions"][0]["harness"], "codex");
+    assert_eq!(
+        d2["child_native_sessions"][0]["native_id"],
+        "native-codex-sub-1"
+    );
+
+    // Row 3: app_owned deleted child on pt-agy -> child_deleted=true, completed_at omitted.
+    let d3 = &delegates[3];
+    assert_eq!(d3["subagent_id"], "sub-4-app-deleted");
+    assert_eq!(d3["origin"], "app_owned");
+    assert_eq!(d3["native_lineage"], false);
+    assert_eq!(d3["status"], "running");
+    assert!(d3.get("completed_at").is_none());
+    assert_eq!(d3["parent_provider_thread_id"], "pt-agy");
+    assert_eq!(d3["child_deleted"], true);
+    assert_eq!(d3["child_title"], "Deleted Antigravity Worker");
+    assert_eq!(d3["child_native_sessions"][0]["harness"], "antigravity");
+    assert_eq!(d3["child_native_sessions"][0]["native_id"], "agy-del-1");
+
+    // Row 4: missing/pruned child row -> graceful fallback with child_link/child_title/child_native_sessions absent.
+    let d4 = &delegates[4];
+    assert_eq!(d4["subagent_id"], "sub-5-app-missing");
+    assert_eq!(d4["child_thread_id"], "child-missing");
+    assert_eq!(d4["origin"], "app_owned");
+    assert_eq!(d4["native_lineage"], false);
+    assert_eq!(d4["driver"], "acpRegistry");
+    assert_eq!(d4["provider_instance_id"], "agentDelegate");
+    assert_eq!(d4["completion_delivery_state"], "acknowledged");
+    assert_eq!(d4["parent_provider_thread_id"], "pt-agy");
+    assert!(d4.get("child_link").is_none());
+    assert!(d4.get("child_title").is_none());
+    assert!(d4.get("child_deleted").is_none());
+    assert!(d4.get("child_native_sessions").is_none());
+
+    // Row 5: custom origin -> native_lineage=false, Pi native_id normalized from filename.
+    let d5 = &delegates[5];
+    assert_eq!(d5["subagent_id"], "sub-6-other");
+    assert_eq!(d5["origin"], "future_custom");
+    assert_eq!(d5["native_lineage"], false);
+    assert_eq!(d5["child_native_sessions"][0]["harness"], "pi");
+    assert_eq!(d5["child_native_sessions"][0]["native_id"], "pi-child-1");
+
+    // 3. Nested child safety: querying child-app-codex MUST return 0 delegates
+    //    (must NOT self-match via subagents.provider_thread_id == pt-child-codex-2!).
+    let child_delegates =
+        agent_tapes_core::t3_exchange::read_thread_delegates(&store, "child-app-codex").unwrap();
+    assert_eq!(child_delegates.summary.total, 0);
+    assert!(child_delegates.delegates.is_empty());
+
+    // 4. Direct lightweight library APIs (summarize_thread_delegates & read_thread_delegates) for O10.
+    let direct_summary =
+        agent_tapes_core::t3_exchange::summarize_thread_delegates(&store, "thread-rich").unwrap();
+    assert_eq!(direct_summary.total, 6);
+    assert_eq!(direct_summary.app_owned, 3);
+    assert_eq!(direct_summary.provider_native, 2);
+    assert_eq!(direct_summary.other_origin, 1);
+    assert_eq!(direct_summary.by_status.get("completed"), Some(&3));
+    assert_eq!(direct_summary.by_status.get("failed"), Some(&2));
+    assert_eq!(direct_summary.by_status.get("running"), Some(&1));
+    assert_eq!(
+        direct_summary.drill_down_command,
+        format!("tapes exchange --delegates t3-thread://v2/{ENV}/thread-rich")
+    );
+
+    let direct_full =
+        agent_tapes_core::t3_exchange::read_thread_delegates(&store, "thread-rich").unwrap();
+    assert_eq!(direct_full.basis, "t3-projection");
+    assert_eq!(direct_full.summary, direct_summary);
+    assert_eq!(direct_full.delegates.len(), 6);
+    assert_eq!(
+        direct_full
+            .delegates
+            .iter()
+            .filter(|d| d.native_lineage)
+            .count(),
+        2
+    );
+
+    // 5. Human output renders caveat, summary, origin/native_lineage markers, deleted/unresolved states.
+    let human = f.ok_text(&["exchange", "thread-rich", "--delegates"]);
+    assert!(
+        human.contains(
+            "Host delegates (basis: t3-projection, mutable host state, not native stop-evidence):"
+        ),
+        "{human}"
+    );
+    assert!(
+        human.contains("summary: total=6 (app_owned=3, provider_native=2, other=1) | status: completed=3, failed=2, running=1"),
+        "{human}"
+    );
+    assert!(
+        human.contains("provider_native [native_lineage]"),
+        "{human}"
+    );
+    assert!(human.contains("child-missing [unresolved]"), "{human}");
+    assert!(human.contains("[deleted]"), "{human}");
+    assert!(human.contains("acpRegistry(agentDelegate)"), "{human}");
+    assert!(
+        human.contains("[native=codex:child-codex-active +1]"),
+        "{human}"
+    );
+
+    // 6. Tight --max-bytes drops older delegates while preserving full delegates_summary counts.
+    let tight_out = f.run(&[
+        "exchange",
+        "thread-rich",
+        "--delegates",
+        "--prompts",
+        "1",
+        "--max-bytes",
+        "3200",
+        "--json",
+    ]);
+    assert!(
+        tight_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&tight_out.stderr)
+    );
+    assert!(
+        tight_out.stdout.len() <= 3200 + 1,
+        "tight JSON output {} exceeded 3200 bytes",
+        tight_out.stdout.len()
+    );
+    let tight: Value = serde_json::from_slice(&tight_out.stdout).unwrap();
+    assert_eq!(tight["delegates_summary"]["total"], 6);
+    assert_eq!(tight["delegates_summary"]["app_owned"], 3);
+    assert_eq!(tight["delegates_summary"]["provider_native"], 2);
+    let kept = tight["delegates"].as_array().unwrap().len();
+    assert!(
+        kept < 6,
+        "expected tight --max-bytes to drop older delegates, kept {kept}"
+    );
+    assert_eq!(
+        tight["truncation"]["delegates_omitted_by_byte_budget"],
+        6 - kept
+    );
+    assert_eq!(tight["truncation"]["max_bytes_capped"], true);
+    assert_eq!(tight["truncated"], true);
+}
+
+#[test]
+fn exchange_delegates_refuses_missing_subagents_table_and_columns_by_name() {
+    // 1. Missing orchestration_v2_projection_subagents table:
+    //    plain `tapes exchange` succeeds, `--delegates` and direct API refuse by exact table name.
+    let no_subagents_sql = r#"
+CREATE TABLE orchestration_v2_projection_threads (
+  thread_id TEXT PRIMARY KEY, title TEXT, default_provider TEXT,
+  active_provider_thread_id TEXT, deleted_at TEXT, payload_json TEXT
+);
+CREATE TABLE orchestration_v2_projection_provider_threads (
+  provider_thread_id TEXT PRIMARY KEY, thread_id TEXT, last_run_ordinal INTEGER, payload_json TEXT
+);
+CREATE TABLE orchestration_v2_projection_messages (
+  message_id TEXT PRIMARY KEY, thread_id TEXT, role TEXT, created_at TEXT, payload_json TEXT
+);
+CREATE TABLE orchestration_v2_projection_turn_items (
+  turn_item_id TEXT PRIMARY KEY, thread_id TEXT, provider_thread_id TEXT,
+  provider_turn_id TEXT, ordinal INTEGER, type TEXT, payload_json TEXT
+);
+INSERT INTO orchestration_v2_projection_threads VALUES
+  ('t1', 'Older DB Thread', 'codex', NULL, NULL, '{}');
+"#;
+    if let Some(f) = Fixture::new(no_subagents_sql) {
+        let plain = f.ok_json(&["exchange", "t1", "--json"]);
+        assert_eq!(plain["thread"]["thread_id"], "t1");
+
+        let err = f.err_text(&["exchange", "t1", "--delegates"]);
+        assert!(
+            err.contains("missing required table orchestration_v2_projection_subagents"),
+            "{err}"
+        );
+
+        let store = f.t3_store();
+        let api_err = agent_tapes_core::t3_exchange::summarize_thread_delegates(&store, "t1")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            api_err.contains("missing required table orchestration_v2_projection_subagents"),
+            "{api_err}"
+        );
+    }
+
+    // 2. Missing required columns (e.g. completion_delivery_state, provider_instance_id) on subagents:
+    let old_subagents_sql = r#"
+CREATE TABLE orchestration_v2_projection_threads (
+  thread_id TEXT PRIMARY KEY, title TEXT, default_provider TEXT,
+  active_provider_thread_id TEXT, deleted_at TEXT, payload_json TEXT
+);
+CREATE TABLE orchestration_v2_projection_provider_threads (
+  provider_thread_id TEXT PRIMARY KEY, thread_id TEXT, last_run_ordinal INTEGER, payload_json TEXT
+);
+CREATE TABLE orchestration_v2_projection_messages (
+  message_id TEXT PRIMARY KEY, thread_id TEXT, role TEXT, created_at TEXT, payload_json TEXT
+);
+CREATE TABLE orchestration_v2_projection_turn_items (
+  turn_item_id TEXT PRIMARY KEY, thread_id TEXT, provider_thread_id TEXT,
+  provider_turn_id TEXT, ordinal INTEGER, type TEXT, payload_json TEXT
+);
+CREATE TABLE orchestration_v2_projection_subagents (
+  subagent_id TEXT PRIMARY KEY,
+  thread_id TEXT NOT NULL,
+  run_id TEXT,
+  provider_thread_id TEXT,
+  child_thread_id TEXT,
+  origin TEXT NOT NULL,
+  status TEXT NOT NULL,
+  started_at TEXT,
+  completed_at TEXT,
+  updated_at TEXT NOT NULL,
+  driver TEXT
+);
+INSERT INTO orchestration_v2_projection_threads VALUES
+  ('t1', 'Older Subagents DB', 'codex', NULL, NULL, '{}');
+"#;
+    if let Some(f) = Fixture::new(old_subagents_sql) {
+        let err = f.err_text(&["exchange", "t1", "--delegates"]);
+        assert!(
+            err.contains("orchestration_v2_projection_subagents")
+                && err.contains("provider_instance_id")
+                && err.contains("completion_delivery_state"),
+            "{err}"
+        );
+    }
+}
+
+#[test]
+fn lineage_json_is_byte_identical_with_or_without_t3_subagents_rows() {
+    let Some(f) = Fixture::new(&rich_thread_sql()) else {
+        return;
+    };
+    f.install_origin_fixtures();
+
+    let t3_link = format!("t3-thread://v2/{ENV}/thread-codex-origin");
+
+    // Baseline: 0 rows in orchestration_v2_projection_subagents.
+    let before_native = f.run(&["lineage", CODEX_ID, "--json"]);
+    assert!(
+        before_native.status.success(),
+        "{}",
+        String::from_utf8_lossy(&before_native.stderr)
+    );
+    let before_link = f.run(&["lineage", &t3_link, "--json"]);
+    assert!(
+        before_link.status.success(),
+        "{}",
+        String::from_utf8_lossy(&before_link.stderr)
+    );
+    let before_json: Value = serde_json::from_slice(&before_native.stdout).unwrap();
+    assert_eq!(before_json["schema"], "tapes-lineage/5");
+
+    // Populate orchestration_v2_projection_subagents with BOTH app_owned and provider_native rows
+    // (plus child threads and child provider threads) for thread-codex-origin.
+    f.exec_sql(r#"
+INSERT INTO orchestration_v2_projection_runs VALUES
+  ('run-codex-orig-1', 'thread-codex-origin', 1, 'codex', 'pt-codex-orig', 'completed', '2026-06-01T00:10:00.000Z', '2026-06-01T00:20:00.000Z', '{}', 'codex');
+INSERT INTO orchestration_v2_projection_threads VALUES
+  ('child-neg-app', 'proj-1', 'App Delegate Child', 'claudeAgent', 'full-access', 'default', 'pt-neg-app', '2026-06-01T00:11:00.000Z', '2026-06-01T00:12:00.000Z', NULL, NULL, '{}'),
+  ('child-neg-native', 'proj-1', 'Native Subagent Child', 'codex', 'full-access', 'default', 'pt-neg-native', '2026-06-01T00:13:00.000Z', '2026-06-01T00:14:00.000Z', NULL, NULL, '{}');
+INSERT INTO orchestration_v2_projection_provider_threads
+  (provider_thread_id, thread_id, provider, status, last_run_ordinal, updated_at, payload_json, driver, provider_instance_id) VALUES
+  ('pt-neg-app', 'child-neg-app', 'claudeAgent', 'idle', 1, '2026-06-01T00:12:00.000Z', '{"nativeThreadRef":{"driver":"claudeAgent","nativeId":"neg-claude-1","strength":"strong"}}', 'claudeAgent', 'claudeAgent'),
+  ('pt-neg-native', 'child-neg-native', 'codex', 'idle', 1, '2026-06-01T00:14:00.000Z', '{"nativeThreadRef":{"driver":"codex","nativeId":"neg-codex-1","strength":"strong"}}', 'codex', 'codex');
+INSERT INTO orchestration_v2_projection_subagents VALUES
+  ('sub-neg-app', 'thread-codex-origin', 'run-codex-orig-1', 'node-1', 'claudeAgent', 'pt-neg-app', 'child-neg-app', 'app_owned', 'completed', '2026-06-01T00:11:00.000Z', '2026-06-01T00:12:00.000Z', '2026-06-01T00:12:00.000Z', '{}', 'claudeAgent', 'claudeAgent', 'delivered'),
+  ('sub-neg-native', 'thread-codex-origin', 'run-codex-orig-1', 'node-1', 'codex', 'pt-neg-native', 'child-neg-native', 'provider_native', 'completed', '2026-06-01T00:13:00.000Z', '2026-06-01T00:14:00.000Z', '2026-06-01T00:14:00.000Z', '{}', 'codex', 'codex', NULL);
+"#);
+
+    // Positive check: tapes exchange --delegates DOES see the 2 host-projected rows.
+    let ex = f.ok_json(&["exchange", &t3_link, "--delegates", "--json"]);
+    assert_eq!(ex["delegates_summary"]["total"], 2);
+    assert_eq!(ex["delegates_summary"]["app_owned"], 1);
+    assert_eq!(ex["delegates_summary"]["provider_native"], 1);
+
+    // Negative control: tapes lineage --json (tapes-lineage/5) MUST be 100% byte-identical!
+    let after_native = f.run(&["lineage", CODEX_ID, "--json"]);
+    assert!(
+        after_native.status.success(),
+        "{}",
+        String::from_utf8_lossy(&after_native.stderr)
+    );
+    let after_link = f.run(&["lineage", &t3_link, "--json"]);
+    assert!(
+        after_link.status.success(),
+        "{}",
+        String::from_utf8_lossy(&after_link.stderr)
+    );
+    assert_eq!(
+        before_native.stdout, after_native.stdout,
+        "tapes lineage <native-id> --json changed when T3 subagent rows were inserted!"
+    );
+    assert_eq!(
+        before_link.stdout, after_link.stdout,
+        "tapes lineage <t3-link> --json changed when T3 subagent rows were inserted!"
     );
 }
