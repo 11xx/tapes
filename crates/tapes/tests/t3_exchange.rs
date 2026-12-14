@@ -1209,3 +1209,44 @@ INSERT INTO orchestration_v2_projection_subagents VALUES
         "tapes lineage <t3-link> --json changed when T3 subagent rows were inserted!"
     );
 }
+
+#[test]
+fn exchange_separates_later_activity_from_a_direct_reply() {
+    let Some(f) = Fixture::new(&rich_thread_sql()) else {
+        return;
+    };
+    f.exec_sql(r#"
+INSERT INTO orchestration_v2_projection_messages VALUES
+ ('n-wake','thread-rich','r9','n9','user',0,'2026-06-01T00:09:20.000Z','2026-06-01T00:09:20.000Z','{"createdBy":"agent","creationSource":"server","notification":{}}'),
+ ('o-finish','thread-rich','r10','n10','assistant',0,'2026-06-01T00:09:20.000Z','2026-06-01T00:09:20.000Z','{"createdBy":"agent","creationSource":"provider","text":"Deployed 🚀"}'),
+ ('p-scheduled','thread-rich','r10','n10','user',0,'2026-06-01T00:10:31.000Z','2026-06-01T00:10:31.000Z','{"createdBy":"user","creationSource":"server","scheduledTaskId":"task"}');
+"#);
+    let args = [
+        "exchange",
+        "thread-rich",
+        "--from",
+        "m-op-09",
+        "--to",
+        "m-op-09",
+        "--json",
+    ];
+    let v = f.ok_json(&args);
+    let pair = &v["exchanges"][0];
+    assert_eq!(pair["assistant"]["message_id"], "m-as-09b");
+    assert_eq!(pair["later_assistant"]["message_id"], "o-finish");
+    assert_eq!(pair["intervening_by_origin"]["agent/server"], 1);
+    let capped = f.ok_json(&["exchange", "thread-rich", "--turn-chars", "3", "--json"]);
+    let pairs = &capped["exchanges"];
+    assert!(pairs[0].get("assistant").is_none());
+    assert_eq!(
+        pairs[0]["later_assistant"]["message_id"],
+        "m-as-after-intervening"
+    );
+    assert_eq!(pairs[1]["later_assistant"]["text"], "Dep");
+    assert_eq!(pairs[1]["later_assistant"]["text_chars"], 10);
+    assert_eq!(capped["truncation"]["turn_chars_truncated"], 7);
+    assert_eq!(pairs[2]["intervening_by_origin"]["user/server"], 1);
+    assert!(pairs[2].get("later_assistant").is_none());
+    let human = f.ok_text(&["exchange", "thread-rich"]);
+    assert!(human.contains("Later thread activity") && human.contains("Deployed 🚀"));
+}

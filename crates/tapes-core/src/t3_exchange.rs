@@ -368,6 +368,12 @@ pub struct ExchangePair {
     pub prompt: ExchangeMessage,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assistant: Option<ExchangeMessage>,
+    /// Other inputs until the next operator prompt.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub intervening_by_origin: BTreeMap<String, usize>,
+    /// Last assistant activity after an intervening input. May concern a different task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub later_assistant: Option<ExchangeMessage>,
 }
 
 /// Native item pointer recorded on a T3 projection turn item, when present.
@@ -517,7 +523,7 @@ pub fn read(store: &T3Store, thread_id: &str, options: &ExchangeOptions) -> Resu
     }
     for pair in &exchange_pairs {
         needed_ids.insert(pair.prompt.message_id.clone());
-        if let Some(assistant) = &pair.assistant {
+        for assistant in pair.assistant.iter().chain(&pair.later_assistant) {
             needed_ids.insert(assistant.message_id.clone());
         }
     }
@@ -533,7 +539,7 @@ pub fn read(store: &T3Store, thread_id: &str, options: &ExchangeOptions) -> Resu
             if let Some(meta) = turn_items.get(&pair.prompt.message_id) {
                 apply_turn_item_meta(&mut pair.prompt, meta, true);
             }
-            if let Some(assistant) = &mut pair.assistant {
+            for assistant in pair.assistant.iter_mut().chain(&mut pair.later_assistant) {
                 if let Some(meta) = turn_items.get(&assistant.message_id) {
                     apply_turn_item_meta(assistant, meta, false);
                 }
@@ -1125,6 +1131,7 @@ fn build_exchange_query(
     };
     let prompt_fields = msg_fields("pm");
     let assistant_fields = msg_fields("am");
+    let later_fields = msg_fields("lm");
 
     Ok(format!(
         "WITH
@@ -1168,13 +1175,15 @@ fn build_exchange_query(
             FROM user_meta
           ),
           op_rows AS MATERIALIZED (
-            SELECT message_id, created_at
+            SELECT message_id, created_at,
+                   LEAD(created_at) OVER seq AS stop_at,
+                   LEAD(message_id) OVER seq AS stop_id
             FROM labeled
             WHERE bucket = 'operator'
+            WINDOW seq AS (ORDER BY created_at, message_id)
           ),
           filtered_ops AS MATERIALIZED (
-            SELECT message_id, created_at
-            FROM op_rows
+            SELECT * FROM op_rows
             {range_where}
           ),
           index_ops AS MATERIALIZED (
@@ -1184,15 +1193,14 @@ fn build_exchange_query(
             LIMIT {OPERATOR_INDEX_ROWS}
           ),
           win_ops AS MATERIALIZED (
-            SELECT message_id, created_at
-            FROM filtered_ops
+            SELECT * FROM filtered_ops
             {win_order}
             LIMIT {prompts}
           ),
           win_bounds AS MATERIALIZED (
             SELECT
               w.message_id AS prompt_id,
-              w.created_at AS prompt_at,
+              w.created_at AS prompt_at, w.stop_at, w.stop_id,
               (
                 SELECT nu.created_at
                 FROM {MESSAGES} AS nu
@@ -1226,7 +1234,24 @@ fn build_exchange_query(
                   AND (wb.next_u_at IS NULL OR (a.created_at, a.message_id) < (wb.next_u_at, wb.next_u_id))
                 ORDER BY a.created_at DESC, a.message_id DESC
                 LIMIT 1
-              ) AS assistant_id
+              ) AS assistant_id,
+              (
+                SELECT a.message_id FROM {MESSAGES} AS a
+                WHERE a.thread_id = {tid_sql} AND a.role = 'assistant'
+                  AND (a.created_at, a.message_id) > (wb.next_u_at, wb.next_u_id)
+                  AND (wb.stop_at IS NULL OR (a.created_at, a.message_id) < (wb.stop_at, wb.stop_id))
+                ORDER BY a.created_at DESC, a.message_id DESC LIMIT 1
+              ) AS later_id,
+              (
+                SELECT json_group_object(origin, n) FROM (
+                  SELECT coalesce(cb,'unrecorded') || '/' || coalesce(cs,'unrecorded') AS origin,
+                         COUNT(*) AS n
+                  FROM labeled
+                  WHERE (created_at, message_id) >= (wb.next_u_at, wb.next_u_id)
+                    AND (wb.stop_at IS NULL OR (created_at, message_id) < (wb.stop_at, wb.stop_id))
+                  GROUP BY origin
+                )
+              ) AS origins
             FROM win_bounds AS wb
           )
         SELECT
@@ -1294,11 +1319,16 @@ fn build_exchange_query(
              'prompt_fields', {prompt_fields},
              'assistant_id', wp.assistant_id,
              'assistant_created_at', am.created_at,
-             'assistant_fields', CASE WHEN am.message_id IS NOT NULL THEN {assistant_fields} END
+             'assistant_fields', CASE WHEN am.message_id IS NOT NULL THEN {assistant_fields} END,
+             'origins', json(wp.origins),
+             'later_id', wp.later_id,
+             'later_created_at', lm.created_at,
+             'later_fields', CASE WHEN lm.message_id IS NOT NULL THEN {later_fields} END
            ))
            FROM (SELECT * FROM win_pairs ORDER BY prompt_at ASC, prompt_id ASC) AS wp
            JOIN {MESSAGES} AS pm ON pm.message_id = wp.prompt_id
-           LEFT JOIN {MESSAGES} AS am ON am.message_id = wp.assistant_id) AS pairs"
+           LEFT JOIN {MESSAGES} AS am ON am.message_id = wp.assistant_id
+           LEFT JOIN {MESSAGES} AS lm ON lm.message_id = wp.later_id) AS pairs"
     ))
 }
 
@@ -1598,22 +1628,34 @@ fn parse_exchange_pairs(pairs_val: Option<&Value>, turn_chars: usize) -> Vec<Exc
                 prompt_fields.as_ref(),
                 turn_chars,
             );
-            let assistant = row["assistant_id"].as_str().map(|assistant_id| {
-                let created_at = row["assistant_created_at"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_owned();
-                let fields = parse_embedded_object(&row["assistant_fields"]);
-                build_message(
-                    assistant_id.to_owned(),
-                    "assistant",
-                    None,
-                    created_at,
-                    fields.as_ref(),
-                    turn_chars,
-                )
-            });
-            Some(ExchangePair { prompt, assistant })
+            let read_assistant = |prefix: &str| {
+                row[format!("{prefix}_id")].as_str().map(|assistant_id| {
+                    let created_at = row[format!("{prefix}_created_at")]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned();
+                    let fields = parse_embedded_object(&row[format!("{prefix}_fields")]);
+                    build_message(
+                        assistant_id.to_owned(),
+                        "assistant",
+                        None,
+                        created_at,
+                        fields.as_ref(),
+                        turn_chars,
+                    )
+                })
+            };
+            Some(ExchangePair {
+                prompt,
+                assistant: read_assistant("assistant"),
+                later_assistant: read_assistant("later"),
+                intervening_by_origin: row["origins"]
+                    .as_object()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|(k, v)| Some((k.clone(), v.as_u64()? as usize)))
+                    .collect(),
+            })
         })
         .collect()
 }
@@ -1721,7 +1763,11 @@ fn enforce_byte_budget(
         let max_len = view
             .exchanges
             .iter()
-            .flat_map(|pair| std::iter::once(&pair.prompt).chain(pair.assistant.iter()))
+            .flat_map(|pair| {
+                std::iter::once(&pair.prompt)
+                    .chain(&pair.assistant)
+                    .chain(&pair.later_assistant)
+            })
             .map(|m| m.text.chars().count())
             .max()
             .unwrap_or(0);
@@ -1732,7 +1778,7 @@ fn enforce_byte_budget(
         view.truncation.max_bytes_capped = true;
         for pair in &mut view.exchanges {
             cap_message_text(&mut pair.prompt, next_cap);
-            if let Some(assistant) = &mut pair.assistant {
+            for assistant in pair.assistant.iter_mut().chain(&mut pair.later_assistant) {
                 cap_message_text(assistant, next_cap);
             }
         }
@@ -1814,13 +1860,12 @@ fn finalize_truncation(view: &mut ExchangeView) {
         if pair.prompt.text_truncated == Some(true) {
             cut_messages += 1;
         }
-        if pair
+        cut_messages += pair
             .assistant
-            .as_ref()
-            .is_some_and(|a| a.text_truncated == Some(true))
-        {
-            cut_messages += 1;
-        }
+            .iter()
+            .chain(&pair.later_assistant)
+            .filter(|a| a.text_truncated == Some(true))
+            .count();
     }
     view.truncation.turn_chars_truncated = cut_messages;
     view.truncated = !view.truncation.is_empty();

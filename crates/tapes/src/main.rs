@@ -1636,6 +1636,10 @@ enum Command {
     /// plus an 8-row compact operator-prompt index (`message_id`, `created_at`,
     /// raw `input_intent`, 80-char snippet).
     ///
+    /// Between operator prompts, `intervening_by_origin` counts other inputs.
+    /// `later_assistant` shows the last assistant activity after such an input.
+    /// It may concern another task and establishes neither attribution nor completion.
+    ///
     /// Pass `--delegates` to include host-projected delegates from
     /// `orchestration_v2_projection_subagents` across all provider spans of
     /// the thread (`delegates_summary` + `delegates`, still `basis:
@@ -10557,6 +10561,22 @@ fn render_exchange_human(
                 render_exchange_message(&mut out, assistant, "assistant");
             } else {
                 let _ = writeln!(out, "\n[assistant: none before next user-role message]");
+            }
+            if !pair.intervening_by_origin.is_empty() {
+                let origins = pair
+                    .intervening_by_origin
+                    .iter()
+                    .map(|(k, n)| format!("{k}={n}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let _ = writeln!(out, "\n[Intervening inputs: {origins}]");
+                if let Some(later) = &pair.later_assistant {
+                    let _ = writeln!(
+                        out,
+                        "[Later thread activity may concern another task. Completion unconfirmed.]"
+                    );
+                    render_exchange_message(&mut out, later, "later assistant");
+                }
             }
         }
     }

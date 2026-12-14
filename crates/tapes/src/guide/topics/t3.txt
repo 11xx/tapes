@@ -70,6 +70,12 @@ T3 HOST EXCHANGE VIEW
   response budgets (`--turn-chars`, default 4000; `--max-bytes`, default 64KiB)
   mark cuts explicitly under `text_truncated`/`text_chars` and `truncation`.
 
+  Other user-role inputs before the next operator prompt are counted in
+  `intervening_by_origin`. The last assistant message after such an input
+  appears separately as `later_assistant`, even across provider switches.
+  It can concern a different task. Neither field proves completion. Prompt
+  filters leave the next operator boundary intact.
+
   Host delegates (`--delegates`): reads `orchestration_v2_projection_subagents`
   across all provider spans of the T3 thread (probing its required columns up
   front and refusing by name when missing) and emits additive `delegates_summary`
