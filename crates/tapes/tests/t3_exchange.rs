@@ -1250,3 +1250,73 @@ INSERT INTO orchestration_v2_projection_messages VALUES
     let human = f.ok_text(&["exchange", "thread-rich"]);
     assert!(human.contains("Later thread activity") && human.contains("Deployed 🚀"));
 }
+
+#[test]
+fn exchange_reports_optional_provider_handoff_without_replaying_it() {
+    let Some(f) = Fixture::new(&rich_thread_sql()) else {
+        return;
+    };
+    let read = || f.ok_json(&["exchange", "thread-rich", "--json"]);
+    let plain = read();
+    assert!(plain.get("provider_handoff").is_none());
+    f.exec_sql(r#"
+CREATE TABLE orchestration_v2_projection_context_handoffs (
+ context_handoff_id TEXT PRIMARY KEY, thread_id TEXT, target_run_id TEXT,
+ to_provider_thread_id TEXT, strategy TEXT, status TEXT, updated_at TEXT, payload_json TEXT
+);
+INSERT INTO orchestration_v2_projection_runs (run_id,thread_id,ordinal,provider,provider_thread_id,status,requested_at,payload_json)
+ VALUES ('r8','thread-rich',8,'antigravity','pt-agy','completed','2026-06-01T00:08:00Z','{}');
+INSERT INTO orchestration_v2_projection_context_handoffs VALUES
+ ('h','thread-rich','r8','pt-agy','delta_since_target_last_seen','ready','2026-06-01T00:08:00Z',
+ '{"coveredRunOrdinals":{"from":6,"to":7},"history":{"messages":[{"itemId":"ti-op-07","text":"PRIVATE"}],"omittedItems":3,"omittedItemIds":["ti-op-06"]},"summaryText":"PRIVATE"}');
+INSERT INTO orchestration_v2_projection_turn_items VALUES
+ ('hand','thread-rich','r8','n8','pt-agy',NULL,NULL,29,'handoff','completed','2026-06-01T00:08:00Z',
+ '{"contextHandoffId":"h","fromModelSelections":[{"model":"source"}],"toModel":"destination","summary":"PRIVATE"}');
+"#);
+    let got = read();
+    let h = &got["provider_handoff"];
+    assert_eq!(h["target_run"], 8, "{h}");
+    assert_eq!(h["selected_items"], 1);
+    assert_eq!(h["omitted_items"], 3);
+    assert_eq!(h["prompt_coverage"]["m-op-06"], "omitted");
+    assert_eq!(h["prompt_coverage"]["m-op-07"], "selected");
+    assert!(h["prompt_coverage"].get("m-op-08").is_none());
+    assert_eq!(got["exchanges"], plain["exchanges"]);
+    assert!(!got.to_string().contains("PRIVATE"));
+    let human = f.ok_text(&["exchange", "thread-rich"]);
+    assert!(
+        human.contains("source → destination")
+            && human.contains("handoff=omitted")
+            && !human.contains("PRIVATE"),
+        "{human}"
+    );
+    let tight = f.ok_json(&["exchange", "thread-rich", "--max-bytes", "2048", "--json"]);
+    assert!(tight.get("provider_handoff").is_none());
+    assert_eq!(tight["truncation"]["handoff_omitted_by_byte_budget"], true);
+    f.exec_sql(
+        r#"UPDATE orchestration_v2_projection_context_handoffs
+        SET strategy='full_thread_summary',
+        payload_json=json_set(payload_json,'$.history.omittedItemIds[1]','ti-op-07')"#,
+    );
+    let ambiguous = read();
+    assert_eq!(
+        ambiguous["provider_handoff"]["strategy"],
+        "full_thread_summary"
+    );
+    assert!(ambiguous["provider_handoff"]["prompt_coverage"]
+        .get("m-op-07")
+        .is_none());
+    f.exec_sql("INSERT INTO orchestration_v2_projection_context_handoffs SELECT 'other',thread_id,target_run_id,to_provider_thread_id,strategy,status,updated_at,payload_json FROM orchestration_v2_projection_context_handoffs");
+    assert!(read().get("provider_handoff").is_none());
+    f.exec_sql(
+        "DELETE FROM orchestration_v2_projection_context_handoffs WHERE context_handoff_id='other'",
+    );
+    f.exec_sql(
+        "UPDATE orchestration_v2_projection_threads SET active_provider_thread_id='pt-claude'",
+    );
+    assert!(read().get("provider_handoff").is_none());
+    f.exec_sql("UPDATE orchestration_v2_projection_threads SET active_provider_thread_id='pt-agy'; UPDATE orchestration_v2_projection_context_handoffs SET payload_json='invalid';");
+    let broken = read();
+    assert!(broken.get("provider_handoff").is_none());
+    assert_eq!(broken["exchanges"], plain["exchanges"]);
+}

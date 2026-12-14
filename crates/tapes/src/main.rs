@@ -1640,6 +1640,10 @@ enum Command {
     /// `later_assistant` shows the last assistant activity after such an input.
     /// It may concern another task and establishes neither attribution nor completion.
     ///
+    /// When available, `provider_handoff` shows the latest prepared provider
+    /// switch into the active session and exact prompt-index coverage.
+    /// See `tapes guide t3` for limits and recovery.
+    ///
     /// Pass `--delegates` to include host-projected delegates from
     /// `orchestration_v2_projection_subagents` across all provider spans of
     /// the thread (`delegates_summary` + `delegates`, still `basis:
@@ -10521,6 +10525,25 @@ fn render_exchange_human(
         let _ = writeln!(out, "# status: T3 marks this thread deleted");
     }
 
+    if let Some(h) = &view.provider_handoff {
+        let _ = writeln!(
+            out,
+            "# Provider handoff: {} → {} at run {} ({})",
+            h.from_model.as_deref().unwrap_or("source unspecified"),
+            h.to_model.as_deref().unwrap_or("target unspecified"),
+            h.target_run,
+            h.strategy
+        );
+        let _ = writeln!(
+            out,
+            "# Runs {}–{}: {} selected, {} omitted. Host selection only, delivery unconfirmed.",
+            h.first_run, h.last_run, h.selected_items, h.omitted_items
+        );
+        if h.prompt_coverage.values().any(|status| status == "omitted") {
+            let _ = writeln!(out, "# Inspect a missing prompt with tapes exchange <thread> --from <message-id> --prompts 1");
+        }
+    }
+
     if !view.operator_index.is_empty() {
         let _ = writeln!(
             out,
@@ -10533,6 +10556,11 @@ fn render_exchange_human(
                 .input_intent
                 .as_deref()
                 .map_or_else(String::new, |i| format!(" [intent={i}]"));
+            let coverage = view
+                .provider_handoff
+                .as_ref()
+                .and_then(|h| h.prompt_coverage.get(&entry.message_id))
+                .map_or_else(String::new, |status| format!(" [handoff={status}]"));
             let ellipsis = if entry.snippet_truncated == Some(true) {
                 "…"
             } else {
@@ -10540,7 +10568,7 @@ fn render_exchange_human(
             };
             let _ = writeln!(
                 out,
-                "  {}  {}{intent}  {}{ellipsis}",
+                "  {}  {}{intent}{coverage}  {}{ellipsis}",
                 entry.created_at, entry.message_id, entry.snippet,
             );
         }
@@ -10602,6 +10630,9 @@ fn render_exchange_human(
                 "{} exchange(s) dropped by --max-bytes",
                 t.omitted_by_byte_budget
             ));
+        }
+        if t.handoff_omitted_by_byte_budget {
+            parts.push("provider handoff dropped by --max-bytes".to_owned());
         }
         if t.delegates_omitted_by_byte_budget > 0 {
             parts.push(format!(

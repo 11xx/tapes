@@ -76,6 +76,16 @@ T3 HOST EXCHANGE VIEW
   It can concern a different task. Neither field proves completion. Prompt
   filters leave the next operator boundary intact.
 
+  Optional `provider_handoff` describes the active provider thread's latest
+  recorded handoff, independent of the prompt window. A full thread summary
+  and a delta since the target's last run can both omit history. Counts cover
+  the host selection. Neither delivery nor completeness follows. The item_id
+  locates the handoff in T3 activity. Summary text stays in T3.
+  `prompt_coverage` marks indexed operator messages selected or omitted only
+  by unique turn-item ID matches. An absent mark is unknown. Inspect a gap
+  with `tapes exchange <thread> --from <message-id> --prompts 1`. Missing or
+  unreadable handoff data leaves the ordinary exchange available.
+
   Host delegates (`--delegates`): reads `orchestration_v2_projection_subagents`
   across all provider spans of the T3 thread (probing its required columns up
   front and refusing by name when missing) and emits additive `delegates_summary`

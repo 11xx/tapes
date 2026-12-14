@@ -40,6 +40,7 @@ const PROVIDER_THREADS: &str = "orchestration_v2_projection_provider_threads";
 const MESSAGES: &str = "orchestration_v2_projection_messages";
 const TURN_ITEMS: &str = "orchestration_v2_projection_turn_items";
 const SUBAGENTS: &str = "orchestration_v2_projection_subagents";
+const HANDOFFS: &str = "orchestration_v2_projection_context_handoffs";
 const RUNS: &str = "orchestration_v2_projection_runs";
 
 const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
@@ -184,11 +185,31 @@ pub struct ExchangeView {
     #[serde(default, skip_serializing_if = "ExchangeTruncation::is_empty")]
     pub truncation: ExchangeTruncation,
     pub operator_index: Vec<OperatorIndexEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_handoff: Option<ProviderHandoff>,
     pub exchanges: Vec<ExchangePair>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegates_summary: Option<DelegateSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegates: Option<Vec<ExchangeDelegate>>,
+}
+
+/// A prepared context selection for the active provider thread. The host
+/// record alone cannot establish delivery or that any instruction was read.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderHandoff {
+    pub item_id: String,
+    pub strategy: String,
+    pub target_run: u64,
+    pub first_run: u64,
+    pub last_run: u64,
+    pub selected_items: u64,
+    pub omitted_items: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_model: Option<String>,
+    pub prompt_coverage: BTreeMap<String, String>,
 }
 
 /// Advisory rollup of T3 host-projected delegates for one T3 thread
@@ -332,6 +353,8 @@ pub struct ExchangeTruncation {
     #[serde(default, skip_serializing_if = "is_zero")]
     pub delegates_omitted_by_limit: usize,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub handoff_omitted_by_byte_budget: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub max_bytes_capped: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub max_bytes_exceeded: bool,
@@ -344,6 +367,7 @@ impl ExchangeTruncation {
             && self.omitted_by_byte_budget == 0
             && self.delegates_omitted_by_byte_budget == 0
             && self.delegates_omitted_by_limit == 0
+            && !self.handoff_omitted_by_byte_budget
             && !self.max_bytes_capped
             && !self.max_bytes_exceeded
     }
@@ -453,7 +477,7 @@ pub fn read(store: &T3Store, thread_id: &str, options: &ExchangeOptions) -> Resu
         database.display()
     );
 
-    let has_runs_join = probe_schema(store, options.delegates)?;
+    let (has_runs_join, has_handoffs) = probe_schema(store, options.delegates)?;
 
     let from_anchor = options
         .from
@@ -592,7 +616,19 @@ pub fn read(store: &T3Store, thread_id: &str, options: &ExchangeOptions) -> Resu
         None => "T3 projection text is a mutable host read model, not an authoritative provider transcript. For authoritative provider bytes, use `tapes show <native> --turns` once a supported native recording exists.".to_owned(),
     };
 
+    // An optional projection can disappear or change shape independently
+    // of the message store. Its failure cannot prevent ordinary recovery.
+    let provider_handoff = thread
+        .active_provider_thread_id
+        .as_deref()
+        .filter(|_| has_handoffs)
+        .and_then(|active| {
+            read_handoff(store, &tid_sql, active, &index_rows)
+                .ok()
+                .flatten()
+        });
     let mut view = ExchangeView {
+        provider_handoff,
         schema: EXCHANGE_SCHEMA.to_owned(),
         basis: EXCHANGE_BASIS.to_owned(),
         read_at: Utc::now(),
@@ -616,6 +652,7 @@ pub fn read(store: &T3Store, thread_id: &str, options: &ExchangeOptions) -> Resu
         truncation: ExchangeTruncation {
             delegates_omitted_by_byte_budget: delegates_omitted_by_budget,
             delegates_omitted_by_limit,
+            handoff_omitted_by_byte_budget: false,
             max_bytes_capped: delegates_omitted_by_budget > 0,
             ..ExchangeTruncation::default()
         },
@@ -687,16 +724,124 @@ pub fn read_thread_delegates(store: &T3Store, thread_id: &str) -> Result<ThreadD
     )
 }
 
-fn probe_schema(store: &T3Store, include_delegates: bool) -> Result<bool> {
-    if !include_delegates {
-        probe_tables(store, REQUIRED_SCHEMA, &[])?;
-        return Ok(false);
+fn probe_schema(store: &T3Store, include_delegates: bool) -> Result<(bool, bool)> {
+    let mut required = REQUIRED_SCHEMA.to_vec();
+    if include_delegates {
+        required.extend_from_slice(REQUIRED_SUBAGENTS_SCHEMA);
     }
-    let mut required = Vec::with_capacity(REQUIRED_SCHEMA.len() + REQUIRED_SUBAGENTS_SCHEMA.len());
-    required.extend_from_slice(REQUIRED_SCHEMA);
-    required.extend_from_slice(REQUIRED_SUBAGENTS_SCHEMA);
-    let present = probe_tables(store, &required, &[RUNS])?;
-    Ok(has_columns(&present, RUNS, OPTIONAL_RUNS_COLS))
+    let present = probe_tables(store, &required, &[RUNS, HANDOFFS])?;
+    let has_handoffs = has_columns(
+        &present,
+        HANDOFFS,
+        &[
+            "context_handoff_id",
+            "thread_id",
+            "target_run_id",
+            "to_provider_thread_id",
+            "strategy",
+            "status",
+            "payload_json",
+        ],
+    ) && has_columns(
+        &present,
+        RUNS,
+        &["run_id", "thread_id", "ordinal", "provider_thread_id"],
+    ) && has_columns(&present, TURN_ITEMS, &["run_id"]);
+    Ok((
+        has_columns(&present, RUNS, OPTIONAL_RUNS_COLS),
+        has_handoffs,
+    ))
+}
+
+/// Join the latest target run to its marker, never a nearby turn or a
+/// similarly named model. Only aggregate counts and exact prompt identities
+/// cross the SQLite boundary. The history and summary stay in the host.
+fn read_handoff(
+    store: &T3Store,
+    tid: &str,
+    active: &str,
+    index: &[OperatorIndexEntry],
+) -> Result<Option<ProviderHandoff>> {
+    let provider = sql_literal(active)?;
+    let prompts = index
+        .iter()
+        .map(|p| sql_literal(&p.message_id))
+        .collect::<Result<Vec<_>>>()?
+        .join(",");
+    let sql = format!(
+        r#"
+        WITH newest AS MATERIALIZED (
+          SELECT h.context_handoff_id, r.ordinal AS target_run
+          FROM {HANDOFFS} h JOIN {RUNS} r ON r.run_id=h.target_run_id
+            AND r.thread_id=h.thread_id AND r.provider_thread_id=h.to_provider_thread_id
+          WHERE h.thread_id={tid} AND h.to_provider_thread_id={provider}
+          ORDER BY r.ordinal DESC LIMIT 2
+        ), latest AS MATERIALIZED (
+          SELECT h.*, n.target_run FROM newest n
+          JOIN {HANDOFFS} h ON h.context_handoff_id=n.context_handoff_id
+          WHERE h.thread_id={tid} AND h.to_provider_thread_id={provider}
+            AND n.target_run=(SELECT max(target_run) FROM newest)
+            AND (SELECT count(*) FROM newest WHERE target_run=n.target_run)=1
+            AND length(CAST(h.payload_json AS BLOB)) <= {MAX_EXCHANGE_SQLITE_BYTES}
+        ), coverage AS MATERIALIZED (
+          SELECT json_extract(m.value,'$.itemId') AS item_id, 'selected' AS disposition
+          FROM latest h, json_each(h.payload_json,'$.history.messages') m
+          WHERE m.type='object'
+          UNION ALL
+          SELECT o.value, 'omitted'
+          FROM latest h, json_each(h.payload_json,'$.history.omittedItemIds') o
+          WHERE o.type='text'
+        ), prompts AS MATERIALIZED (
+          SELECT turn_item_id, json_extract(payload_json,'$.messageId') AS message_id
+          FROM {TURN_ITEMS}
+          WHERE thread_id={tid} AND type IN ('user_message','assistant_message')
+            AND json_valid(payload_json) AND json_extract(payload_json,'$.messageId') IN ({prompts})
+            AND type='user_message'
+        )
+        SELECT i.turn_item_id AS item_id, h.strategy, h.target_run,
+          json_extract(h.payload_json,'$.coveredRunOrdinals.from') AS first_run,
+          json_extract(h.payload_json,'$.coveredRunOrdinals.to') AS last_run,
+          json_array_length(h.payload_json,'$.history.messages') AS selected_items,
+          json_extract(h.payload_json,'$.history.omittedItems') AS omitted_items,
+          CASE WHEN json_array_length(i.payload_json,'$.fromModelSelections')=1
+            THEN json_extract(i.payload_json,'$.fromModelSelections[0].model') END AS from_model,
+          json_extract(i.payload_json,'$.toModel') AS to_model,
+          (SELECT json_group_object(message_id, disposition) FROM (
+            SELECT p.message_id, min(c.disposition) AS disposition
+            FROM prompts p LEFT JOIN coverage c ON c.item_id=p.turn_item_id
+            GROUP BY p.message_id HAVING COUNT(*)=1 AND COUNT(c.disposition)=1
+          )) AS prompt_coverage
+        FROM latest h JOIN {TURN_ITEMS} i
+          ON i.thread_id=h.thread_id AND i.run_id=h.target_run_id
+          AND i.provider_thread_id=h.to_provider_thread_id AND i.type='handoff'
+          AND json_extract(i.payload_json,'$.contextHandoffId')=h.context_handoff_id
+        WHERE h.status='ready' AND h.strategy IN ('full_thread_summary','delta_since_target_last_seen')
+          AND json_type(h.payload_json,'$.history.messages')='array'
+          AND json_type(h.payload_json,'$.history.omittedItems')='integer'
+        LIMIT 2"#
+    );
+    let rows = store.query(&sql, 16384)?;
+    let [row] = rows.as_slice() else {
+        return Ok(None);
+    };
+    let mut value = row.clone();
+    value["prompt_coverage"] = embedded(row, "prompt_coverage")?.unwrap_or_default();
+    let info: ProviderHandoff = serde_json::from_value(value)?;
+    if info.first_run == 0
+        || info.first_run > info.last_run
+        || info.last_run >= info.target_run
+        || info.item_id.is_empty()
+        || info.item_id.len() > 1024
+        || info.item_id.contains(char::is_control)
+        || info
+            .from_model
+            .iter()
+            .chain(&info.to_model)
+            .any(|name| name.is_empty() || name.len() > 128 || name.contains(char::is_control))
+    {
+        return Ok(None);
+    }
+    Ok(Some(info))
 }
 
 fn has_columns(present: &HashMap<String, BTreeSet<String>>, table: &str, cols: &[&str]) -> bool {
@@ -1752,6 +1897,13 @@ fn enforce_byte_budget(
         .as_mut()
         .filter(|list| !list.is_empty())
         .map(std::mem::take);
+
+    // Reserve the operator exchange before any optional handoff metadata.
+    if view.provider_handoff.is_some() && serde_json::to_vec(view)?.len() > max_bytes {
+        view.provider_handoff = None;
+        view.truncation.handoff_omitted_by_byte_budget = true;
+        view.truncation.max_bytes_capped = true;
+    }
 
     // 1. Shrink message texts progressively while serialized JSON exceeds max_bytes.
     loop {
