@@ -139,6 +139,7 @@ pub struct ExchangeOptions {
     pub turn_chars: usize,
     pub max_bytes: usize,
     pub delegates: bool,
+    pub delegate_status: Option<String>,
 }
 
 impl Default for ExchangeOptions {
@@ -150,6 +151,7 @@ impl Default for ExchangeOptions {
             turn_chars: DEFAULT_TURN_CHARS,
             max_bytes: DEFAULT_MAX_BYTES,
             delegates: false,
+            delegate_status: None,
         }
     }
 }
@@ -164,6 +166,14 @@ impl ExchangeOptions {
             (MIN_MAX_BYTES..=MAX_MAX_BYTES).contains(&self.max_bytes),
             "--max-bytes must be between {MIN_MAX_BYTES} and {MAX_MAX_BYTES} bytes"
         );
+        if let Some(status) = &self.delegate_status {
+            let trimmed = status.trim();
+            ensure!(!trimmed.is_empty(), "--delegate-status cannot be empty");
+            ensure!(
+                !trimmed.chars().any(char::is_control),
+                "--delegate-status cannot contain control characters"
+            );
+        }
         Ok(())
     }
 }
@@ -335,6 +345,8 @@ pub struct ExchangeWindow {
     pub from: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub to: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegate_status: Option<String>,
     pub turn_chars: usize,
     pub max_bytes: usize,
 }
@@ -477,7 +489,14 @@ pub fn read(store: &T3Store, thread_id: &str, options: &ExchangeOptions) -> Resu
         database.display()
     );
 
-    let (has_runs_join, has_handoffs) = probe_schema(store, options.delegates)?;
+    let delegate_status = options
+        .delegate_status
+        .as_deref()
+        .map(str::trim)
+        .map(str::to_owned);
+    let include_delegates = options.delegates || delegate_status.is_some();
+
+    let (has_runs_join, has_handoffs) = probe_schema(store, include_delegates)?;
 
     let from_anchor = options
         .from
@@ -575,7 +594,7 @@ pub fn read(store: &T3Store, thread_id: &str, options: &ExchangeOptions) -> Resu
     let _ = &mut counts;
 
     let (delegates_summary, delegates, delegates_omitted_by_budget, delegates_omitted_by_limit) =
-        if options.delegates {
+        if include_delegates {
             let row_limit =
                 (options.max_bytes / MIN_DELEGATE_JSON_BYTES).clamp(1, MAX_DELEGATE_ROWS);
             let fetched = fetch_thread_delegates(
@@ -585,11 +604,14 @@ pub fn read(store: &T3Store, thread_id: &str, options: &ExchangeOptions) -> Resu
                 env_id,
                 has_runs_join,
                 row_limit,
+                delegate_status.as_deref(),
             )?;
-            let omitted_by_limit = fetched.summary.total.saturating_sub(MAX_DELEGATE_ROWS);
-            let omitted_by_budget = fetched
-                .summary
-                .total
+            let matching_total = match delegate_status.as_deref() {
+                Some(status) => fetched.summary.by_status.get(status).copied().unwrap_or(0),
+                None => fetched.summary.total,
+            };
+            let omitted_by_limit = matching_total.saturating_sub(MAX_DELEGATE_ROWS);
+            let omitted_by_budget = matching_total
                 .min(MAX_DELEGATE_ROWS)
                 .saturating_sub(fetched.delegates.len());
             (
@@ -645,6 +667,7 @@ pub fn read(store: &T3Store, thread_id: &str, options: &ExchangeOptions) -> Resu
             omitted_after,
             from: options.from.clone(),
             to: options.to.clone(),
+            delegate_status,
             turn_chars: options.turn_chars,
             max_bytes: options.max_bytes,
         },
@@ -721,6 +744,7 @@ pub fn read_thread_delegates(store: &T3Store, thread_id: &str) -> Result<ThreadD
         store.environment_id(),
         has_runs_join,
         MAX_DELEGATE_ROWS,
+        None,
     )
 }
 
@@ -914,6 +938,7 @@ fn fetch_thread_delegates(
     environment_id: Option<String>,
     has_runs_join: bool,
     row_limit: usize,
+    status_filter: Option<&str>,
 ) -> Result<ThreadDelegates> {
     let parent_pt_fallback = format!(
         "CASE WHEN s.provider_thread_id IS NOT NULL AND EXISTS (\
@@ -928,6 +953,10 @@ fn fetch_thread_delegates(
         )
     } else {
         (String::new(), parent_pt_fallback)
+    };
+    let status_pred = match status_filter {
+        Some(status) => format!(" AND s.status = {}", sql_literal(status)?),
+        None => String::new(),
     };
 
     let sql = format!(
@@ -994,8 +1023,16 @@ fn fetch_thread_delegates(
               {runs_join}
               LEFT JOIN {THREADS} AS ct
                 ON ct.thread_id = s.child_thread_id
-              WHERE s.thread_id = {tid_sql}
-              ORDER BY coalesce(s.started_at, s.updated_at) DESC, s.subagent_id DESC
+              WHERE s.thread_id = {tid_sql}{status_pred}
+              ORDER BY
+                CASE s.status
+                  WHEN 'running' THEN 0
+                  WHEN 'queued' THEN 1
+                  WHEN 'pending' THEN 1
+                  ELSE 2
+                END ASC,
+                coalesce(s.started_at, s.updated_at) DESC,
+                s.subagent_id DESC
               LIMIT {row_limit}
             ) AS d) AS delegates"
     );
@@ -1013,9 +1050,7 @@ fn fetch_thread_delegates(
     let summary = build_delegate_summary(thread_id, environment_id.clone(), summary_slice);
 
     let delegates_val = embedded(row, "delegates")?;
-    let mut delegates = parse_delegate_rows(delegates_val.as_ref(), environment_id.as_deref());
-    // Query fetched newest first up to MAX_DELEGATE_ROWS; return ascending chronologically.
-    delegates.reverse();
+    let delegates = parse_delegate_rows(delegates_val.as_ref(), environment_id.as_deref());
 
     Ok(ThreadDelegates {
         basis: EXCHANGE_BASIS.to_owned(),
@@ -1890,8 +1925,9 @@ fn enforce_byte_budget(
     }
 
     // If delegates are present and pushing us over max_bytes, hold them aside
-    // while sizing the exchange window, then binary-search the newest delegate
-    // suffix that fits the remaining budget in O(log N) serializations.
+    // while sizing the exchange window, then binary-search the leading
+    // highest-priority prefix (active first, newest first) that fits the
+    // remaining budget in O(log N) serializations.
     let held_delegates = view
         .delegates
         .as_mut()
@@ -1955,7 +1991,7 @@ fn enforce_byte_budget(
         view.window.prompts_returned = view.exchanges.len();
     }
 
-    // 3. Fit as many trailing (newest) delegates as possible within max_bytes.
+    // 3. Fit as many leading (active-first, newest-first) delegates as possible within max_bytes.
     if let Some(all_delegates) = held_delegates {
         let pre_omitted = view.truncation.delegates_omitted_by_byte_budget;
         let total = all_delegates.len();
@@ -1966,7 +2002,7 @@ fn enforce_byte_budget(
         while lo <= hi {
             let mid = lo + (hi - lo) / 2;
             let omitted = pre_omitted + (total - mid);
-            view.delegates = Some(all_delegates[total - mid..].to_vec());
+            view.delegates = Some(all_delegates[..mid].to_vec());
             view.truncation.delegates_omitted_by_byte_budget = omitted;
             view.truncation.max_bytes_capped = prev_capped || omitted > 0;
             finalize_truncation(view);
@@ -1980,7 +2016,7 @@ fn enforce_byte_budget(
             }
         }
         let omitted = pre_omitted + (total - best);
-        view.delegates = Some(all_delegates[total - best..].to_vec());
+        view.delegates = Some(all_delegates[..best].to_vec());
         view.truncation.delegates_omitted_by_byte_budget = omitted;
         view.truncation.max_bytes_capped = prev_capped || omitted > 0;
     }
@@ -2039,4 +2075,161 @@ fn non_empty_str(val: &Value) -> Option<String> {
 
 fn is_zero(n: &usize) -> bool {
     *n == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_delegate(id: &str, status: &str, started_at: &str) -> ExchangeDelegate {
+        ExchangeDelegate {
+            subagent_id: id.to_owned(),
+            child_thread_id: Some(format!("child-{id}")),
+            origin: "app_owned".to_owned(),
+            native_lineage: false,
+            driver: Some("codex".to_owned()),
+            provider_instance_id: Some("codex".to_owned()),
+            status: status.to_owned(),
+            started_at: Some(started_at.to_owned()),
+            completed_at: (status != "running").then(|| started_at.to_owned()),
+            updated_at: started_at.to_owned(),
+            completion_delivery_state: None,
+            parent_provider_thread_id: Some("pt-parent".to_owned()),
+            child_provider_thread_id: Some(format!("pt-{id}")),
+            child_link: Some(format!("t3-thread://v1/child-{id}")),
+            child_title: Some(format!("Worker {id} with padding text to occupy budget")),
+            child_deleted: None,
+            child_native_sessions: Vec::new(),
+        }
+    }
+
+    fn sample_view(delegates: Vec<ExchangeDelegate>, max_bytes: usize) -> ExchangeView {
+        let mut by_status = BTreeMap::new();
+        for d in &delegates {
+            *by_status.entry(d.status.clone()).or_insert(0) += 1;
+        }
+        let total = delegates.len();
+        ExchangeView {
+            schema: EXCHANGE_SCHEMA.to_owned(),
+            basis: EXCHANGE_BASIS.to_owned(),
+            read_at: DateTime::parse_from_rfc3339("2026-06-01T00:00:00Z")
+                .unwrap()
+                .with_timezone(&Utc),
+            database: PathBuf::from("/tmp/statev2.sqlite"),
+            caveat: "mutable host read model".to_owned(),
+            native_command: None,
+            thread: ExchangeThread {
+                thread_id: "thread-1".to_owned(),
+                environment_id: None,
+                link: "t3-thread://v1/thread-1".to_owned(),
+                title: "Test Thread".to_owned(),
+                default_provider: Some("codex".to_owned()),
+                active_provider_thread_id: Some("pt-parent".to_owned()),
+                deleted: false,
+                native_sessions: Vec::new(),
+            },
+            counts: ExchangeCounts::default(),
+            window: ExchangeWindow {
+                prompts_requested: 0,
+                prompts_returned: 0,
+                operator_prompts_in_range: 0,
+                omitted_before: 0,
+                omitted_after: 0,
+                from: None,
+                to: None,
+                delegate_status: None,
+                turn_chars: DEFAULT_TURN_CHARS,
+                max_bytes,
+            },
+            truncated: false,
+            truncation: ExchangeTruncation::default(),
+            operator_index: Vec::new(),
+            provider_handoff: None,
+            exchanges: Vec::new(),
+            delegates_summary: Some(DelegateSummary {
+                total,
+                by_status,
+                app_owned: total,
+                provider_native: 0,
+                other_origin: 0,
+                drill_down_command: "tapes exchange --delegates t3-thread://v1/thread-1".to_owned(),
+            }),
+            delegates: Some(delegates),
+        }
+    }
+
+    #[test]
+    fn options_validate_rejects_empty_and_control_delegate_status() {
+        let ok = ExchangeOptions {
+            delegate_status: Some(" running ".to_owned()),
+            ..Default::default()
+        };
+        assert!(ok.validate().is_ok());
+
+        let empty = ExchangeOptions {
+            delegate_status: Some("   ".to_owned()),
+            ..Default::default()
+        };
+        assert!(empty
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("--delegate-status cannot be empty"));
+
+        let ctrl = ExchangeOptions {
+            delegate_status: Some("run\nning".to_owned()),
+            ..Default::default()
+        };
+        assert!(ctrl
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("control characters"));
+    }
+
+    #[test]
+    fn enforce_byte_budget_retains_leading_active_delegates_first() {
+        let delegates = vec![
+            sample_delegate("run-old", "running", "2026-06-01T00:01:00Z"),
+            sample_delegate("queued-1", "queued", "2026-06-01T00:02:00Z"),
+            sample_delegate("done-new", "completed", "2026-06-01T00:09:00Z"),
+            sample_delegate("done-mid", "completed", "2026-06-01T00:08:00Z"),
+            sample_delegate("done-old", "completed", "2026-06-01T00:07:00Z"),
+        ];
+        // Size the budget so envelope + 2 delegates fits, but 3 delegates does not.
+        let mut two = sample_view(delegates.clone(), MAX_MAX_BYTES);
+        two.delegates = Some(delegates[..2].to_vec());
+        two.truncation.delegates_omitted_by_byte_budget = 3;
+        two.truncation.max_bytes_capped = true;
+        finalize_truncation(&mut two);
+        let two_bytes = serde_json::to_vec(&two).unwrap().len();
+
+        let mut three = sample_view(delegates.clone(), MAX_MAX_BYTES);
+        three.delegates = Some(delegates[..3].to_vec());
+        three.truncation.delegates_omitted_by_byte_budget = 2;
+        three.truncation.max_bytes_capped = true;
+        finalize_truncation(&mut three);
+        let three_bytes = serde_json::to_vec(&three).unwrap().len();
+        assert!(two_bytes < three_bytes);
+
+        let budget = two_bytes + 8;
+        assert!(budget < three_bytes);
+
+        let mut view = sample_view(delegates, budget);
+        view.window.max_bytes = MAX_MAX_BYTES;
+        enforce_byte_budget(&mut view, budget, false).unwrap();
+        finalize_truncation(&mut view);
+
+        let kept: Vec<&str> = view
+            .delegates
+            .as_deref()
+            .unwrap()
+            .iter()
+            .map(|d| d.subagent_id.as_str())
+            .collect();
+        assert_eq!(kept, vec!["run-old", "queued-1"]);
+        assert_eq!(view.truncation.delegates_omitted_by_byte_budget, 3);
+        assert!(view.truncation.max_bytes_capped);
+        assert!(serde_json::to_vec(&view).unwrap().len() <= budget);
+    }
 }

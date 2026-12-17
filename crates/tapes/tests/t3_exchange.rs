@@ -852,34 +852,114 @@ fn exchange_delegates_across_provider_spans_resolution_summary_and_wire_compat()
     let delegates = v["delegates"].as_array().unwrap();
     assert_eq!(delegates.len(), 6);
 
-    // Row 0: app_owned on pt-claude -> child-app-codex (multi-provider child, active first).
+    // Ordering: active-first (running), then terminal statuses newest-first.
+    let order: Vec<&str> = delegates
+        .iter()
+        .map(|d| d["subagent_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        order,
+        vec![
+            "sub-4-app-deleted",
+            "sub-6-other",
+            "sub-5-app-missing",
+            "sub-3-native-codex",
+            "sub-2-native-claude",
+            "sub-1-app-codex",
+        ]
+    );
+
+    // Row 0: app_owned running deleted child on pt-agy -> surfaces FIRST even though older than sub-5/sub-6.
     let d0 = &delegates[0];
-    assert_eq!(d0["subagent_id"], "sub-1-app-codex");
+    assert_eq!(d0["subagent_id"], "sub-4-app-deleted");
     assert_eq!(d0["origin"], "app_owned");
     assert_eq!(d0["native_lineage"], false);
-    assert_eq!(d0["driver"], "codex");
-    assert_eq!(d0["provider_instance_id"], "codex");
-    assert_eq!(d0["status"], "completed");
-    assert_eq!(d0["started_at"], "2026-06-01T00:05:05.000Z");
-    assert_eq!(d0["completed_at"], "2026-06-01T00:05:50.000Z");
-    assert_eq!(d0["updated_at"], "2026-06-01T00:05:55.000Z");
-    assert_eq!(d0["completion_delivery_state"], "delivered");
-    assert_eq!(d0["parent_provider_thread_id"], "pt-claude");
-    assert_eq!(d0["child_provider_thread_id"], "pt-child-codex-2");
+    assert_eq!(d0["status"], "running");
+    assert!(d0.get("completed_at").is_none());
+    assert_eq!(d0["parent_provider_thread_id"], "pt-agy");
+    assert_eq!(d0["child_deleted"], true);
+    assert_eq!(d0["child_title"], "Deleted Antigravity Worker");
+    assert_eq!(d0["child_native_sessions"][0]["harness"], "antigravity");
+    assert_eq!(d0["child_native_sessions"][0]["native_id"], "agy-del-1");
+
+    // Row 1: newest terminal row, custom origin -> native_lineage=false, Pi native_id normalized from filename.
+    let d1 = &delegates[1];
+    assert_eq!(d1["subagent_id"], "sub-6-other");
+    assert_eq!(d1["origin"], "future_custom");
+    assert_eq!(d1["native_lineage"], false);
+    assert_eq!(d1["child_native_sessions"][0]["harness"], "pi");
+    assert_eq!(d1["child_native_sessions"][0]["native_id"], "pi-child-1");
+
+    // Row 2: missing/pruned child row -> graceful fallback with child_link/child_title/child_native_sessions absent.
+    let d2 = &delegates[2];
+    assert_eq!(d2["subagent_id"], "sub-5-app-missing");
+    assert_eq!(d2["child_thread_id"], "child-missing");
+    assert_eq!(d2["origin"], "app_owned");
+    assert_eq!(d2["native_lineage"], false);
+    assert_eq!(d2["driver"], "acpRegistry");
+    assert_eq!(d2["provider_instance_id"], "agentDelegate");
+    assert_eq!(d2["completion_delivery_state"], "acknowledged");
+    assert_eq!(d2["parent_provider_thread_id"], "pt-agy");
+    assert!(d2.get("child_link").is_none());
+    assert!(d2.get("child_title").is_none());
+    assert!(d2.get("child_deleted").is_none());
+    assert!(d2.get("child_native_sessions").is_none());
+
+    // Row 3: provider_native Codex child on pt-codex -> native_lineage=true + child_native_sessions.
+    let d3 = &delegates[3];
+    assert_eq!(d3["subagent_id"], "sub-3-native-codex");
+    assert_eq!(d3["origin"], "provider_native");
+    assert_eq!(d3["native_lineage"], true);
+    assert_eq!(d3["status"], "failed");
+    assert_eq!(d3["parent_provider_thread_id"], "pt-codex");
+    assert_eq!(d3["child_native_sessions"][0]["harness"], "codex");
     assert_eq!(
-        d0["child_link"],
+        d3["child_native_sessions"][0]["native_id"],
+        "native-codex-sub-1"
+    );
+
+    // Row 4: provider_native Claude child -> native_lineage=true, no standalone provider_threads.
+    let d4 = &delegates[4];
+    assert_eq!(d4["subagent_id"], "sub-2-native-claude");
+    assert_eq!(d4["origin"], "provider_native");
+    assert_eq!(d4["native_lineage"], true);
+    assert_eq!(d4["parent_provider_thread_id"], "pt-claude");
+    assert!(d4.get("completion_delivery_state").is_none());
+    assert_eq!(
+        d4["child_link"],
+        format!("t3-thread://v2/{ENV}/child-native-claude")
+    );
+    assert_eq!(d4["child_title"], "Claude Native Subagent");
+    assert!(d4.get("child_native_sessions").is_none());
+
+    // Row 5: oldest completed app_owned on pt-claude -> child-app-codex (multi-provider child, active first).
+    let d5 = &delegates[5];
+    assert_eq!(d5["subagent_id"], "sub-1-app-codex");
+    assert_eq!(d5["origin"], "app_owned");
+    assert_eq!(d5["native_lineage"], false);
+    assert_eq!(d5["driver"], "codex");
+    assert_eq!(d5["provider_instance_id"], "codex");
+    assert_eq!(d5["status"], "completed");
+    assert_eq!(d5["started_at"], "2026-06-01T00:05:05.000Z");
+    assert_eq!(d5["completed_at"], "2026-06-01T00:05:50.000Z");
+    assert_eq!(d5["updated_at"], "2026-06-01T00:05:55.000Z");
+    assert_eq!(d5["completion_delivery_state"], "delivered");
+    assert_eq!(d5["parent_provider_thread_id"], "pt-claude");
+    assert_eq!(d5["child_provider_thread_id"], "pt-child-codex-2");
+    assert_eq!(
+        d5["child_link"],
         format!("t3-thread://v2/{ENV}/child-app-codex")
     );
-    assert_eq!(d0["child_title"], "App-owned Codex Worker");
-    assert!(d0.get("child_deleted").is_none());
-    let d0_sessions = d0["child_native_sessions"].as_array().unwrap();
-    assert_eq!(d0_sessions.len(), 2);
-    assert_eq!(d0_sessions[0]["active"], true);
-    assert_eq!(d0_sessions[0]["harness"], "codex");
-    assert_eq!(d0_sessions[0]["native_id"], "child-codex-active");
-    assert_eq!(d0_sessions[1]["active"], false);
-    assert_eq!(d0_sessions[1]["harness"], "claude");
-    assert_eq!(d0_sessions[1]["native_id"], "child-claude-old");
+    assert_eq!(d5["child_title"], "App-owned Codex Worker");
+    assert!(d5.get("child_deleted").is_none());
+    let d5_sessions = d5["child_native_sessions"].as_array().unwrap();
+    assert_eq!(d5_sessions.len(), 2);
+    assert_eq!(d5_sessions[0]["active"], true);
+    assert_eq!(d5_sessions[0]["harness"], "codex");
+    assert_eq!(d5_sessions[0]["native_id"], "child-codex-active");
+    assert_eq!(d5_sessions[1]["active"], false);
+    assert_eq!(d5_sessions[1]["harness"], "claude");
+    assert_eq!(d5_sessions[1]["native_id"], "child-claude-old");
 
     // Verify child resolution agrees with T3Store::resolve on resolved child.
     let store = f.t3_store();
@@ -892,69 +972,6 @@ fn exchange_delegates_across_provider_spans_resolution_summary_and_wire_compat()
         }
         other => panic!("expected Resolution::Native, got {other:?}"),
     }
-
-    // Row 1: provider_native Claude child -> native_lineage=true, no standalone provider_threads.
-    let d1 = &delegates[1];
-    assert_eq!(d1["subagent_id"], "sub-2-native-claude");
-    assert_eq!(d1["origin"], "provider_native");
-    assert_eq!(d1["native_lineage"], true);
-    assert_eq!(d1["parent_provider_thread_id"], "pt-claude");
-    assert!(d1.get("completion_delivery_state").is_none());
-    assert_eq!(
-        d1["child_link"],
-        format!("t3-thread://v2/{ENV}/child-native-claude")
-    );
-    assert_eq!(d1["child_title"], "Claude Native Subagent");
-    assert!(d1.get("child_native_sessions").is_none());
-
-    // Row 2: provider_native Codex child on pt-codex -> native_lineage=true + child_native_sessions.
-    let d2 = &delegates[2];
-    assert_eq!(d2["subagent_id"], "sub-3-native-codex");
-    assert_eq!(d2["origin"], "provider_native");
-    assert_eq!(d2["native_lineage"], true);
-    assert_eq!(d2["status"], "failed");
-    assert_eq!(d2["parent_provider_thread_id"], "pt-codex");
-    assert_eq!(d2["child_native_sessions"][0]["harness"], "codex");
-    assert_eq!(
-        d2["child_native_sessions"][0]["native_id"],
-        "native-codex-sub-1"
-    );
-
-    // Row 3: app_owned deleted child on pt-agy -> child_deleted=true, completed_at omitted.
-    let d3 = &delegates[3];
-    assert_eq!(d3["subagent_id"], "sub-4-app-deleted");
-    assert_eq!(d3["origin"], "app_owned");
-    assert_eq!(d3["native_lineage"], false);
-    assert_eq!(d3["status"], "running");
-    assert!(d3.get("completed_at").is_none());
-    assert_eq!(d3["parent_provider_thread_id"], "pt-agy");
-    assert_eq!(d3["child_deleted"], true);
-    assert_eq!(d3["child_title"], "Deleted Antigravity Worker");
-    assert_eq!(d3["child_native_sessions"][0]["harness"], "antigravity");
-    assert_eq!(d3["child_native_sessions"][0]["native_id"], "agy-del-1");
-
-    // Row 4: missing/pruned child row -> graceful fallback with child_link/child_title/child_native_sessions absent.
-    let d4 = &delegates[4];
-    assert_eq!(d4["subagent_id"], "sub-5-app-missing");
-    assert_eq!(d4["child_thread_id"], "child-missing");
-    assert_eq!(d4["origin"], "app_owned");
-    assert_eq!(d4["native_lineage"], false);
-    assert_eq!(d4["driver"], "acpRegistry");
-    assert_eq!(d4["provider_instance_id"], "agentDelegate");
-    assert_eq!(d4["completion_delivery_state"], "acknowledged");
-    assert_eq!(d4["parent_provider_thread_id"], "pt-agy");
-    assert!(d4.get("child_link").is_none());
-    assert!(d4.get("child_title").is_none());
-    assert!(d4.get("child_deleted").is_none());
-    assert!(d4.get("child_native_sessions").is_none());
-
-    // Row 5: custom origin -> native_lineage=false, Pi native_id normalized from filename.
-    let d5 = &delegates[5];
-    assert_eq!(d5["subagent_id"], "sub-6-other");
-    assert_eq!(d5["origin"], "future_custom");
-    assert_eq!(d5["native_lineage"], false);
-    assert_eq!(d5["child_native_sessions"][0]["harness"], "pi");
-    assert_eq!(d5["child_native_sessions"][0]["native_id"], "pi-child-1");
 
     // 3. Nested child safety: querying child-app-codex MUST return 0 delegates
     //    (must NOT self-match via subagents.provider_thread_id == pt-child-codex-2!).
@@ -1015,8 +1032,15 @@ fn exchange_delegates_across_provider_spans_resolution_summary_and_wire_compat()
         human.contains("[native=codex:child-codex-active +1]"),
         "{human}"
     );
+    let running_pos = human.find("  running  ").unwrap();
+    let custom_pos = human.find("child-custom-origin").unwrap();
+    let oldest_pos = human.find("child-app-codex").unwrap();
+    assert!(
+        running_pos < custom_pos && custom_pos < oldest_pos,
+        "expected running delegate at top, then newest-first terminal delegates:\n{human}"
+    );
 
-    // 6. Tight --max-bytes drops older delegates while preserving full delegates_summary counts.
+    // 6. Tight --max-bytes retains active (running) delegates first while preserving full delegates_summary counts.
     let tight_out = f.run(&[
         "exchange",
         "thread-rich",
@@ -1024,7 +1048,7 @@ fn exchange_delegates_across_provider_spans_resolution_summary_and_wire_compat()
         "--prompts",
         "1",
         "--max-bytes",
-        "3200",
+        "4800",
         "--json",
     ]);
     assert!(
@@ -1033,25 +1057,224 @@ fn exchange_delegates_across_provider_spans_resolution_summary_and_wire_compat()
         String::from_utf8_lossy(&tight_out.stderr)
     );
     assert!(
-        tight_out.stdout.len() <= 3200 + 1,
-        "tight JSON output {} exceeded 3200 bytes",
+        tight_out.stdout.len() <= 4800 + 1,
+        "tight JSON output {} exceeded 4800 bytes",
         tight_out.stdout.len()
     );
     let tight: Value = serde_json::from_slice(&tight_out.stdout).unwrap();
     assert_eq!(tight["delegates_summary"]["total"], 6);
     assert_eq!(tight["delegates_summary"]["app_owned"], 3);
     assert_eq!(tight["delegates_summary"]["provider_native"], 2);
-    let kept = tight["delegates"].as_array().unwrap().len();
+    let tight_delegates = tight["delegates"].as_array().unwrap();
+    let kept = tight_delegates.len();
     assert!(
-        kept < 6,
-        "expected tight --max-bytes to drop older delegates, kept {kept}"
+        kept > 0 && kept < 6,
+        "expected tight --max-bytes to drop lower-priority delegates while keeping active ones, kept {kept}"
     );
+    assert_eq!(tight_delegates[0]["subagent_id"], "sub-4-app-deleted");
+    assert_eq!(tight_delegates[0]["status"], "running");
     assert_eq!(
         tight["truncation"]["delegates_omitted_by_byte_budget"],
         6 - kept
     );
     assert_eq!(tight["truncation"]["max_bytes_capped"], true);
     assert_eq!(tight["truncated"], true);
+}
+
+#[test]
+fn exchange_delegates_prioritize_old_active_under_tight_budget_and_support_status_filter() {
+    let Some(f) = Fixture::new(&rich_thread_sql()) else {
+        return;
+    };
+    f.exec_sql(r#"
+INSERT INTO orchestration_v2_projection_runs VALUES
+  ('run-agy-1', 'thread-rich', 1, 'antigravity', 'pt-agy', 'running', '2026-06-01T00:01:00.000Z', NULL, '{}', 'antigravity');
+
+INSERT INTO orchestration_v2_projection_threads VALUES
+  ('child-run-old', 'proj-1', 'Oldest Running Worker', 'codex', 'full-access', 'default', NULL, '2026-06-01T00:01:00.000Z', '2026-06-01T00:01:00.000Z', NULL, NULL, '{}'),
+  ('child-run-new', 'proj-1', 'Newer Running Worker', 'codex', 'full-access', 'default', NULL, '2026-06-01T00:02:00.000Z', '2026-06-01T00:02:00.000Z', NULL, NULL, '{}'),
+  ('child-queued', 'proj-1', 'Queued Worker', 'codex', 'full-access', 'default', NULL, '2026-06-01T00:01:30.000Z', '2026-06-01T00:01:30.000Z', NULL, NULL, '{}'),
+  ('child-pending', 'proj-1', 'Pending Worker', 'codex', 'full-access', 'default', NULL, '2026-06-01T00:01:45.000Z', '2026-06-01T00:01:45.000Z', NULL, NULL, '{}');
+
+INSERT INTO orchestration_v2_projection_subagents VALUES
+  ('sub-run-old', 'thread-rich', 'run-agy-1', 'n1', 'codex', NULL, 'child-run-old', 'app_owned', 'running', '2026-06-01T00:01:00.000Z', NULL, '2026-06-01T00:01:05.000Z', '{}', 'codex', 'codex', NULL),
+  ('sub-queued', 'thread-rich', 'run-agy-1', 'n1', 'codex', NULL, 'child-queued', 'app_owned', 'queued', '2026-06-01T00:01:30.000Z', NULL, '2026-06-01T00:01:30.000Z', '{}', 'codex', 'codex', NULL),
+  ('sub-pending', 'thread-rich', 'run-agy-1', 'n1', 'codex', NULL, 'child-pending', 'app_owned', 'pending', '2026-06-01T00:01:45.000Z', NULL, '2026-06-01T00:01:45.000Z', '{}', 'codex', 'codex', NULL),
+  ('sub-run-new', 'thread-rich', 'run-agy-1', 'n1', 'codex', NULL, 'child-run-new', 'app_owned', 'running', '2026-06-01T00:02:00.000Z', NULL, '2026-06-01T00:02:05.000Z', '{}', 'codex', 'codex', NULL),
+  ('sub-done-01', 'thread-rich', 'run-agy-1', 'n1', 'codex', NULL, 'child-done-01', 'app_owned', 'completed', '2026-06-01T00:10:01.000Z', '2026-06-01T00:10:02.000Z', '2026-06-01T00:10:02.000Z', '{}', 'codex', 'codex', 'delivered'),
+  ('sub-done-02', 'thread-rich', 'run-agy-1', 'n1', 'codex', NULL, 'child-done-02', 'app_owned', 'completed', '2026-06-01T00:10:03.000Z', '2026-06-01T00:10:04.000Z', '2026-06-01T00:10:04.000Z', '{}', 'codex', 'codex', 'delivered'),
+  ('sub-done-03', 'thread-rich', 'run-agy-1', 'n1', 'codex', NULL, 'child-done-03', 'app_owned', 'failed', '2026-06-01T00:10:05.000Z', '2026-06-01T00:10:06.000Z', '2026-06-01T00:10:06.000Z', '{}', 'codex', 'codex', 'delivered'),
+  ('sub-done-04', 'thread-rich', 'run-agy-1', 'n1', 'codex', NULL, 'child-done-04', 'app_owned', 'idle', '2026-06-01T00:10:07.000Z', '2026-06-01T00:10:08.000Z', '2026-06-01T00:10:08.000Z', '{}', 'codex', 'codex', 'delivered'),
+  ('sub-done-05', 'thread-rich', 'run-agy-1', 'n1', 'codex', NULL, 'child-done-05', 'app_owned', 'completed', '2026-06-01T00:10:09.000Z', '2026-06-01T00:10:10.000Z', '2026-06-01T00:10:10.000Z', '{}', 'codex', 'codex', 'delivered'),
+  ('sub-done-06', 'thread-rich', 'run-agy-1', 'n1', 'codex', NULL, 'child-done-06', 'app_owned', 'completed', '2026-06-01T00:10:11.000Z', '2026-06-01T00:10:12.000Z', '2026-06-01T00:10:12.000Z', '{}', 'codex', 'codex', 'delivered');
+"#);
+
+    // 1. Full JSON ordering: running (newest-first), then queued/pending (newest-first), then terminal (newest-first).
+    let full = f.ok_json(&[
+        "exchange",
+        "thread-rich",
+        "--delegates",
+        "--prompts",
+        "0",
+        "--json",
+    ]);
+    let ids: Vec<&str> = full["delegates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["subagent_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        ids,
+        vec![
+            "sub-run-new",
+            "sub-run-old",
+            "sub-pending",
+            "sub-queued",
+            "sub-done-06",
+            "sub-done-05",
+            "sub-done-04",
+            "sub-done-03",
+            "sub-done-02",
+            "sub-done-01",
+        ]
+    );
+
+    // 2. Tight --max-bytes keeps the old running delegates ahead of all 6 newer completed/failed/idle rows.
+    let tight = f.ok_json(&[
+        "exchange",
+        "thread-rich",
+        "--delegates",
+        "--prompts",
+        "0",
+        "--max-bytes",
+        "4400",
+        "--json",
+    ]);
+    let tight_ids: Vec<&str> = tight["delegates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["subagent_id"].as_str().unwrap())
+        .collect();
+    assert!(
+        tight_ids.len() >= 2 && tight_ids.len() < 10,
+        "expected tight budget to keep a strict prefix including running delegates, got {tight_ids:?}"
+    );
+    assert_eq!(tight_ids[0], "sub-run-new");
+    assert_eq!(tight_ids[1], "sub-run-old");
+    assert_eq!(
+        tight["truncation"]["delegates_omitted_by_byte_budget"],
+        10 - tight_ids.len()
+    );
+
+    // Human output under tight budget shows active-first note and places running rows at the top.
+    let tight_human = f.ok_text(&[
+        "exchange",
+        "thread-rich",
+        "--delegates",
+        "--prompts",
+        "0",
+        "--max-bytes",
+        "4400",
+    ]);
+    assert!(
+        tight_human.contains("(active first, newest first):"),
+        "{tight_human}"
+    );
+    let pos_run_new = tight_human.find("Newer Running Worker").unwrap();
+    let pos_run_old = tight_human.find("Oldest Running Worker").unwrap();
+    assert!(
+        pos_run_new < pos_run_old,
+        "expected newer running delegate before older running delegate:\n{tight_human}"
+    );
+
+    // 3. --delegate-status running implies --delegates, returns only running rows, preserves full summary,
+    //    and does not falsely report delegates_omitted_by_byte_budget.
+    let only_running = f.ok_json(&[
+        "exchange",
+        "thread-rich",
+        "--prompts",
+        "0",
+        "--delegate-status",
+        "running",
+        "--json",
+    ]);
+    assert_eq!(only_running["window"]["delegate_status"], "running");
+    assert_eq!(only_running["delegates_summary"]["total"], 10);
+    assert_eq!(only_running["delegates_summary"]["by_status"]["running"], 2);
+    assert_eq!(
+        only_running["delegates_summary"]["by_status"]["completed"],
+        4
+    );
+    let run_ids: Vec<&str> = only_running["delegates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["subagent_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(run_ids, vec!["sub-run-new", "sub-run-old"]);
+    assert!(only_running["truncation"]
+        .get("delegates_omitted_by_byte_budget")
+        .is_none());
+
+    let running_human = f.ok_text(&[
+        "exchange",
+        "thread-rich",
+        "--prompts",
+        "0",
+        "--delegate-status",
+        "running",
+    ]);
+    assert!(
+        running_human.contains("filter: status=running (2 matching of 10 total, newest first):"),
+        "{running_human}"
+    );
+    assert!(
+        running_human.contains("Newer Running Worker"),
+        "{running_human}"
+    );
+    assert!(
+        running_human.contains("Oldest Running Worker"),
+        "{running_human}"
+    );
+    assert!(!running_human.contains("child-done-06"), "{running_human}");
+
+    // 4. --delegate-status with zero matching rows keeps thread-wide summary and reports empty filter cleanly.
+    let none = f.ok_json(&[
+        "exchange",
+        "thread-rich",
+        "--delegates",
+        "--prompts",
+        "0",
+        "--delegate-status",
+        "cancelled",
+        "--json",
+    ]);
+    assert_eq!(none["window"]["delegate_status"], "cancelled");
+    assert_eq!(none["delegates_summary"]["total"], 10);
+    assert!(none["delegates"].as_array().unwrap().is_empty());
+    let none_human = f.ok_text(&[
+        "exchange",
+        "thread-rich",
+        "--prompts",
+        "0",
+        "--delegate-status",
+        "cancelled",
+    ]);
+    assert!(
+        none_human.contains("(no host delegates with status `cancelled` recorded for this thread)"),
+        "{none_human}"
+    );
+
+    // 5. Empty --delegate-status is refused with exit code 2 (misuse).
+    let bad = f.run(&["exchange", "thread-rich", "--delegate-status", "   "]);
+    assert_eq!(bad.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&bad.stderr).contains("--delegate-status cannot be empty"),
+        "{}",
+        String::from_utf8_lossy(&bad.stderr)
+    );
 }
 
 #[test]

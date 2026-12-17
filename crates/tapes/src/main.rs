@@ -1647,9 +1647,14 @@ enum Command {
     /// Pass `--delegates` to include host-projected delegates from
     /// `orchestration_v2_projection_subagents` across all provider spans of
     /// the thread (`delegates_summary` + `delegates`, still `basis:
-    /// "t3-projection"`). `provider_native` rows carry `native_lineage: true`;
-    /// `app_owned` rows carry `native_lineage: false`. This host section never
-    /// alters `tapes lineage` (`tapes-lineage/5`), which remains strictly
+    /// "t3-projection"`). Active delegates (`running`, then `queued`/`pending`)
+    /// are ordered ahead of terminal statuses, newest-first within each group,
+    /// and retained first under `--max-bytes`. Pass `--delegate-status STATUS`
+    /// (which implies `--delegates`) to return only delegates with that status
+    /// while keeping thread-wide counts in `delegates_summary`.
+    /// `provider_native` rows carry `native_lineage: true`; `app_owned` rows
+    /// carry `native_lineage: false`. This host section never alters
+    /// `tapes lineage` (`tapes-lineage/5`), which remains strictly
     /// native-evidence-only.
     Exchange {
         /// T3 Code thread link (`http(s)://<origin>/<env>/<thread>`,
@@ -1676,16 +1681,25 @@ enum Command {
         #[arg(long, default_value_t = agent_tapes_core::t3_exchange::DEFAULT_TURN_CHARS, value_name = "N")]
         turn_chars: usize,
         /// Maximum response byte budget [default: 64KiB, range: 1KiB..8MiB].
-        /// Excess text is capped and older pairs or delegates dropped with
-        /// explicit truncation markers.
+        /// Excess text is capped and older pairs or lower-priority delegates
+        /// dropped with explicit truncation markers (active delegates are
+        /// retained first).
         #[arg(long, default_value_t = ByteSize::new(agent_tapes_core::t3_exchange::DEFAULT_MAX_BYTES as u64), value_name = "BYTES")]
         max_bytes: ByteSize,
         /// Include T3 host-projected delegates (`orchestration_v2_projection_subagents`)
-        /// across all provider spans of the thread (`basis: "t3-projection"`).
-        /// Refuses cleanly by name if the subagents table or required columns
-        /// are absent. Never affects `tapes lineage`.
+        /// across all provider spans of the thread (`basis: "t3-projection"`),
+        /// ordered active-first (`running`, then `queued`/`pending`, then
+        /// terminal statuses), newest-first within each group. Refuses cleanly
+        /// by name if the subagents table or required columns are absent.
+        /// Never affects `tapes lineage`.
         #[arg(long)]
         delegates: bool,
+        /// Filter host-projected delegates to one status (for example
+        /// `running`, `completed`, `failed`, or `idle`). Implies `--delegates`;
+        /// `delegates_summary` still carries thread-wide counts across all
+        /// statuses.
+        #[arg(long, value_name = "STATUS")]
+        delegate_status: Option<String>,
         /// Render the host view as `tapes-exchange/1` JSON.
         #[arg(long)]
         json: bool,
@@ -3951,6 +3965,7 @@ fn dispatch(cli: Cli) -> Result<()> {
             turn_chars,
             max_bytes,
             delegates,
+            delegate_status,
             json,
         } => {
             let options = agent_tapes_core::t3_exchange::ExchangeOptions {
@@ -3961,6 +3976,7 @@ fn dispatch(cli: Cli) -> Result<()> {
                 max_bytes: usize::try_from(max_bytes.get())
                     .map_err(|_| misuse("--max-bytes exceeds platform limit"))?,
                 delegates,
+                delegate_status,
             };
             options.validate().map_err(|e| misuse(format!("{e:#}")))?;
             let (store, thread_id) = t3_reference::resolve_exchange_target(&thread)?;
@@ -10610,7 +10626,12 @@ fn render_exchange_human(
     }
 
     if let Some(summary) = &view.delegates_summary {
-        render_exchange_delegates(&mut out, summary, view.delegates.as_deref());
+        render_exchange_delegates(
+            &mut out,
+            summary,
+            view.delegates.as_deref(),
+            view.window.delegate_status.as_deref(),
+        );
     }
 
     if view.truncated {
@@ -10642,7 +10663,7 @@ fn render_exchange_human(
         }
         if t.delegates_omitted_by_limit > 0 {
             parts.push(format!(
-                "{} older delegate(s) omitted by row limit",
+                "{} delegate(s) omitted by row limit",
                 t.delegates_omitted_by_limit
             ));
         }
@@ -10710,6 +10731,7 @@ fn render_exchange_delegates(
     out: &mut String,
     summary: &agent_tapes_core::t3_exchange::DelegateSummary,
     delegates: Option<&[agent_tapes_core::t3_exchange::ExchangeDelegate]>,
+    status_filter: Option<&str>,
 ) {
     use std::fmt::Write as _;
 
@@ -10743,25 +10765,63 @@ fn render_exchange_delegates(
     let Some(rows) = delegates else {
         return;
     };
+    let matching_total = match status_filter {
+        Some(status) => summary.by_status.get(status).copied().unwrap_or(0),
+        None => summary.total,
+    };
     if rows.is_empty() {
-        if summary.total == 0 {
-            let _ = writeln!(out, "  (no host delegates recorded for this thread)");
-        } else {
-            let _ = writeln!(
-                out,
-                "  (0 of {} delegate rows shown within byte budget)",
-                summary.total
-            );
+        match status_filter {
+            Some(status) if matching_total == 0 => {
+                let _ = writeln!(
+                    out,
+                    "  (no host delegates with status `{status}` recorded for this thread)"
+                );
+            }
+            Some(status) => {
+                let _ = writeln!(
+                    out,
+                    "  (0 of {matching_total} `{status}` delegate rows shown within byte budget)"
+                );
+            }
+            None if summary.total == 0 => {
+                let _ = writeln!(out, "  (no host delegates recorded for this thread)");
+            }
+            None => {
+                let _ = writeln!(
+                    out,
+                    "  (0 of {} delegate rows shown within byte budget)",
+                    summary.total
+                );
+            }
         }
         return;
     }
-    if rows.len() < summary.total {
-        let _ = writeln!(
-            out,
-            "  showing newest {} of {} delegate(s):",
-            rows.len(),
-            summary.total
-        );
+    match status_filter {
+        Some(status) if rows.len() < matching_total => {
+            let _ = writeln!(
+                out,
+                "  filter: status={status} — showing newest {} of {matching_total} matching delegate(s) (of {} total):",
+                rows.len(),
+                summary.total
+            );
+        }
+        Some(status) => {
+            let _ = writeln!(
+                out,
+                "  filter: status={status} ({} matching of {} total, newest first):",
+                rows.len(),
+                summary.total
+            );
+        }
+        None if rows.len() < summary.total => {
+            let _ = writeln!(
+                out,
+                "  showing {} of {} delegate(s) (active first, newest first):",
+                rows.len(),
+                summary.total
+            );
+        }
+        None => {}
     }
     for d in rows {
         let ts = d.started_at.as_deref().unwrap_or(&d.updated_at);

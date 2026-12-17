@@ -38,7 +38,7 @@ T3 CODE THREADS
 
 T3 HOST EXCHANGE VIEW
   tapes exchange <t3-link|thread-id> [--prompts N] [--from ID|TS] [--to ID|TS]
-  tapes exchange <t3-link|thread-id> --delegates --max-bytes BYTES --json
+  tapes exchange <t3-link|thread-id> --delegates [--delegate-status STATUS] [--max-bytes BYTES] --json
   tapes exchange <t3-link|thread-id> --turn-chars N --max-bytes BYTES --json
 
   Reads T3 Code's local `statev2.sqlite` strictly read-only through
@@ -86,18 +86,25 @@ T3 HOST EXCHANGE VIEW
   with `tapes exchange <thread> --from <message-id> --prompts 1`. Missing or
   unreadable handoff data leaves the ordinary exchange available.
 
-  Host delegates (`--delegates`): reads `orchestration_v2_projection_subagents`
-  across all provider spans of the T3 thread (probing its required columns up
-  front and refusing by name when missing) and emits additive `delegates_summary`
-  (counts by `status`, `app_owned`, `provider_native`, `other_origin`, and a
-  fixed `drill_down_command`) plus `delegates` (timestamps `started_at`,
+  Host delegates (`--delegates`, `--delegate-status STATUS`): reads
+  `orchestration_v2_projection_subagents` across all provider spans of the T3
+  thread (probing its required columns up front and refusing by name when
+  missing) and emits additive `delegates_summary` (counts by `status`,
+  `app_owned`, `provider_native`, `other_origin`, and a fixed
+  `drill_down_command`) plus `delegates` (timestamps `started_at`,
   `completed_at`, `updated_at`, `completion_delivery_state`, parent and child
   provider thread IDs, resolved `child_link`/`child_title`/`child_native_sessions`,
-  and `native_lineage: true` iff `origin == "provider_native"`). When `--max-bytes`
-  is tight, older delegate rows are dropped while `delegates_summary` retains
-  thread-wide totals and `truncation.delegates_omitted_by_byte_budget` records
-  the cut. These rows are mutable host state (`basis: "t3-projection"`), NOT
-  native stop-evidence: `tapes lineage` (`tapes-lineage/5`) never reads them.
+  and `native_lineage: true` iff `origin == "provider_native"`). Delegate rows
+  are ordered active-first (`running`, then `queued`/`pending`, then terminal
+  statuses), newest-first within each group, in both JSON and human output.
+  `--delegate-status STATUS` implies `--delegates` and filters `delegates` to
+  that status while `delegates_summary` retains thread-wide totals across all
+  statuses. When `--max-bytes` is tight, active and newer delegates are
+  retained first while lower-priority rows are dropped, `delegates_summary`
+  retains thread-wide totals, and `truncation.delegates_omitted_by_byte_budget`
+  records the cut. These rows are mutable host state (`basis: "t3-projection"`),
+  NOT native stop-evidence: `tapes lineage` (`tapes-lineage/5`) never reads
+  them.
 
 
 ANTIGRAVITY ACP AND CLI
