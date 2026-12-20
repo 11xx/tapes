@@ -10,9 +10,9 @@ command's full contract.
 PICK UP A SESSION'S WORK
   tapes brief <id|--latest>      short and cold: where it stopped, its directory
                                  and commit, calls with no result, the last turns
-  agent-delegate pickup --latest --here --harness <h> --backend <scout backend>
-                                 long, or with relatives, executors or delegated
-                                 runs: scouts read it and their facts are verified
+  tapes workset <id> --bundle DIR
+                                 long, or with relatives: freeze into bounded
+                                 lanes and verify citations with tapes locate
   tapes export <id|--latest> --bundle DIR
                                  three files for a fresh session: .context.md
                                  whole, .json with jq, .trace.md only to search

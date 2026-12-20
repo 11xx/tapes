@@ -8105,20 +8105,20 @@ fn the_guide_names_session_pickup_in_its_first_screen() {
     let guide = tapes().output().unwrap();
     let text = String::from_utf8_lossy(&guide.stdout);
     let head: String = text.lines().take(40).collect::<Vec<_>>().join("\n");
-    assert!(head.contains("agent-delegate"), "{head}");
-    assert!(head.contains("pickup"), "{head}");
     assert!(head.contains("tapes brief"), "{head}");
+    assert!(head.contains("tapes workset"), "{head}");
 }
 
 /// A continuation of a long session, or one with relatives, is pointed at
-/// agent-delegate pickup from the section that teaches continuing a session.
+/// tapes workset and tapes locate from the section that teaches continuing a
+/// session.
 #[test]
 fn the_continuation_section_points_long_sessions_at_pickup() {
     let guide = tapes().args(["guide", "continue"]).output().unwrap();
     assert!(guide.status.success());
     let section = String::from_utf8_lossy(&guide.stdout);
-    assert!(section.contains("agent-delegate pickup"), "{section}");
     assert!(section.contains("tapes workset"), "{section}");
+    assert!(section.contains("tapes locate"), "{section}");
 }
 
 /// The lines of the topic index that route to a topic, as its names.
