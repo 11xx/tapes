@@ -47,7 +47,7 @@ use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use serde::Serialize;
 
 use agent_tapes_core::backend::Backend;
-use agent_tapes_core::byte_size::ByteSize;
+use agent_tapes_core::byte_size::{ByteBound, ByteSize};
 use agent_tapes_core::input::{
     InputBackend, InputFormat, InputOptions, DEFAULT_DECODED_BYTES, DEFAULT_OUTPUT_BYTES,
     DEFAULT_RECORD_BYTES, DEFAULT_RESIDENT_BYTES, DEFAULT_SCAN_BYTES,
@@ -539,23 +539,23 @@ struct InputArgs {
     /// Record the caller's scope label as declared source metadata.
     #[arg(long, value_name = "SCOPE")]
     source_scope: Option<String>,
-    /// Maximum compressed or source bytes inspected across supplied inputs.
-    #[arg(long, default_value_t = ByteSize::new(DEFAULT_SCAN_BYTES), value_name = "BYTES")]
-    scan_bytes: ByteSize,
-    /// Maximum uncompressed bytes inspected across supplied inputs.
-    #[arg(long, default_value_t = ByteSize::new(DEFAULT_DECODED_BYTES), value_name = "BYTES")]
-    decoded_bytes: ByteSize,
-    /// Maximum one record or archive member decoded into memory.
-    #[arg(long, default_value_t = ByteSize::new(DEFAULT_RECORD_BYTES), value_name = "BYTES")]
-    record_bytes: ByteSize,
-    /// Maximum serialized transcript response retained for a supplied input.
-    #[arg(long, default_value_t = ByteSize::new(DEFAULT_OUTPUT_BYTES), value_name = "BYTES")]
-    output_bytes: ByteSize,
-    /// Maximum aggregate bytes reserved for normalized supplied-input data.
+    /// Maximum compressed or source bytes inspected across supplied inputs (`unlimited` disables).
+    #[arg(long, default_value_t = ByteBound::limited(DEFAULT_SCAN_BYTES), value_name = "BYTES|unlimited")]
+    scan_bytes: ByteBound,
+    /// Maximum uncompressed bytes inspected across supplied inputs (`unlimited` disables).
+    #[arg(long, default_value_t = ByteBound::limited(DEFAULT_DECODED_BYTES), value_name = "BYTES|unlimited")]
+    decoded_bytes: ByteBound,
+    /// Maximum one record or archive member decoded into memory (`unlimited` disables).
+    #[arg(long, default_value_t = ByteBound::limited(DEFAULT_RECORD_BYTES), value_name = "BYTES|unlimited")]
+    record_bytes: ByteBound,
+    /// Maximum serialized transcript response retained for a supplied input (`unlimited` disables).
+    #[arg(long, default_value_t = ByteBound::limited(DEFAULT_OUTPUT_BYTES), value_name = "BYTES|unlimited")]
+    output_bytes: ByteBound,
+    /// Maximum aggregate bytes reserved for normalized supplied-input data (`unlimited` disables).
     /// This is independent of result limits and prevents a collection read
     /// from retaining an unbounded set of normalized records.
-    #[arg(long, default_value_t = ByteSize::new(DEFAULT_RESIDENT_BYTES), value_name = "BYTES")]
-    resident_bytes: ByteSize,
+    #[arg(long, default_value_t = ByteBound::limited(DEFAULT_RESIDENT_BYTES), value_name = "BYTES|unlimited")]
+    resident_bytes: ByteBound,
     /// Select one opaque occurrence coordinate from a supplied collection.
     #[arg(long, value_name = "COORDINATE")]
     occurrence: Option<String>,
@@ -3029,6 +3029,37 @@ enum Command {
         #[command(subcommand)]
         command: prices::PricesCommand,
     },
+    /// Stream raw objects, conversations, messages, and assets under `tapes-intake/1`.
+    ///
+    /// Use `--describe` to inspect supported intake contracts and projection profiles
+    /// without opening any input. Pass `--input PATH` to emit a single-pass stream of
+    /// JSON lines interleaved with exact length-prefixed raw byte frames.
+    Intake {
+        /// Print supported intake contracts and projection profiles as JSON and exit.
+        #[arg(long, conflicts_with = "input")]
+        describe: bool,
+        /// One or more files, directories, or ZIP archives to stream.
+        #[arg(long = "input", value_name = "PATH")]
+        input: Vec<PathBuf>,
+        /// Detect the supplied format structurally, or require one format explicitly.
+        #[arg(long, value_enum, default_value_t = InputFormatArg::Auto)]
+        input_format: InputFormatArg,
+        /// Intake wire contract to emit (currently `tapes-intake/1`).
+        #[arg(long, default_value = agent_tapes_core::intake::wire::INTAKE_CONTRACT_V1, value_name = "CONTRACT")]
+        contract: String,
+        /// Optional caller-declared scope recorded in the `open` header.
+        #[arg(long, value_name = "SCOPE")]
+        source_scope: Option<String>,
+        /// Optional safeguard bound per single record (`unlimited` by default).
+        #[arg(long, default_value_t = ByteBound::Unlimited, value_name = "BYTES|unlimited")]
+        max_record_bytes: ByteBound,
+        /// Optional safeguard bound on total source bytes scanned (`unlimited` by default).
+        #[arg(long, default_value_t = ByteBound::Unlimited, value_name = "BYTES|unlimited")]
+        scan_bytes: ByteBound,
+        /// Optional safeguard bound on total decoded bytes read (`unlimited` by default).
+        #[arg(long, default_value_t = ByteBound::Unlimited, value_name = "BYTES|unlimited")]
+        decoded_bytes: ByteBound,
+    },
     /// Print the guide's topic index, one topic, or search guide and help.
     ///
     /// Bare `tapes` prints the map that names the topics. Reads no session and no store.
@@ -3157,13 +3188,15 @@ fn render_workset(workset: &agent_tapes_core::workset::Workset, path: &std::path
 
 fn print_json<T: Serialize>(value: &T, input: &InputArgs) -> Result<()> {
     let body = serde_json::to_string(value)?;
-    if input.supplied() && body.len() as u64 > input.output_bytes.get() {
+    if input.supplied()
+        && !input.output_bytes.is_unlimited()
+        && body.len() as u64 > input.output_bytes.get()
+    {
         return Err(anyhow!(
             "serialized output ({} bytes) exceeds --output-bytes limit of {} bytes \
-             (narrow with --tail N, --turns FIRST..LAST, --turn-chars N, or raise --output-bytes up to {})",
+             (narrow with --tail N, --turns FIRST..LAST, --turn-chars N, or raise --output-bytes / pass `--output-bytes unlimited`)",
             body.len(),
-            input.output_bytes.get(),
-            human_bytes(agent_tapes_core::input::MAX_OUTPUT_BYTES)
+            input.output_bytes.get()
         ));
     }
     println!("{body}");
@@ -5299,6 +5332,47 @@ fn dispatch(cli: Cli) -> Result<()> {
                     ));
                 }
             }
+        }
+        Command::Intake {
+            describe,
+            input,
+            input_format,
+            contract,
+            source_scope,
+            max_record_bytes,
+            scan_bytes,
+            decoded_bytes,
+        } => {
+            if describe {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&agent_tapes_core::intake::wire::describe())?
+                );
+                return Ok(());
+            }
+            if contract != agent_tapes_core::intake::wire::INTAKE_CONTRACT_V1 {
+                return Err(misuse(format!(
+                    "unsupported intake contract `{contract}`; supported contracts: {}",
+                    agent_tapes_core::intake::wire::INTAKE_CONTRACT_V1
+                )));
+            }
+            if input.is_empty() {
+                return Err(misuse(
+                    "pass `--describe` or at least one `--input PATH` to `tapes intake`",
+                ));
+            }
+            let mut options =
+                agent_tapes_core::intake::IntakeOptions::new(input, input_format.into());
+            options.contract = contract;
+            options.source_scope = source_scope;
+            options.max_record_bytes = max_record_bytes.as_option();
+            options.scan_bytes = scan_bytes.as_option();
+            options.decoded_bytes = decoded_bytes.as_option();
+            if let Err(err) = options.validate() {
+                return Err(misuse(format!("{err:#}")));
+            }
+            let stdout = std::io::stdout();
+            agent_tapes_core::intake::run(&options, stdout.lock())?;
         }
         Command::Guide { topic, all, search } => {
             guide::run(&Cli::command(), topic.as_deref(), all, search.as_deref())?;

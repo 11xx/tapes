@@ -42,6 +42,7 @@ pub mod family;
 pub mod git_reader;
 pub mod history;
 pub mod input;
+pub mod intake;
 pub mod lane_file;
 pub mod launch_parent;
 pub mod lineage;
