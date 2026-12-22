@@ -954,3 +954,185 @@ fn openai_official_root_index_html_is_classified_as_mixed_account_html() {
     assert_eq!(m["disposition_hint"], "unretained-by-default");
     assert_eq!(m["mixed_conversations"], true);
 }
+
+#[cfg(feature = "zip")]
+fn write_synthetic_zip(path: &Path, members: &[(&str, &[u8])]) {
+    let file = fs::File::create(path).unwrap();
+    let mut writer = zip::ZipWriter::new(file);
+    let opts = zip::write::SimpleFileOptions::default();
+    for (name, bytes) in members {
+        writer.start_file(*name, opts).unwrap();
+        writer.write_all(bytes).unwrap();
+    }
+    writer.finish().unwrap();
+}
+
+#[cfg(feature = "zip")]
+#[test]
+fn auto_format_distinguishes_chatgpt_exporter_zips_from_official_openai_zips() {
+    let temp = TempDir::new().unwrap();
+    let mapping_with_conversation_id = br#"[{"conversation_id":"conv-auto-1","id":"conv-auto-1","title":"Synthetic Auto Detection","create_time":1765000000.0,"update_time":1765000060.0,"current_node":"n1","mapping":{"root":{"id":"root","parent":null,"children":["n1"],"message":null},"n1":{"id":"n1","parent":"root","children":[],"message":{"id":"n1","author":{"role":"user"},"create_time":1765000010.0,"content":{"content_type":"text","parts":["hello"]}}}}}]"#;
+
+    // 1. Official OpenAI ZIP (sharded + export_manifest.json) -> openai-export / openai-mapping/1.
+    let official_dir = intake_fixtures_root().join("openai-official");
+    let official_sharded_zip = temp.path().join("openai-sharded.zip");
+    {
+        let mut entries: Vec<_> = fs::read_dir(&official_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        entries.sort();
+        let files: Vec<(String, Vec<u8>)> = entries
+            .into_iter()
+            .map(|name| {
+                let bytes = fs::read(official_dir.join(&name)).unwrap();
+                (name, bytes)
+            })
+            .collect();
+        let refs: Vec<(&str, &[u8])> = files
+            .iter()
+            .map(|(n, b)| (n.as_str(), b.as_slice()))
+            .collect();
+        write_synthetic_zip(&official_sharded_zip, &refs);
+    }
+    let sharded_stream = parse_stream(&run_intake_to_bytes(
+        &official_sharded_zip,
+        InputFormat::Auto,
+    ));
+    assert!(!sharded_stream.conversations.is_empty());
+    for conv in &sharded_stream.conversations {
+        assert_eq!(conv.route, "openai-export");
+        assert_eq!(conv.profile, PROFILE_OPENAI_MAPPING_V1);
+    }
+
+    // 2. Classic official OpenAI ZIP (conversations.json + user.json + chat.html) -> openai-export / openai-mapping/1.
+    let official_classic_zip = temp.path().join("openai-classic.zip");
+    write_synthetic_zip(
+        &official_classic_zip,
+        &[
+            ("conversations.json", mapping_with_conversation_id),
+            ("user.json", br#"{"id":"user-1"}"#),
+            (
+                "chat.html",
+                b"<!doctype html><html><body><script>var jsonData = [];</script></body></html>",
+            ),
+        ],
+    );
+    let classic_stream = parse_stream(&run_intake_to_bytes(
+        &official_classic_zip,
+        InputFormat::Auto,
+    ));
+    assert_eq!(classic_stream.conversations.len(), 1);
+    assert_eq!(classic_stream.conversations[0].route, "openai-export");
+    assert_eq!(
+        classic_stream.conversations[0].profile,
+        PROFILE_OPENAI_MAPPING_V1
+    );
+
+    // 3. Official OpenAI sharded ZIP without manifest (conversations-000.json + index.html) -> openai-export / openai-mapping/1.
+    let official_no_manifest_zip = temp.path().join("openai-sharded-no-manifest.zip");
+    write_synthetic_zip(
+        &official_no_manifest_zip,
+        &[
+            ("conversations-000.json", mapping_with_conversation_id),
+            (
+                "index.html",
+                b"<!doctype html><html><head><title>Export</title></head><body></body></html>",
+            ),
+        ],
+    );
+    let no_manifest_stream = parse_stream(&run_intake_to_bytes(
+        &official_no_manifest_zip,
+        InputFormat::Auto,
+    ));
+    assert_eq!(no_manifest_stream.conversations.len(), 1);
+    assert_eq!(no_manifest_stream.conversations[0].route, "openai-export");
+    assert_eq!(
+        no_manifest_stream.conversations[0].profile,
+        PROFILE_OPENAI_MAPPING_V1
+    );
+
+    // 4. ChatGPT Exporter ZIP containing chatgpt-export-2026-12.json -> chatgpt-exporter / chatgpt-exporter/1.
+    let exporter_named_zip = temp.path().join("chatgpt-exporter-named.zip");
+    write_synthetic_zip(
+        &exporter_named_zip,
+        &[("chatgpt-export-2026-12.json", mapping_with_conversation_id)],
+    );
+    let exporter_named_stream =
+        parse_stream(&run_intake_to_bytes(&exporter_named_zip, InputFormat::Auto));
+    assert_eq!(exporter_named_stream.conversations.len(), 1);
+    assert_eq!(
+        exporter_named_stream.conversations[0].route,
+        "chatgpt-exporter"
+    );
+    assert_eq!(
+        exporter_named_stream.conversations[0].profile,
+        PROFILE_CHATGPT_EXPORTER_V1
+    );
+
+    // 5. ChatGPT Exporter ZIP with a single non-official conversation array JSON -> chatgpt-exporter / chatgpt-exporter/1.
+    let exporter_generic_zip = temp.path().join("chatgpt-exporter-generic.zip");
+    write_synthetic_zip(
+        &exporter_generic_zip,
+        &[("archive-snapshot.json", mapping_with_conversation_id)],
+    );
+    let exporter_generic_stream = parse_stream(&run_intake_to_bytes(
+        &exporter_generic_zip,
+        InputFormat::Auto,
+    ));
+    assert_eq!(exporter_generic_stream.conversations.len(), 1);
+    assert_eq!(
+        exporter_generic_stream.conversations[0].route,
+        "chatgpt-exporter"
+    );
+    assert_eq!(
+        exporter_generic_stream.conversations[0].profile,
+        PROFILE_CHATGPT_EXPORTER_V1
+    );
+
+    // 6. Bare conversations.json ZIP without companion files:
+    //    - plain official mapping record -> openai-export / openai-mapping/1
+    //    - mapping record with inlined data:image/ asset_pointer -> chatgpt-exporter / chatgpt-exporter/1
+    let bare_openai_zip = temp.path().join("bare-openai-conversations.zip");
+    write_synthetic_zip(
+        &bare_openai_zip,
+        &[("conversations.json", mapping_with_conversation_id)],
+    );
+    let bare_openai_stream =
+        parse_stream(&run_intake_to_bytes(&bare_openai_zip, InputFormat::Auto));
+    assert_eq!(bare_openai_stream.conversations.len(), 1);
+    assert_eq!(bare_openai_stream.conversations[0].route, "openai-export");
+    assert_eq!(
+        bare_openai_stream.conversations[0].profile,
+        PROFILE_OPENAI_MAPPING_V1
+    );
+
+    let inline_image_mapping = br#"[{"conversation_id":"conv-inline-1","id":"conv-inline-1","title":"Inline Image","current_node":"n1","mapping":{"root":{"id":"root","parent":null,"children":["n1"],"message":null},"n1":{"id":"n1","parent":"root","children":[],"message":{"id":"n1","author":{"role":"assistant"},"content":{"content_type":"multimodal_text","parts":[{"content_type":"image_asset_pointer","asset_pointer":"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGPQqv8PAAJ/AamOeEKWAAAAAElFTkSuQmCC","width":1,"height":1}]}}}}}]"#;
+    let bare_exporter_zip = temp.path().join("bare-exporter-conversations.zip");
+    write_synthetic_zip(
+        &bare_exporter_zip,
+        &[("conversations.json", inline_image_mapping)],
+    );
+    let bare_exporter_stream =
+        parse_stream(&run_intake_to_bytes(&bare_exporter_zip, InputFormat::Auto));
+    assert_eq!(bare_exporter_stream.conversations.len(), 1);
+    assert_eq!(
+        bare_exporter_stream.conversations[0].route,
+        "chatgpt-exporter"
+    );
+    assert_eq!(
+        bare_exporter_stream.conversations[0].profile,
+        PROFILE_CHATGPT_EXPORTER_V1
+    );
+
+    // 7. Perplexity ZIP with a single non-conversations.json member still detects as perplexity / perplexity/1.
+    let perplexity_bytes = fs::read(intake_fixtures_root().join("perplexity/export.json")).unwrap();
+    let perplexity_zip = temp.path().join("perplexity-export.zip");
+    write_synthetic_zip(&perplexity_zip, &[("export.json", &perplexity_bytes)]);
+    let perplexity_stream = parse_stream(&run_intake_to_bytes(&perplexity_zip, InputFormat::Auto));
+    assert!(!perplexity_stream.conversations.is_empty());
+    for conv in &perplexity_stream.conversations {
+        assert_eq!(conv.route, "perplexity");
+        assert_eq!(conv.profile, PROFILE_PERPLEXITY_V1);
+    }
+}

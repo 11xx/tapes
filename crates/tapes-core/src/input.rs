@@ -1103,6 +1103,7 @@ fn scan_reader<R: Read>(
     source_length: u64,
     revision: String,
     options: &InputOptions,
+    mapping_hint: Option<InputFormat>,
     budget: &Budget,
     occurrences: &mut Vec<InputOccurrence>,
     diagnostics: &mut Vec<String>,
@@ -1155,6 +1156,7 @@ fn scan_reader<R: Read>(
                             source_length,
                             revision.clone(),
                             options,
+                            mapping_hint,
                             occurrences,
                             diagnostics,
                             gaps,
@@ -1224,6 +1226,7 @@ fn scan_reader<R: Read>(
                 source_length,
                 &revision,
                 options,
+                mapping_hint,
                 occurrences,
                 diagnostics,
                 scanned,
@@ -1258,6 +1261,7 @@ fn scan_reader<R: Read>(
                         source_length,
                         &revision,
                         options,
+                        mapping_hint,
                         occurrences,
                         diagnostics,
                         scanned,
@@ -1298,6 +1302,7 @@ fn scan_root_object<R: Read>(
     source_length: u64,
     revision: &str,
     options: &InputOptions,
+    mapping_hint: Option<InputFormat>,
     occurrences: &mut Vec<InputOccurrence>,
     diagnostics: &mut Vec<String>,
     scanned: &mut usize,
@@ -1387,6 +1392,7 @@ fn scan_root_object<R: Read>(
                 source_length,
                 revision,
                 options,
+                mapping_hint,
                 occurrences,
                 diagnostics,
                 scanned,
@@ -1541,6 +1547,7 @@ fn scan_root_object<R: Read>(
         source_length,
         revision.to_owned(),
         options,
+        mapping_hint,
         occurrences,
         diagnostics,
         gaps,
@@ -1558,6 +1565,7 @@ fn scan_array_items<R: Read>(
     source_length: u64,
     revision: &str,
     options: &InputOptions,
+    mapping_hint: Option<InputFormat>,
     occurrences: &mut Vec<InputOccurrence>,
     diagnostics: &mut Vec<String>,
     scanned: &mut usize,
@@ -1604,6 +1612,7 @@ fn scan_array_items<R: Read>(
                         source_length,
                         revision.to_owned(),
                         options,
+                        mapping_hint,
                         occurrences,
                         diagnostics,
                         gaps,
@@ -1675,6 +1684,7 @@ fn parse_record(
     source_length: u64,
     revision: String,
     options: &InputOptions,
+    mapping_hint: Option<InputFormat>,
     occurrences: &mut Vec<InputOccurrence>,
     diagnostics: &mut Vec<String>,
     gaps: &mut Vec<crate::model::ReadGap>,
@@ -1690,6 +1700,7 @@ fn parse_record(
         source_length,
         revision,
         options,
+        mapping_hint,
         occurrences,
         diagnostics,
         gaps,
@@ -1718,6 +1729,7 @@ fn parse_record_spanning(
     source_length: u64,
     revision: String,
     options: &InputOptions,
+    mapping_hint: Option<InputFormat>,
     occurrences: &mut Vec<InputOccurrence>,
     diagnostics: &mut Vec<String>,
     gaps: &mut Vec<crate::model::ReadGap>,
@@ -1750,6 +1762,7 @@ fn parse_record_spanning(
                 source_length,
                 revision.clone(),
                 options,
+                mapping_hint,
                 occurrences,
                 diagnostics,
                 gaps,
@@ -1758,7 +1771,7 @@ fn parse_record_spanning(
         return Ok(());
     }
     let format = match options.format {
-        InputFormat::Auto => detect_format(&value)?,
+        InputFormat::Auto => detect_format_with_hint(&value, mapping_hint)?,
         declared => Some(declared),
     };
     let Some(format) = format else {
@@ -2462,24 +2475,137 @@ fn timestamp_value(value: &Value) -> Option<DateTime<Utc>> {
         .map(|value| value.with_timezone(&Utc))
 }
 
-fn detect_format(value: &Value) -> Result<Option<InputFormat>> {
+/// Return true when a container member basename matches an official OpenAI
+/// sharded conversation file (`conversations-000.json`, etc.).
+pub(crate) fn is_openai_sharded_conversations_member(base: &str) -> bool {
+    base.strip_prefix("conversations-")
+        .and_then(|rest| rest.strip_suffix(".json"))
+        .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Return true when a container member name matches a companion file produced
+/// by an official OpenAI data export (distinct from ChatGPT Exporter archives).
+pub(crate) fn is_openai_export_companion_member(name: &str) -> bool {
+    let base = name.rsplit('/').next().unwrap_or(name);
+    base.eq_ignore_ascii_case("export_manifest.json")
+        || base.eq_ignore_ascii_case("user.json")
+        || base.eq_ignore_ascii_case("chat.html")
+        || base.eq_ignore_ascii_case("index.html")
+        || base.eq_ignore_ascii_case("message_feedback.json")
+        || base.eq_ignore_ascii_case("model_comparisons.json")
+        || base.eq_ignore_ascii_case("shared_conversations.json")
+        || base.eq_ignore_ascii_case("library_files.json")
+        || base.eq_ignore_ascii_case("group_chats.json")
+        || base.eq_ignore_ascii_case("conversation_summaries.json")
+        || is_openai_sharded_conversations_member(base)
+        || base
+            .rsplit_once('.')
+            .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("dat"))
+}
+
+/// Return true when a standalone JSON filename matches a ChatGPT Exporter
+/// naming convention (`chatgpt-export-*.json`, `ChatGPT_*.json`).
+pub(crate) fn is_chatgpt_exporter_json_filename(name: &str) -> bool {
+    let base = name.rsplit('/').next().unwrap_or(name);
+    let lower = base.to_ascii_lowercase();
+    (lower.ends_with(".json") || lower.ends_with(".jsonl"))
+        && (lower.starts_with("chatgpt-export") || base.starts_with("ChatGPT_"))
+}
+
+/// Classify the mapping-record format for a container (ZIP archive or
+/// directory) under `--input-format auto` from its normalized member names.
+///
+/// The returned hint applies only to `mapping`-shaped JSON records; Perplexity
+/// records and flat `messages`/`entries` records continue to detect from their
+/// own record structure.
+pub(crate) fn detect_container_mapping_format(member_names: &[&str]) -> Option<InputFormat> {
+    if member_names
+        .iter()
+        .any(|name| is_openai_export_companion_member(name))
+    {
+        return Some(InputFormat::Openai);
+    }
+
+    let mut saw_json = false;
+    let mut all_bare_conversations_json = true;
+    for name in member_names {
+        let is_json = Path::new(name)
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("json") || ext.eq_ignore_ascii_case("jsonl")
+            });
+        if is_json {
+            saw_json = true;
+            let base = name.rsplit('/').next().unwrap_or(name);
+            if !base.eq_ignore_ascii_case("conversations.json") {
+                all_bare_conversations_json = false;
+            }
+        }
+    }
+
+    if saw_json && !all_bare_conversations_json {
+        return Some(InputFormat::ChatgptExporter);
+    }
+
+    None
+}
+
+fn value_mapping_has_inline_image_asset_pointer(value: &Value) -> bool {
+    let Some(mapping) = value.get("mapping").and_then(Value::as_object) else {
+        return false;
+    };
+    for entry in mapping.values() {
+        let Some(parts) = entry
+            .get("message")
+            .and_then(|m| m.get("content"))
+            .and_then(|c| c.get("parts"))
+            .and_then(Value::as_array)
+        else {
+            continue;
+        };
+        for part in parts {
+            if part
+                .get("asset_pointer")
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.starts_with("data:image/"))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn detect_format_with_hint(
+    value: &Value,
+    mapping_hint: Option<InputFormat>,
+) -> Result<Option<InputFormat>> {
     let perplexity = value["conversations"].is_array()
         || (value["context_uuid"].is_string() && value["entries"].is_array());
     let mapping = value["mapping"].is_object();
-    let openai_mapping = mapping && value["conversation_id"].is_string();
-    let chatgpt_mapping = mapping
-        && !openai_mapping
-        && (value["id"].is_string() || value["current_node"].is_string());
     if perplexity && mapping {
         bail!("supplied record matches both Perplexity and mapping conversation shapes");
     }
-    if openai_mapping {
-        Ok(Some(InputFormat::Openai))
-    } else if chatgpt_mapping {
-        Ok(Some(InputFormat::ChatgptExporter))
-    } else if mapping {
-        Ok(Some(InputFormat::Openai))
-    } else if perplexity {
+    if mapping {
+        if let Some(hint @ (InputFormat::Openai | InputFormat::ChatgptExporter)) = mapping_hint {
+            return Ok(Some(hint));
+        }
+        if value_mapping_has_inline_image_asset_pointer(value) {
+            return Ok(Some(InputFormat::ChatgptExporter));
+        }
+        let openai_mapping = value["conversation_id"].is_string();
+        let chatgpt_mapping =
+            !openai_mapping && (value["id"].is_string() || value["current_node"].is_string());
+        if openai_mapping {
+            return Ok(Some(InputFormat::Openai));
+        } else if chatgpt_mapping {
+            return Ok(Some(InputFormat::ChatgptExporter));
+        } else {
+            return Ok(Some(InputFormat::Openai));
+        }
+    }
+    if perplexity {
         Ok(Some(InputFormat::Perplexity))
     } else if value["messages"].is_array()
         || value["entries"].is_array()
@@ -2597,6 +2723,8 @@ fn scan_directory(
         .iter()
         .find(|member| member.name == "export_manifest.json");
     let Some(manifest_member) = manifest else {
+        let member_names: Vec<&str> = members.iter().map(|m| m.name.as_str()).collect();
+        let mapping_hint = detect_container_mapping_format(&member_names);
         for member in members {
             if is_json_name(&member.name) {
                 scan_file(
@@ -2604,6 +2732,7 @@ fn scan_directory(
                     None,
                     Some(path),
                     options,
+                    mapping_hint,
                     budget,
                     occurrences,
                     diagnostics,
@@ -2743,11 +2872,17 @@ fn scan_plain_file(
             collection_gaps,
         );
     }
+    let mapping_hint = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| is_chatgpt_exporter_json_filename(name))
+        .map(|_| InputFormat::ChatgptExporter);
     scan_file(
         path,
         None,
         None,
         options,
+        mapping_hint,
         budget,
         occurrences,
         diagnostics,
@@ -3013,6 +3148,7 @@ fn scan_file(
     member: Option<&str>,
     container: Option<&Path>,
     options: &InputOptions,
+    mapping_hint: Option<InputFormat>,
     budget: &Budget,
     occurrences: &mut Vec<InputOccurrence>,
     diagnostics: &mut Vec<String>,
@@ -3038,6 +3174,7 @@ fn scan_file(
         metadata.len(),
         revision,
         options,
+        mapping_hint,
         budget,
         occurrences,
         diagnostics,
@@ -3239,6 +3376,7 @@ fn scan_manifest_directory(
             Some(&member.name),
             Some(root),
             options,
+            Some(InputFormat::Openai),
             budget,
             occurrences,
             diagnostics,
@@ -4079,6 +4217,7 @@ fn scan_manifest_zip<R: Read + Seek>(
             member,
             archive,
             options,
+            Some(InputFormat::Openai),
             budget,
             occurrences,
             diagnostics,
@@ -4158,6 +4297,12 @@ fn scan_raw_zip<R: Read + Seek>(
     scan_truncated: &mut bool,
     discovery_incomplete: &mut bool,
 ) -> Result<()> {
+    let member_names: Vec<&str> = members
+        .iter()
+        .filter(|member| !member.is_dir && !member.is_symlink)
+        .map(|member| member.name.as_str())
+        .collect();
+    let mapping_hint = detect_container_mapping_format(&member_names);
     for member in members {
         if member.is_dir || member.is_symlink {
             continue;
@@ -4168,6 +4313,7 @@ fn scan_raw_zip<R: Read + Seek>(
                 member,
                 archive,
                 options,
+                mapping_hint,
                 budget,
                 occurrences,
                 diagnostics,
@@ -4389,6 +4535,7 @@ fn scan_zip_conversation<R: Read + Seek>(
     member: &ZipMemberMetadata,
     archive: &mut ZipArchive<BudgetedSourceReader<'_, R>>,
     options: &InputOptions,
+    mapping_hint: Option<InputFormat>,
     budget: &Budget,
     occurrences: &mut Vec<InputOccurrence>,
     diagnostics: &mut Vec<String>,
@@ -4432,6 +4579,7 @@ fn scan_zip_conversation<R: Read + Seek>(
         member.size,
         revision,
         options,
+        mapping_hint,
         budget,
         occurrences,
         diagnostics,
@@ -5377,6 +5525,7 @@ mod admission_tests {
                     None,
                     None,
                     &options,
+                    None,
                     &budget,
                     &mut occurrences,
                     &mut diagnostics,

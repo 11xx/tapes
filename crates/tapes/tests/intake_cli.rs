@@ -143,6 +143,86 @@ fn list_splits_service_and_route_and_accepts_unlimited_record_bytes() {
     );
 }
 
+#[cfg(feature = "zip")]
+#[test]
+fn list_and_intake_auto_classify_chatgpt_exporter_and_openai_zips() {
+    use std::io::Write as _;
+
+    let temp = tempfile::TempDir::new().unwrap();
+    let mapping_bytes = br#"[{"conversation_id":"conv-cli-auto-1","id":"conv-cli-auto-1","title":"CLI Auto ZIP","create_time":1765000000.0,"update_time":1765000060.0,"current_node":"n1","mapping":{"root":{"id":"root","parent":null,"children":["n1"],"message":null},"n1":{"id":"n1","parent":"root","children":[],"message":{"id":"n1","author":{"role":"user"},"create_time":1765000010.0,"content":{"content_type":"text","parts":["hello"]}}}}}]"#;
+
+    let exporter_zip = temp.path().join("extension-export.zip");
+    {
+        let file = std::fs::File::create(&exporter_zip).unwrap();
+        let mut writer = zip::ZipWriter::new(file);
+        let opts = zip::write::SimpleFileOptions::default();
+        writer
+            .start_file("chatgpt-export-2026-12.json", opts)
+            .unwrap();
+        writer.write_all(mapping_bytes).unwrap();
+        writer.finish().unwrap();
+    }
+
+    let list_out = tapes()
+        .args([
+            "list",
+            "--input",
+            exporter_zip.to_str().unwrap(),
+            "--input-format",
+            "auto",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        list_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&list_out.stderr)
+    );
+    let list_doc: Value = serde_json::from_slice(&list_out.stdout).unwrap();
+    assert_eq!(
+        list_doc["sessions"][0]["source"]["route"],
+        "chatgpt-exporter"
+    );
+
+    let intake_out = tapes()
+        .args([
+            "intake",
+            "--input",
+            exporter_zip.to_str().unwrap(),
+            "--input-format",
+            "auto",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        intake_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&intake_out.stderr)
+    );
+    let mut idx = 0usize;
+    let mut conv_route = None;
+    let mut conv_profile = None;
+    while idx < intake_out.stdout.len() {
+        let nl = intake_out.stdout[idx..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .unwrap()
+            + idx;
+        let ev: Value = serde_json::from_slice(&intake_out.stdout[idx..nl]).unwrap();
+        idx = nl + 1;
+        if ev["kind"] == "object" {
+            let n = ev["bytes"].as_u64().unwrap() as usize;
+            idx += n + 1;
+        } else if ev["kind"] == "conversation" {
+            conv_route = ev["route"].as_str().map(str::to_owned);
+            conv_profile = ev["profile"].as_str().map(str::to_owned);
+        }
+    }
+    assert_eq!(conv_route.as_deref(), Some("chatgpt-exporter"));
+    assert_eq!(conv_profile.as_deref(), Some("chatgpt-exporter/1"));
+}
+
 #[cfg(not(feature = "zip"))]
 #[test]
 fn intake_without_zip_feature_explains_how_to_enable_zip() {

@@ -72,7 +72,13 @@ READ A SUPPLIED EXPORT
   representations across single files, directories, and ZIP archives:
   - Official JSON (`mapping` single or multi-part JSON): lossless primary
     format retaining the conversation graph, tools, reasoning, attachments,
-    canvas documents, citations, and inline visual/widget data.
+    canvas documents, citations, and inline visual/widget data. Under `auto`,
+    ZIP archives and directories lacking official OpenAI export companions
+    (`export_manifest.json`, `user.json`, `chat.html`, `index.html`, sharded
+    `conversations-NNN.json`, or `.dat` assets) classify non-`conversations.json`
+    `mapping` JSON members (such as `chatgpt-export-*.json`) as
+    `chatgpt-exporter`, while archives with official companions stay
+    `openai-export`.
   - Markdown (`.md`): YAML frontmatter (`source`, `title`, `model`,
     `create_time`, `update_time`), `#### You:` / `#### ChatGPT:` and
     prompt-headings (`**You:**` / `**ChatGPT:**`) turns, `<time>` timestamps,

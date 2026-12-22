@@ -24,15 +24,18 @@ use sha2::{Digest, Sha256};
 #[cfg(feature = "zip")]
 use zip::ZipArchive;
 
-use crate::input::{exporter, InputFormat};
+use crate::input::{
+    detect_container_mapping_format, exporter, is_chatgpt_exporter_json_filename, InputFormat,
+};
 use crate::intake::json_stream::{
     hex_sha256, parse_single_json, rebase_node_spans, stream_json_member, JsonNode, StreamLimits,
     StreamPiece,
 };
 use crate::intake::media::detect_media_from_bytes;
 use crate::intake::project::{
-    build_deep_research_report_asset, detect_json_record_route, project_chatgpt_exporter_flat_json,
-    project_cos_conversation, project_exporter_normalized_document, project_mapping_conversation,
+    build_deep_research_report_asset, detect_json_record_route_with_hint,
+    project_chatgpt_exporter_flat_json, project_cos_conversation,
+    project_exporter_normalized_document, project_mapping_conversation,
     project_perplexity_conversation, CosParsedMessage, LibraryFileAssoc, ProjectContext,
     ProjectedConversation,
 };
@@ -285,7 +288,12 @@ impl<'a, W: Write> IntakeRunner<'a, W> {
             return Ok(());
         }
 
-        self.ingest_json_file(path, &container_id, &member_name, None)?;
+        let mapping_route_hint = if is_chatgpt_exporter_json_filename(&member_name) {
+            Some(("chatgpt-exporter", PROFILE_CHATGPT_EXPORTER_V1))
+        } else {
+            None
+        };
+        self.ingest_json_file(path, &container_id, &member_name, mapping_route_hint)?;
         Ok(())
     }
 
@@ -697,7 +705,7 @@ impl<'a, W: Write> IntakeRunner<'a, W> {
             InputFormat::ChatgptExporter => Some(("chatgpt-exporter", PROFILE_CHATGPT_EXPORTER_V1)),
             InputFormat::Perplexity => Some(("perplexity", PROFILE_PERPLEXITY_V1)),
             InputFormat::Cos => None,
-            InputFormat::Auto => forced_route.or_else(|| detect_json_record_route(node)),
+            InputFormat::Auto => detect_json_record_route_with_hint(node, forced_route),
         };
 
         let Some((route, profile)) = resolved else {
@@ -847,6 +855,9 @@ impl<'a, W: Write> IntakeRunner<'a, W> {
                 }
             }
         } else {
+            let member_names: Vec<&str> = members.iter().map(|m| m.name.as_str()).collect();
+            let mapping_route_hint =
+                mapping_route_from_format(detect_container_mapping_format(&member_names));
             let mut dat_members = Vec::new();
             let mut associations = HashMap::new();
             if let Some(lib) = members.iter().find(|m| m.name == "library_files.json") {
@@ -861,7 +872,12 @@ impl<'a, W: Write> IntakeRunner<'a, W> {
                     continue;
                 }
                 if is_json_member(&member.name) {
-                    self.ingest_json_file(&member.path, &container_id, &member.name, None)?;
+                    self.ingest_json_file(
+                        &member.path,
+                        &container_id,
+                        &member.name,
+                        mapping_route_hint,
+                    )?;
                 } else if member.name.ends_with(".dat") {
                     dat_members.push(member);
                 } else if matches!(
@@ -1453,6 +1469,9 @@ impl<'a, W: Write> IntakeRunner<'a, W> {
                 }
             }
         } else {
+            let member_names: Vec<&str> = zip_members.iter().map(|m| m.name.as_str()).collect();
+            let mapping_route_hint =
+                mapping_route_from_format(detect_container_mapping_format(&member_names));
             let mut associations = HashMap::new();
             if let Some(lib) = zip_members.iter().find(|m| m.name == "library_files.json") {
                 if let Ok(mut entry) = archive.by_index(lib.index) {
@@ -1474,7 +1493,7 @@ impl<'a, W: Write> IntakeRunner<'a, W> {
                     continue;
                 }
                 if is_json_member(&m.name) {
-                    self.ingest_zip_json_member(path, m, &container_id, None)?;
+                    self.ingest_zip_json_member(path, m, &container_id, mapping_route_hint)?;
                 } else if m.name.ends_with(".dat") {
                     dat_members.push(m);
                 } else if matches!(
@@ -1833,6 +1852,16 @@ fn format_name(format: InputFormat) -> &'static str {
         InputFormat::ChatgptExporter => "chatgpt-exporter",
         InputFormat::Cos => "cos",
         InputFormat::Perplexity => "perplexity",
+    }
+}
+
+fn mapping_route_from_format(format: Option<InputFormat>) -> Option<(&'static str, &'static str)> {
+    match format {
+        Some(InputFormat::Openai) => Some(("openai-export", PROFILE_OPENAI_MAPPING_V1)),
+        Some(InputFormat::ChatgptExporter) => {
+            Some(("chatgpt-exporter", PROFILE_CHATGPT_EXPORTER_V1))
+        }
+        _ => None,
     }
 }
 

@@ -2850,6 +2850,18 @@ fn cos_timestamp(node: &JsonNode) -> Option<DateTime<Utc>> {
 /// Detect which profile/route matches a parsed JSON conversation object when
 /// `--input-format auto` is active.
 pub fn detect_json_record_route(node: &JsonNode) -> Option<(&'static str, &'static str)> {
+    detect_json_record_route_with_hint(node, None)
+}
+
+/// Detect which profile/route matches a parsed JSON conversation object when
+/// `--input-format auto` is active, optionally guided by a container-level
+/// mapping-route hint. The hint applies only to `mapping`-shaped records so
+/// Perplexity and flat `messages`/`entries` records keep detecting from their
+/// own structure.
+pub fn detect_json_record_route_with_hint(
+    node: &JsonNode,
+    mapping_route_hint: Option<(&'static str, &'static str)>,
+) -> Option<(&'static str, &'static str)> {
     if node
         .get("context_uuid")
         .and_then(JsonNode::as_str)
@@ -2859,6 +2871,12 @@ pub fn detect_json_record_route(node: &JsonNode) -> Option<(&'static str, &'stat
         return Some(("perplexity", PROFILE_PERPLEXITY_V1));
     }
     if node.get("mapping").is_some_and(JsonNode::is_object) {
+        if let Some(hint) = mapping_route_hint {
+            return Some(hint);
+        }
+        if mapping_has_inline_image_asset_pointer(node) {
+            return Some(("chatgpt-exporter", PROFILE_CHATGPT_EXPORTER_V1));
+        }
         let has_conv_id = node
             .get("conversation_id")
             .and_then(JsonNode::as_str)
@@ -2883,6 +2901,40 @@ pub fn detect_json_record_route(node: &JsonNode) -> Option<(&'static str, &'stat
         return Some(("chatgpt-exporter", PROFILE_CHATGPT_EXPORTER_V1));
     }
     None
+}
+
+fn mapping_has_inline_image_asset_pointer(node: &JsonNode) -> bool {
+    let Some(entries) = node.get("mapping").and_then(JsonNode::as_object_entries) else {
+        return false;
+    };
+    for (_, entry) in entries {
+        let Some(parts) = entry
+            .get("message")
+            .and_then(|m| m.get("content"))
+            .and_then(|c| c.get("parts"))
+            .and_then(JsonNode::as_array)
+        else {
+            continue;
+        };
+        for part in parts {
+            if let Some(pointer) = part.get("asset_pointer") {
+                match pointer {
+                    JsonNode::LiftedString(lifted)
+                        if lifted.data_uris.iter().any(|uri| {
+                            uri.is_whole_string && uri.media_type.starts_with("image/")
+                        }) =>
+                    {
+                        return true;
+                    }
+                    JsonNode::String(s) if s.value.starts_with("data:image/") => {
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Build an `AssetEvent` for a standalone OpenAI deep research report `.dat`
