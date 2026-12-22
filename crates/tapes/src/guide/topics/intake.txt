@@ -1,0 +1,61 @@
+STREAMED INTAKE CONTRACT (`tapes-intake/1`)
+  tapes intake --describe
+  tapes intake --input <path> [--input-format auto|openai|chatgpt-exporter|cos|perplexity]
+  tapes intake --input <path> --contract tapes-intake/1 [--source-scope SCOPE]
+  tapes intake --input <path> --max-record-bytes unlimited
+
+  `tapes intake` writes one single-pass `tapes-intake/1` stream to standard
+  output for archival consumers such as Karst. It is separately versioned from
+  `tapes-session/*` so interactive display changes never break ingestion.
+
+NEGOTIATION
+  `tapes intake --describe` prints `tapes-intake-describe/1` JSON naming the
+  reader build, supported contracts (`tapes-intake/1`), projection profiles
+  (`openai-mapping/1`, `chatgpt-exporter/1`, `perplexity/1`, `cos/1`), and
+  compiled feature flags (`zip`). Requesting an unknown `--contract` refuses
+  with exit 2 before any input path is opened.
+
+WIRE FRAMING
+  Every event is one newline-terminated JSON line. An `object` header carries
+  `"bytes": N` and `"sha256"` and is immediately followed by exactly N raw
+  bytes and one trailing newline (`\n`), framing binary payloads with zero
+  base64 overhead:
+
+    open          contract, reader build, supported profiles, bounds, options
+    container     supplied name, kind, length, SHA-256 (hashed once), member
+                  inventory (marking mixed-conversation HTML such as chat.html
+                  as unretained-by-default)
+    object        container, role, member, span, bytes, sha256, then raw frame
+    conversation  service, route, profile, native_id, current_node,
+                  selected_path, object_ids, coverage, scoped gaps
+    message       stable identity (service, conversation, node), parent,
+                  on_branch, role, message_kind, model, timestamps,
+                  content_sha256, ordered parts (part_identity adds part)
+    asset         identity, native_file_id, asset_kind, media_type, decoded
+                  digest and length, location recipe, association and basis
+    close         stream counts, full member_digests, collection-level gaps
+
+STREAM GUARANTEES
+  - Text is located, not copied: verbatim text parts carry `derived: false`,
+    an RFC 6901 pointer, and `raw_span` inside their `object` without repeating
+    the text inline. Text produced only by normalization carries `derived: true`
+    with inline `text`.
+  - Strings over 1 MiB and `data:` URIs of any length (standalone in
+    `asset_pointer` or embedded in prose) are lifted during streaming parse so
+    100+ MB inline-base64 conversations stream with bounded resident memory.
+  - OpenAI conversation shards and Perplexity wrappers decompose into
+    per-conversation `conversation-record` objects plus `shard-separator` spans
+    so a consumer verifies the exact member SHA-256 in `close.member_digests`
+    without storing the shard twice.
+  - All graph nodes emit (on and off `selected_path`) without 4,096-node,
+    128-part, or 65,536-character caps.
+  - Deep research reports emit as distinct `report` objects and linked
+    `deep-research-report` assets rather than being appended to a turn's text.
+  - Audio assets are identified from magic bytes (WAV, OGG, FLAC, MP3, M4A)
+    and audio message parts.
+  - COS directories report `service: "chatgpt"`, `route: "cos"`, reference all
+    session objects (`meta.json` and `messages/*.json`), and emit COS
+    `tool_call` records as messages of kind `tool`.
+  - Gaps are scoped: a skipped oversized record under `--max-record-bytes`
+    lands in `close.gaps` and never marks sibling conversations incomplete.
+  - A missing `close` line or nonzero exit means a truncated stream.

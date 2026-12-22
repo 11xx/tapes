@@ -55,10 +55,11 @@ COUNT AND PRICE
 
 READ ANOTHER SOURCE
   --input PATH                   a ChatGPT, COS or Perplexity export/store
+  tapes intake --input PATH      stream raw objects and records (tapes-intake/1)
   --remote SSH-DESTINATION       another machine's tapes, asked over ssh
   --native-store H --native-root DIR   a copied Antigravity, Claude, Codex or Pi store
   Each names the only source read. None falls back to the installed stores.
-  Topics: input remote native-store
+  Topics: input intake remote native-store
 
 JUDGE WHAT COMES BACK
   A harness that is not installed is reported unavailable; the command still

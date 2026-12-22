@@ -1,0 +1,127 @@
+[
+  {
+    "id": "conv-chatgpt-001",
+    "title": "Synthetic Hybrid Design",
+    "create_time": 1765000000.0,
+    "update_time": 1765000350.0,
+    "default_model_slug": "gpt-5",
+    "current_node": "node-a1",
+    "mapping": {
+      "root": {
+        "id": "root",
+        "parent": null,
+        "children": [
+          "node-u1"
+        ],
+        "message": null
+      },
+      "node-u1": {
+        "id": "node-u1",
+        "parent": "root",
+        "children": [
+          "node-t1"
+        ],
+        "message": {
+          "id": "node-u1",
+          "author": {
+            "role": "user"
+          },
+          "create_time": 1765000010.0,
+          "content": {
+            "content_type": "text",
+            "parts": [
+              "Explain raw-target citations and voice defaults."
+            ]
+          }
+        }
+      },
+      "node-t1": {
+        "id": "node-t1",
+        "parent": "node-u1",
+        "children": [
+          "node-tr1"
+        ],
+        "message": {
+          "id": "node-t1",
+          "author": {
+            "role": "assistant"
+          },
+          "recipient": "web.run",
+          "create_time": 1765000015.0,
+          "content": {
+            "content_type": "code",
+            "text": "{\"search_query\":[{\"q\":\"raw-target citations\"}]}"
+          }
+        }
+      },
+      "node-tr1": {
+        "id": "node-tr1",
+        "parent": "node-t1",
+        "children": [
+          "node-a1"
+        ],
+        "message": {
+          "id": "node-tr1",
+          "author": {
+            "role": "tool",
+            "name": "web.run"
+          },
+          "create_time": 1765000018.0,
+          "content": {
+            "content_type": "execution_output",
+            "text": "Found 2 reference notes."
+          }
+        }
+      },
+      "node-a1": {
+        "id": "node-a1",
+        "parent": "node-tr1",
+        "children": [],
+        "message": {
+          "id": "node-a1",
+          "author": {
+            "role": "assistant"
+          },
+          "create_time": 1765000030.0,
+          "content": {
+            "content_type": "multimodal_text",
+            "parts": [
+              "Inline diagram: ![diagram](data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGPQqv8PAAJ/AamOeEKWAAAAAElFTkSuQmCC)\nEnd of reply.",
+              {
+                "content_type": "image_asset_pointer",
+                "asset_pointer": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGPQqv8PAAJ/AamOeEKWAAAAAElFTkSuQmCC",
+                "width": 1,
+                "height": 1
+              },
+              {
+                "content_type": "image_asset_pointer",
+                "asset_pointer": "data:image/webp;base64,UklGRhYAAABXRUJQVlA4IAoAAAAwAQCdASoBAAEA",
+                "width": 1,
+                "height": 1
+              }
+            ]
+          }
+        }
+      }
+    }
+  },
+  {
+    "id": "conv-exporter-flat-001",
+    "title": "Flat Exporter Thread",
+    "created_at": "2026-12-08T10:00:00Z",
+    "updated_at": "2026-12-08T10:02:00Z",
+    "model": "gpt-5",
+    "messages": [
+      {
+        "id": "flat-u1",
+        "role": "user",
+        "content": "Hello flat exporter."
+      },
+      {
+        "id": "flat-a1",
+        "role": "assistant",
+        "content": "Hello back from flat exporter."
+      }
+    ]
+  }
+]

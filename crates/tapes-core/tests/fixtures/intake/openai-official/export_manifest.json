@@ -1,0 +1,77 @@
+{
+  "version": 1,
+  "logical_files": {
+    "conversations.json": {
+      "files": [
+        "conversations-000.json",
+        "conversations-001.json"
+      ],
+      "sharded": true,
+      "shard_count": 2
+    },
+    "library_files.json": {
+      "files": [
+        "library_files.json"
+      ],
+      "sharded": false
+    },
+    "file_report01.dat": {
+      "files": [
+        "file_report01.dat"
+      ],
+      "sharded": false
+    },
+    "file_voice01.dat": {
+      "files": [
+        "file_voice01.dat"
+      ],
+      "sharded": false
+    },
+    "file_img01.dat": {
+      "files": [
+        "file_img01.dat"
+      ],
+      "sharded": false
+    },
+    "file_note01.dat": {
+      "files": [
+        "file_note01.dat"
+      ],
+      "sharded": false
+    }
+  },
+  "export_files": [
+    {
+      "path": "chat.html",
+      "size_bytes": 175
+    },
+    {
+      "path": "conversations-000.json",
+      "size_bytes": 3358
+    },
+    {
+      "path": "conversations-001.json",
+      "size_bytes": 759
+    },
+    {
+      "path": "file_img01.dat",
+      "size_bytes": 69
+    },
+    {
+      "path": "file_note01.dat",
+      "size_bytes": 50
+    },
+    {
+      "path": "file_report01.dat",
+      "size_bytes": 474
+    },
+    {
+      "path": "file_voice01.dat",
+      "size_bytes": 52
+    },
+    {
+      "path": "library_files.json",
+      "size_bytes": 182
+    }
+  ]
+}

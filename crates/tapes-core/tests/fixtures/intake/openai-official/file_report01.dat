@@ -1,0 +1,20 @@
+{
+  "widget_session_id": "ws-report-01",
+  "backing_conversation_id": "conv-chatgpt-002",
+  "widget_state": {
+    "status": "completed",
+    "report_message": {
+      "id": "report-msg-01",
+      "author": {
+        "role": "assistant"
+      },
+      "status": "finished_successfully",
+      "content": {
+        "content_type": "text",
+        "parts": [
+          "Deep Research Report: Hybrid archive durability keeps raw bytes verifiable."
+        ]
+      }
+    }
+  }
+}

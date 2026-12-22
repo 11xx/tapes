@@ -10,13 +10,20 @@ READ A SUPPLIED EXPORT
   tapes export <id> --input <path> --bundle <dir>
   tapes export <id> --input <path> --bundle <dir> --evidence
 
-  `--input` reads files, extracted directories, and, with the optional `zip`
-  feature, ZIP archives. Input, evidence and artifact reads require regular
-  opened files and never wait for FIFO writers. Supplied exports form a separate
-  source collection. It never falls back to installed harness stores. `auto`
-  detects OpenAI, ChatGPT Exporter, and Perplexity shapes; a declared format never hands a
-  failed record to another parser. Auto-detected overlapping representations
-  leave producer provenance absent, while an explicit format marks it declared.
+  `--input` reads files, extracted directories, and ZIP archives (`zip` is a
+  default feature; builds with `--no-default-features` keep plain files and
+  directories available and report how to enable `zip` when a ZIP path is
+  supplied). Supplied exports split `source.service` (`chatgpt`, `perplexity`)
+  from `source.route` (`openai-export`, `chatgpt-exporter`, `perplexity`, `cos`)
+  so COS recordings report `service: "chatgpt"` and `route: "cos"` while keeping
+  `source.origin` unchanged for existing callers. For single-pass archival
+  streaming without fixed size caps, see `tapes guide intake`. Input, evidence
+  and artifact reads require regular opened files and never wait for FIFO
+  writers. Supplied exports form a separate source collection. It never falls
+  back to installed harness stores. `auto` detects OpenAI, ChatGPT Exporter, and
+  Perplexity shapes; a declared format never hands a failed record to another
+  parser. Auto-detected overlapping representations leave producer provenance
+  absent, while an explicit format marks it declared.
   `list` emits an opaque occurrence coordinate
   for every supplied record. Use `--occurrence` when a native ID repeats, and
   `--after-occurrence` to continue a collection only when the ordered supplied
@@ -25,9 +32,7 @@ READ A SUPPLIED EXPORT
   same order. A named input path that does not exist is an error, and a
   conversation without a native ID is a gap rather than an invented identity.
   Exact titles are allowed; `--latest` is not, because supplied
-  exports do not establish a global newest session. A build without `zip`
-  keeps plain files and directories available and reports how to enable
-  the feature when a ZIP path is supplied.
+  exports do not establish a global newest session.
 
   CHAT ON STEROIDS LOCAL RECORDINGS
   `--input-format cos` reads the existing local COS `sessions/` directory,
@@ -134,8 +139,9 @@ READ A SUPPLIED EXPORT
 
   Source, member, pointer, and byte-span evidence stays attached to the
   normalized result. Scan, decoded, record, member, resident, and
-  serialized-output budgets are finite and configurable with `--scan-bytes`,
-  `--decoded-bytes`, `--record-bytes`, `--resident-bytes`, and `--output-bytes`.
+  serialized-output budgets default to finite safeguards and accept larger sizes
+  or `unlimited` / `off` with `--scan-bytes`, `--decoded-bytes`, `--record-bytes`,
+  `--resident-bytes`, and `--output-bytes`.
   Use `timeline <id> --input PATH --sizes` to inspect turn ordinals and sizes
   without hitting `--output-bytes`, then fetch slices with `show <id> --input
   PATH --turns FIRST..LAST` (or `--tail all` / `--full`, which lift the 100-turn

@@ -1,0 +1,9 @@
+{
+  "contract": "tapes-intake/1",
+  "profiles": {
+    "chatgpt-exporter/1": "89048a2dee3296a4b1754e2285d225eb671088930430b77471efa3df8b7c02a4",
+    "cos/1": "5f0e6d15a3482cdc09c4867ff5d5a6dd8bc0d1014656b881e673b469d022e5e0",
+    "openai-mapping/1": "0415c40cbda66343029d7d84810e3209f054ac712152a3b00cd563ef833d3f37",
+    "perplexity/1": "5628bb751db7567a5af187c3be961f4d2bf57d4e5c7b82f60a2f697bf1969c58"
+  }
+}

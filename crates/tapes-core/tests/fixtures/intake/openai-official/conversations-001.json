@@ -1,0 +1,3 @@
+[
+  {"conversation_id": "conv-chatgpt-003", "id": "conv-chatgpt-003", "title": "Second Shard Check", "create_time": 1765002000.0, "update_time": 1765002050.0, "default_model_slug": "gpt-5", "current_node": "n3-a1", "mapping": {"root3": {"id": "root3", "parent": null, "children": ["n3-u1"], "message": null}, "n3-u1": {"id": "n3-u1", "parent": "root3", "children": ["n3-a1"], "message": {"id": "n3-u1", "author": {"role": "user"}, "create_time": 1765002010.0, "content": {"content_type": "text", "parts": ["Check second shard."]}}}, "n3-a1": {"id": "n3-a1", "parent": "n3-u1", "children": [], "message": {"id": "n3-a1", "author": {"role": "assistant"}, "create_time": 1765002020.0, "content": {"content_type": "text", "parts": ["Second shard intact."]}}}}}
+]

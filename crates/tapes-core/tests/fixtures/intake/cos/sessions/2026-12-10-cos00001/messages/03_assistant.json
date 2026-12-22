@@ -1,0 +1,1 @@
+{"kind": "assistant_message", "messageId": "node-a2", "parentId": "node-u1", "seq": 3, "contentSeq": 2, "time": 1765000120000, "authoredAt": 1765000120000, "state": "final", "final": true, "message": {"text": "Agreed: retain transcripts and mark declined audio explicitly.", "chars": 62, "truncated": false}}

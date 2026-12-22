@@ -1,0 +1,28 @@
+{
+  "conversations": [
+    {
+      "context_uuid": "pplx-001",
+      "context_title": "Perplexity Synthetic Thread",
+      "collection_uuid": "col-001",
+      "mode": "concise",
+      "engine_mode": "pro",
+      "query_status": "COMPLETED",
+      "created_at": "2026-12-09T09:00:00Z",
+      "updated_at": "2026-12-09T09:05:00Z",
+      "entries": [
+        {
+          "entry_uuid": "pplx-e1",
+          "created_at": "2026-12-09T09:00:10Z",
+          "query": "What is BM25?",
+          "answer": "BM25 is a probabilistic lexical ranking function."
+        },
+        {
+          "entry_uuid": "pplx-e2",
+          "created_at": "2026-12-09T09:02:00Z",
+          "query": "How does FTS5 support it?",
+          "answer": "SQLite FTS5 provides a built-in bm25() auxiliary function."
+        }
+      ]
+    }
+  ]
+}

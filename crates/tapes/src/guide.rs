@@ -133,6 +133,10 @@ pub const GROUPS: &[Group] = &[
         title: "Other sources and launchers",
         topics: &[
             topic!("input", "ChatGPT and Perplexity exports"),
+            topic!(
+                "intake",
+                "Streamed tapes-intake/1 archival contract and profiles"
+            ),
             topic!("remote", "Another machine's sessions over ssh"),
             topic!(
                 "native-store",
