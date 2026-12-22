@@ -2014,7 +2014,11 @@ where
     }
     if exporter::is_html_name(name) {
         let prefix = read_prefix();
-        if is_mixed_account_html(name, &prefix) {
+        if is_mixed_account_html(name, &prefix)
+            || (manifest.is_some()
+                && !name.contains('/')
+                && name.eq_ignore_ascii_case("index.html"))
+        {
             return (
                 "mixed-account-html",
                 "unretained-by-default",

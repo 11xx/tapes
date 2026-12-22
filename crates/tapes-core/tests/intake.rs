@@ -906,3 +906,51 @@ fn streams_over_70mb_inline_base64_conversation_without_64mib_cap() {
         }
     }
 }
+
+#[test]
+fn openai_official_root_index_html_is_classified_as_mixed_account_html() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("openai-export");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(
+        root.join("export_manifest.json"),
+        br#"{"version":1,"logical_files":{"conversations.json":{"files":["conversations-000.json"],"sharded":false}},"export_files":[{"path":"conversations-000.json"},{"path":"index.html"}]}"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("conversations-000.json"),
+        br#"[{"id":"conv-idx","title":"Test","current_node":"n1","mapping":{"n1":{"id":"n1","parent":null,"message":{"id":"n1","author":{"role":"user"},"content":{"content_type":"text","parts":["hi"]}}}}}]"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("index.html"),
+        b"<!doctype html><html><head><title>Export</title></head><body></body></html>",
+    )
+    .unwrap();
+
+    let opts = IntakeOptions::new(vec![root], InputFormat::Openai);
+    let mut out = Vec::new();
+    intake::run(&opts, &mut out).unwrap();
+
+    let mut idx = 0usize;
+    let mut found_index = None;
+    while idx < out.len() {
+        let nl = out[idx..].iter().position(|&b| b == b'\n').unwrap() + idx;
+        let ev: Value = serde_json::from_slice(&out[idx..nl]).unwrap();
+        idx = nl + 1;
+        if ev["kind"] == "object" {
+            let n = ev["bytes"].as_u64().unwrap() as usize;
+            idx += n + 1;
+        } else if ev["kind"] == "container" {
+            for m in ev["members"].as_array().unwrap() {
+                if m["name"] == "index.html" {
+                    found_index = Some(m.clone());
+                }
+            }
+        }
+    }
+    let m = found_index.expect("index.html member must appear in container inventory");
+    assert_eq!(m["role"], "mixed-account-html");
+    assert_eq!(m["disposition_hint"], "unretained-by-default");
+    assert_eq!(m["mixed_conversations"], true);
+}
