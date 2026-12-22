@@ -874,6 +874,8 @@ fn session_record(
         path.display().to_string(),
         scope,
     );
+    source.service = Some("chatgpt".to_owned());
+    source.route = Some("cos".to_owned());
     source.producer_authority = Some(ScopeAuthority::Declared);
     source.location = Some(SourceLocation {
         locator: path.display().to_string(),

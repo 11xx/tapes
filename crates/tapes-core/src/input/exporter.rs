@@ -26,7 +26,7 @@ const MAX_HTML_SCAN_DEPTH: usize = 256;
 
 /// Outcome of attempting to parse a Markdown or HTML file as a ChatGPT Exporter
 /// conversation export.
-pub(super) enum ExporterDocument {
+pub(crate) enum ExporterDocument {
     /// The file does not match ChatGPT Exporter's document structure and may be
     /// skipped cleanly when scanning a directory or archive under `auto`.
     NotMatched,
@@ -37,14 +37,14 @@ pub(super) enum ExporterDocument {
     Parsed(Box<NormalizedRecord>),
 }
 
-pub(super) fn is_markdown_name(name: &str) -> bool {
+pub(crate) fn is_markdown_name(name: &str) -> bool {
     Path::new(name)
         .extension()
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown"))
 }
 
-pub(super) fn is_html_name(name: &str) -> bool {
+pub(crate) fn is_html_name(name: &str) -> bool {
     Path::new(name)
         .extension()
         .and_then(|ext| ext.to_str())
@@ -87,7 +87,7 @@ pub(super) fn looks_like_html_prefix(prefix: &[u8]) -> bool {
 /// (`#### You:` alongside `#### ChatGPT:`). Under declared `chatgpt-exporter`,
 /// prompt-headings mode (`**You:**` / `**ChatGPT:**`) without frontmatter is
 /// also accepted.
-pub(super) fn parse_markdown_document(bytes: &[u8], declared: bool) -> ExporterDocument {
+pub(crate) fn parse_markdown_document(bytes: &[u8], declared: bool) -> ExporterDocument {
     let Ok(raw) = std::str::from_utf8(bytes) else {
         return ExporterDocument::Malformed("markdown document is not valid UTF-8".to_owned());
     };
@@ -317,7 +317,7 @@ pub(super) fn parse_markdown_document(bytes: &[u8], declared: bool) -> ExporterD
 /// (`class="conversation-item"` and `class="conversation-content"`, plus the
 /// header/exporter signature under `auto`), so official OpenAI `chat.html`
 /// exports and arbitrary HTML pages are never mistaken for this format.
-pub(super) fn parse_html_document(bytes: &[u8], declared: bool) -> ExporterDocument {
+pub(crate) fn parse_html_document(bytes: &[u8], declared: bool) -> ExporterDocument {
     let Ok(raw) = std::str::from_utf8(bytes) else {
         return ExporterDocument::Malformed("HTML document is not valid UTF-8".to_owned());
     };

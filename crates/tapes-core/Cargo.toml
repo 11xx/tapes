@@ -11,7 +11,7 @@ keywords = ["sessions", "transcripts", "agents", "jsonl"]
 categories = ["development-tools", "parser-implementations"]
 
 [features]
-default = []
+default = ["zip"]
 zip = ["dep:zip"]
 
 [dependencies]

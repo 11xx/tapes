@@ -327,6 +327,14 @@ pub struct SourceLocation {
 pub struct SourceDescriptor {
     pub kind: SourceKind,
     pub origin: String,
+    /// The upstream service that hosted the conversation (such as `chatgpt` or
+    /// `perplexity`), kept separate from the acquisition `route`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<String>,
+    /// The acquisition route through which the conversation was captured
+    /// (`openai-export`, `chatgpt-exporter`, `perplexity`, `cos`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recorded_harness: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -354,6 +362,8 @@ impl SourceDescriptor {
         Self {
             kind: SourceKind::InstalledRecording,
             origin: harness.to_owned(),
+            service: None,
+            route: None,
             recorded_harness: Some(harness.to_owned()),
             scope: None,
             representation: format!("{harness}-recording"),
@@ -379,6 +389,8 @@ impl SourceDescriptor {
         Self {
             kind: SourceKind::SuppliedExport,
             origin: origin.to_owned(),
+            service: None,
+            route: None,
             recorded_harness: None,
             scope,
             representation: representation.to_owned(),

@@ -11,7 +11,7 @@ keywords = ["cli", "sessions", "transcripts", "agents"]
 categories = ["command-line-utilities", "development-tools"]
 
 [features]
-default = []
+default = ["zip"]
 zip = ["agent-tapes-core/zip", "dep:zip"]
 
 [dependencies]
@@ -22,7 +22,7 @@ libc.workspace = true
 humantime.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-agent-tapes-core.workspace = true
+agent-tapes-core = { workspace = true, default-features = false }
 zip = { workspace = true, optional = true }
 
 [dev-dependencies]

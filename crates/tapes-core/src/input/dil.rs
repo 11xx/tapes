@@ -20,7 +20,7 @@ const MAX_EXPANDED_BYTES: usize = 512 * 1024;
 const MAX_EXTRACTED_PARTS: usize = 64;
 const MAX_TAG_ITERATIONS: usize = 8_192;
 
-pub(super) struct ProjectedOpenAiText {
+pub(crate) struct ProjectedOpenAiText {
     pub text: String,
     pub parts: Vec<ContentPart>,
     pub artifacts: Vec<ArtifactReference>,
@@ -41,7 +41,7 @@ struct ResolvedAsyncImage {
 
 /// Project one OpenAI `text` message's joined text alongside its metadata into
 /// clean readable Markdown plus typed visual, widget, media, and citation parts.
-pub(super) fn project_text_message(
+pub(crate) fn project_text_message(
     raw_text: &str,
     message: &Value,
     node_pointer: &str,

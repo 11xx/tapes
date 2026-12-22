@@ -23,5 +23,5 @@ sha2 = { version = "0.10", default-features = false }
 tempfile = "3.10"
 toml = { version = "1", default-features = false, features = ["display", "parse", "serde", "std"] }
 zip = { version = "2.2", default-features = false, features = ["deflate"] }
-agent-tapes-core = { path = "crates/tapes-core", version = "2026.9.29" }
+agent-tapes-core = { path = "crates/tapes-core", version = "2026.9.29", default-features = false }
 agent-tapes-discovery = { path = "crates/tapes-discovery", version = "2026.9.29" }

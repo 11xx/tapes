@@ -12,6 +12,59 @@ use std::str::FromStr;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ByteSize(u64);
 
+/// A byte safeguard that may be a finite [`ByteSize`] or disabled (`unlimited` / `off`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ByteBound {
+    Limited(ByteSize),
+    #[default]
+    Unlimited,
+}
+
+impl ByteBound {
+    pub const fn limited(bytes: u64) -> Self {
+        Self::Limited(ByteSize::new(bytes))
+    }
+
+    pub const fn get(self) -> u64 {
+        match self {
+            Self::Limited(size) => size.get(),
+            Self::Unlimited => u64::MAX,
+        }
+    }
+
+    pub const fn as_option(self) -> Option<u64> {
+        match self {
+            Self::Limited(size) => Some(size.get()),
+            Self::Unlimited => None,
+        }
+    }
+
+    pub const fn is_unlimited(self) -> bool {
+        matches!(self, Self::Unlimited)
+    }
+}
+
+impl fmt::Display for ByteBound {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Limited(size) => write!(formatter, "{size}"),
+            Self::Unlimited => formatter.write_str("unlimited"),
+        }
+    }
+}
+
+impl FromStr for ByteBound {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let trimmed = text.trim();
+        if trimmed.eq_ignore_ascii_case("unlimited") || trimmed.eq_ignore_ascii_case("off") {
+            return Ok(Self::Unlimited);
+        }
+        trimmed.parse::<ByteSize>().map(Self::Limited)
+    }
+}
+
 const BINARY_UNITS: [&str; 4] = ["KiB", "MiB", "GiB", "TiB"];
 const EXAMPLES: &str = "use a byte count or a size such as 64KiB, 8m, or 1GB";
 

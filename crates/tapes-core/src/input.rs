@@ -6,8 +6,8 @@
 //! falls back to installed stores.
 
 mod cos;
-mod dil;
-mod exporter;
+pub(crate) mod dil;
+pub(crate) mod exporter;
 mod openai;
 
 use std::cell::Cell;
@@ -45,11 +45,7 @@ pub const DEFAULT_DECODED_BYTES: u64 = 512 * 1024 * 1024;
 pub const DEFAULT_RECORD_BYTES: u64 = 8 * 1024 * 1024;
 pub const DEFAULT_OUTPUT_BYTES: u64 = 16 * 1024 * 1024;
 pub const DEFAULT_RESIDENT_BYTES: u64 = 512 * 1024 * 1024;
-pub const MAX_SCAN_BYTES: u64 = 8 * 1024 * 1024 * 1024;
-pub const MAX_DECODED_BYTES: u64 = 8 * 1024 * 1024 * 1024;
-pub const MAX_RECORD_BYTES: u64 = 64 * 1024 * 1024;
-pub const MAX_OUTPUT_BYTES: u64 = 64 * 1024 * 1024;
-pub const MAX_RESIDENT_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+pub const UNLIMITED_BYTES: u64 = u64::MAX;
 pub const MAX_MEMBERS: usize = 10_000;
 pub const MAX_DEPTH: usize = 128;
 pub const MAX_ARTIFACT_BODY_CHARS: usize = content::MAX_ARTIFACT_BODY_CHARS;
@@ -126,18 +122,15 @@ impl InputOptions {
         if self.paths.is_empty() {
             bail!("at least one --input path is required");
         }
-        for (name, value, maximum) in [
-            ("scan bytes", self.scan_bytes, MAX_SCAN_BYTES),
-            ("decoded bytes", self.decoded_bytes, MAX_DECODED_BYTES),
-            ("record bytes", self.record_bytes, MAX_RECORD_BYTES),
-            ("output bytes", self.output_bytes, MAX_OUTPUT_BYTES),
-            ("resident bytes", self.resident_bytes, MAX_RESIDENT_BYTES),
+        for (name, value) in [
+            ("scan bytes", self.scan_bytes),
+            ("decoded bytes", self.decoded_bytes),
+            ("record bytes", self.record_bytes),
+            ("output bytes", self.output_bytes),
+            ("resident bytes", self.resident_bytes),
         ] {
-            if value == 0 || value > maximum {
-                bail!(
-                    "input {name} must be between 1 and {}",
-                    crate::byte_size::ByteSize::new(maximum)
-                );
+            if value == 0 {
+                bail!("input {name} must be at least 1 byte (or `unlimited`)");
             }
         }
         if self.occurrence.is_some() && self.after_occurrence.is_some() {
@@ -217,12 +210,14 @@ impl InputBackend {
 /// Enforce the supplied-input `--output-bytes` budget on a finalized transcript
 /// (after any `--turns`, kind filter, `--tail`, or `--turn-chars` narrowing).
 pub fn check_output_bytes(transcript: &Transcript, limit: u64) -> Result<()> {
+    if limit == UNLIMITED_BYTES {
+        return Ok(());
+    }
     let output_bytes = serde_json::to_vec(transcript)?.len() as u64;
     if output_bytes > limit {
         bail!(
             "serialized supplied transcript is {output_bytes} bytes, above the --output-bytes limit of {limit} \
-             (narrow with --tail N, --turns FIRST..LAST, --turn-chars N, or raise --output-bytes up to {})",
-            crate::model::human_bytes(MAX_OUTPUT_BYTES)
+             (narrow with --tail N, --turns FIRST..LAST, --turn-chars N, or raise --output-bytes / pass `--output-bytes unlimited`)"
         );
     }
     Ok(())
@@ -703,6 +698,11 @@ impl Budget {
     }
 
     fn charge_scan(&self, amount: u64) -> io::Result<()> {
+        if self.scan_limit == UNLIMITED_BYTES {
+            self.scan_used
+                .set(self.scan_used.get().saturating_add(amount));
+            return Ok(());
+        }
         let next = self
             .scan_used
             .get()
@@ -717,6 +717,11 @@ impl Budget {
     }
 
     fn charge_decoded(&self, amount: u64) -> io::Result<()> {
+        if self.decoded_limit == UNLIMITED_BYTES {
+            self.decoded_used
+                .set(self.decoded_used.get().saturating_add(amount));
+            return Ok(());
+        }
         let next = self
             .decoded_used
             .get()
@@ -731,6 +736,11 @@ impl Budget {
     }
 
     fn reserve_resident(&self, amount: u64) -> bool {
+        if self.resident_limit == UNLIMITED_BYTES {
+            self.resident_used
+                .set(self.resident_used.get().saturating_add(amount));
+            return true;
+        }
         let Some(next) = self.resident_used.get().checked_add(amount) else {
             return false;
         };
@@ -1857,6 +1867,13 @@ fn record_to_occurrence(
         value,
         authority: ScopeAuthority::Declared,
     });
+    let (service, route) = match format {
+        InputFormat::Openai => ("chatgpt", "openai-export"),
+        InputFormat::ChatgptExporter => ("chatgpt", "chatgpt-exporter"),
+        InputFormat::Perplexity => ("perplexity", "perplexity"),
+        InputFormat::Cos => ("chatgpt", "cos"),
+        InputFormat::Auto => unreachable!(),
+    };
     let mut source = SourceDescriptor::supplied(
         source_origin,
         representation,
@@ -1864,6 +1881,8 @@ fn record_to_occurrence(
         locator.to_owned(),
         scope,
     );
+    source.service = Some(service.to_owned());
+    source.route = Some(route.to_owned());
     source.producer_authority = producer_authority;
     source.location = Some(SourceLocation {
         locator: locator.to_owned(),
@@ -1997,18 +2016,18 @@ fn record_to_occurrence(
     });
 }
 
-pub(super) struct NormalizedRecord {
-    pub(super) id: Option<String>,
-    pub(super) title: Option<String>,
-    pub(super) started_at: Option<DateTime<Utc>>,
-    pub(super) last_activity_at: Option<DateTime<Utc>>,
-    pub(super) directory: Option<PathBuf>,
-    pub(super) model: Option<Model>,
-    pub(super) metadata: Option<SessionMetadata>,
-    pub(super) turns: Vec<Turn>,
-    pub(super) artifacts: Vec<ArtifactReference>,
-    pub(super) graph: Option<ConversationGraph>,
-    pub(super) notes: Vec<String>,
+pub(crate) struct NormalizedRecord {
+    pub(crate) id: Option<String>,
+    pub(crate) title: Option<String>,
+    pub(crate) started_at: Option<DateTime<Utc>>,
+    pub(crate) last_activity_at: Option<DateTime<Utc>>,
+    pub(crate) directory: Option<PathBuf>,
+    pub(crate) model: Option<Model>,
+    pub(crate) metadata: Option<SessionMetadata>,
+    pub(crate) turns: Vec<Turn>,
+    pub(crate) artifacts: Vec<ArtifactReference>,
+    pub(crate) graph: Option<ConversationGraph>,
+    pub(crate) notes: Vec<String>,
 }
 
 fn normalize_value(value: &Value, format: InputFormat) -> Result<Option<NormalizedRecord>> {
