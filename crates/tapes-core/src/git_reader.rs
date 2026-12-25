@@ -38,8 +38,11 @@ use chrono::{DateTime, Utc};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-/// How many `diff-tree` reads the diffs of a commit set are shared among.
-const DIFF_SHARDS: usize = 64;
+/// Minimum commits placed in a single `diff-tree` shard before splitting.
+const MIN_COMMITS_PER_DIFF_SHARD: usize = 16;
+
+/// Maximum `diff-tree` shards a commit set is split across.
+const MAX_DIFF_SHARDS: usize = 16;
 
 /// The threads a read ahead of its reader takes.
 const READ_AHEAD_WORKERS: usize = 4;
@@ -1308,13 +1311,6 @@ impl GitReader {
         shas: &[String],
         stop: Option<&AtomicBool>,
     ) -> Result<HashMap<String, Changes>> {
-        // Shards small enough that every core has several to take, each
-        // striding the set: large commits come in runs, and a shard holding a
-        // run would finish long after the rest.
-        let count = shas.len().min(DIFF_SHARDS);
-        let shards: Vec<Vec<String>> = (0..count)
-            .map(|first| shas.iter().skip(first).step_by(count).cloned().collect())
-            .collect();
         // A read ahead leaves most of the processor to the reads it is
         // ahead of.
         let workers = if stop.is_some() {
@@ -1322,6 +1318,13 @@ impl GitReader {
         } else {
             crate::parallel::MAX_WORKERS
         };
+        let parallelism = thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+        // Scale shards with commit count while bounding by worker and core
+        // ceilings, striding the set so runs of large commits spread evenly.
+        let count = diff_shard_count(shas.len(), workers, parallelism);
+        let shards: Vec<Vec<String>> = (0..count)
+            .map(|first| shas.iter().skip(first).step_by(count).cloned().collect())
+            .collect();
         let read = crate::parallel::map_waiting(workers, &shards, |shard| {
             if stop.is_some_and(|stop| stop.load(Ordering::Relaxed)) {
                 return Ok(None);
@@ -1532,6 +1535,9 @@ impl GitReader {
             .env_remove("GIT_DIR")
             .env_remove("GIT_WORK_TREE")
             .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_COMMON_DIR")
+            .env_remove("GIT_OBJECT_DIRECTORY")
+            .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
             .envs(self.environment.iter().map(|(k, v)| (k, v)))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -1691,6 +1697,20 @@ fn parse_trailers(block: &str) -> Trailers {
         }
     }
     trailers
+}
+
+/// Choose how many `diff-tree` shards to split `commits` across given the
+/// worker limit and available machine parallelism.
+fn diff_shard_count(commits: usize, max_workers: usize, parallelism: usize) -> usize {
+    if commits == 0 {
+        return 0;
+    }
+    let worker_cap = max_workers
+        .min(parallelism.max(1))
+        .clamp(1, MAX_DIFF_SHARDS);
+    commits
+        .div_ceil(MIN_COMMITS_PER_DIFF_SHARD)
+        .clamp(1, worker_cap)
 }
 
 /// The shas of the commits whose changes are read, each once, in order: a
@@ -2046,5 +2066,63 @@ mod tests {
         assert!(!partial.paths[0].digests_truncated);
         assert!(partial.paths[1].digests_truncated);
         assert!(partial.paths[2].digests_truncated);
+    }
+
+    #[test]
+    fn diff_shard_count_scales_with_commit_count_and_caps_parallelism() {
+        assert_eq!(diff_shard_count(0, 16, 16), 0);
+        assert_eq!(diff_shard_count(1, 16, 16), 1);
+        assert_eq!(diff_shard_count(MIN_COMMITS_PER_DIFF_SHARD, 16, 16), 1);
+        assert_eq!(diff_shard_count(MIN_COMMITS_PER_DIFF_SHARD + 1, 16, 16), 2);
+        assert_eq!(diff_shard_count(64, 16, 16), 4);
+        assert_eq!(diff_shard_count(2_000, 16, 64), MAX_DIFF_SHARDS);
+        assert_eq!(diff_shard_count(2_000, 16, 4), 4);
+        assert_eq!(
+            diff_shard_count(2_000, READ_AHEAD_WORKERS, 16),
+            READ_AHEAD_WORKERS
+        );
+        assert_eq!(diff_shard_count(10, 0, 0), 1);
+    }
+
+    #[test]
+    fn command_scrubs_enclosing_git_environment_variables() {
+        let reader = GitReader {
+            program: OsString::from("git"),
+            directory: PathBuf::from("/tmp/repo"),
+            environment: vec![(
+                OsString::from("GIT_CONFIG_GLOBAL"),
+                OsString::from("/dev/null"),
+            )],
+            limits: Limits::default(),
+            ahead: Arc::default(),
+        };
+        let command = reader.command(&["status"]);
+        let envs: HashMap<&OsStr, Option<&OsStr>> = command.get_envs().collect();
+        for scrubbed in [
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+            "GIT_COMMON_DIR",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        ] {
+            assert_eq!(
+                envs.get(OsStr::new(scrubbed)),
+                Some(&None),
+                "{scrubbed} must be removed from git child environment"
+            );
+        }
+        assert_eq!(
+            envs.get(OsStr::new("GIT_OPTIONAL_LOCKS")),
+            Some(&Some(OsStr::new("0")))
+        );
+        assert_eq!(
+            envs.get(OsStr::new("GIT_TERMINAL_PROMPT")),
+            Some(&Some(OsStr::new("0")))
+        );
+        assert_eq!(
+            envs.get(OsStr::new("GIT_CONFIG_GLOBAL")),
+            Some(&Some(OsStr::new("/dev/null")))
+        );
     }
 }

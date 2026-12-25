@@ -1,6 +1,6 @@
 use crate::{DiscoveryError, Harness, IdentityBasis, NativeSession, NativeStore};
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, ReadDir};
 use std::io::{self, Read};
 use std::mem::size_of;
@@ -50,7 +50,11 @@ struct FileEntry {
 struct Walk {
     /// Which of its catalog's walks this is, counting from one.
     generation: usize,
+    /// Candidate files sorted newest modification time first, then by path.
     entries: Vec<FileEntry>,
+    /// Indices into `entries` keyed by native filename identity, preserving
+    /// discovery order for each identity.
+    by_filename_id: HashMap<String, Vec<usize>>,
     scanned: usize,
     complete: bool,
     failures: Vec<DiscoveryError>,
@@ -63,11 +67,27 @@ impl Walk {
         Self {
             generation: 0,
             entries: Vec::new(),
+            by_filename_id: HashMap::new(),
             scanned: 0,
             complete: true,
             failures: Vec::new(),
             retained: 0,
             entry_limit,
+        }
+    }
+
+    fn finalize(&mut self, harness: Harness) {
+        self.entries.sort_by(|left, right| {
+            right
+                .modified
+                .cmp(&left.modified)
+                .then(left.path.cmp(&right.path))
+        });
+        self.by_filename_id.clear();
+        for (index, entry) in self.entries.iter().enumerate() {
+            if let Some(id) = filename_id(harness, &entry.path) {
+                self.by_filename_id.entry(id).or_default().push(index);
+            }
         }
     }
 
@@ -104,9 +124,16 @@ impl Walk {
 /// which starts with a new catalog. Nothing is persisted. A catalog belongs
 /// to the store root it first walked; a store with another root walks for
 /// itself.
+#[derive(Debug)]
+struct CachedWalk {
+    root: PathBuf,
+    harness: Harness,
+    walk: Arc<Walk>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct StoreCatalog {
-    walked: Arc<Mutex<Option<(PathBuf, Walk)>>>,
+    walked: Arc<Mutex<Option<CachedWalk>>>,
     walks: Arc<AtomicUsize>,
 }
 
@@ -134,38 +161,51 @@ impl StoreCatalog {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .as_ref()
-            .map(|(_, walked)| walked.generation)
+            .map(|cached| cached.walk.generation)
     }
 
     /// The shared walk of `root`, and whether this call took it.
-    fn walk(&self, store: &NativeStore, root: &Path) -> (Walk, bool) {
+    fn walk(&self, store: &NativeStore, root: &Path) -> (Arc<Walk>, bool) {
         let mut walked = self
             .walked
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         match &*walked {
-            Some((walked_root, shared)) if walked_root == root => (shared.clone(), false),
-            Some(_) => (self.counted(store, root), true),
+            Some(cached) if cached.root == root && cached.harness == store.harness() => {
+                (Arc::clone(&cached.walk), false)
+            }
+            Some(_) => {
+                drop(walked);
+                (Arc::new(self.counted(store, root)), true)
+            }
             None => {
-                let taken = self.counted(store, root);
-                *walked = Some((root.to_owned(), taken.clone()));
+                let taken = Arc::new(self.counted(store, root));
+                *walked = Some(CachedWalk {
+                    root: root.to_owned(),
+                    harness: store.harness(),
+                    walk: Arc::clone(&taken),
+                });
                 (taken, true)
             }
         }
     }
 
     /// Walk `root` again, replacing the shared walk when it is this root's.
-    fn rewalk(&self, store: &NativeStore, root: &Path) -> Walk {
+    fn rewalk(&self, store: &NativeStore, root: &Path) -> Arc<Walk> {
         let mut walked = self
             .walked
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let taken = self.counted(store, root);
+        let taken = Arc::new(self.counted(store, root));
         if walked
             .as_ref()
-            .is_none_or(|(walked_root, _)| walked_root == root)
+            .is_none_or(|cached| cached.root == root && cached.harness == store.harness())
         {
-            *walked = Some((root.to_owned(), taken.clone()));
+            *walked = Some(CachedWalk {
+                root: root.to_owned(),
+                harness: store.harness(),
+                walk: Arc::clone(&taken),
+            });
         }
         taken
     }
@@ -192,7 +232,7 @@ pub(crate) fn candidates_in_walk(
 ) -> (CandidatePage, Option<usize>) {
     let walked = store.root().map(|root| catalog.walk(store, root).0);
     let generation = walked.as_ref().map(|walked| walked.generation);
-    let page = match (store.file(), walked) {
+    let page = match (store.file(), walked.as_deref()) {
         (Some(path), Some(walked)) => merge_candidate_pages(
             store,
             explicit_file_candidates(store, path, limit),
@@ -206,23 +246,17 @@ pub(crate) fn candidates_in_walk(
     (page, generation)
 }
 
-fn candidates_from_root(store: &NativeStore, mut walk: Walk, limit: usize) -> CandidatePage {
+fn candidates_from_root(store: &NativeStore, walk: &Walk, limit: usize) -> CandidatePage {
     if walk.entries.is_empty() && walk.failures.is_empty() {
         return CandidatePage {
             records: Vec::new(),
             scanned: 0,
             visited_entries: walk.scanned,
             complete: walk.complete,
-            failures: walk.failures,
+            failures: Vec::new(),
             unreadable_ids: Vec::new(),
         };
     }
-    walk.entries.sort_by(|left, right| {
-        right
-            .modified
-            .cmp(&left.modified)
-            .then(left.path.cmp(&right.path))
-    });
 
     let mut retained = walk.retained;
     let mut page = CandidatePage {
@@ -230,14 +264,14 @@ fn candidates_from_root(store: &NativeStore, mut walk: Walk, limit: usize) -> Ca
         scanned: 0,
         visited_entries: walk.scanned,
         complete: walk.complete,
-        failures: walk.failures,
+        failures: walk.failures.clone(),
         unreadable_ids: Vec::new(),
     };
     let limit = limit.min(MAX_VISITED_ENTRIES);
     let mut seen = HashSet::<String>::new();
     let entry_count = walk.entries.len();
     let mut inspected = 0;
-    for entry in walk.entries {
+    for entry in &walk.entries {
         if inspected >= limit {
             page.complete = false;
             page_failure(
@@ -476,10 +510,10 @@ fn locate_in(
     let directory = match store.root() {
         Some(root) => {
             let (walked, fresh) = catalog.walk(store, root);
-            match locate_exact_using(store, walked, id, probe) {
+            match locate_exact_using(store, &walked, id, probe) {
                 Ok(Some(session)) => Ok(Some(session)),
                 _ if named && !fresh => {
-                    locate_exact_using(store, catalog.rewalk(store, root), id, probe)
+                    locate_exact_using(store, &catalog.rewalk(store, root), id, probe)
                 }
                 missed => missed,
             }
@@ -538,24 +572,11 @@ fn explicit_file_candidates(store: &NativeStore, path: &Path, limit: usize) -> C
 
 fn locate_exact_using(
     store: &NativeStore,
-    walked: Walk,
+    walked: &Walk,
     id: &str,
     mut inspect: impl FnMut(&NativeStore, &Path) -> Result<Option<NativeSession>, DiscoveryError>,
 ) -> Result<Option<NativeSession>, DiscoveryError> {
-    let mut entries = walked.entries;
-    entries.sort_by(|left, right| {
-        right
-            .modified
-            .cmp(&left.modified)
-            .then(left.path.cmp(&right.path))
-    });
-    let first_failure = walked.failures.into_iter().next();
-    let mut filename_matches = Vec::new();
-    for (index, entry) in entries.iter().enumerate() {
-        if filename_id(store.harness(), &entry.path).as_deref() == Some(id) {
-            filename_matches.push(index);
-        }
-    }
+    let filename_matches = walked.by_filename_id.get(id).map_or(&[][..], Vec::as_slice);
     if filename_matches.len() > MAX_EXACT_FILENAME_CANDIDATES {
         return Err(DiscoveryError::BoundExhausted {
             coordinate: store.coordinate(),
@@ -564,8 +585,8 @@ fn locate_exact_using(
     }
     let mut mismatch = None;
     let mut read_failure = None;
-    for index in filename_matches {
-        let path = &entries[index].path;
+    for &index in filename_matches {
+        let path = &walked.entries[index].path;
         match inspect(store, path).and_then(|session| exact_identity(store, path, id, session)) {
             Ok(Some(session)) => return Ok(Some(session)),
             Err(error @ DiscoveryError::IdentityMismatch { .. }) => {
@@ -577,7 +598,10 @@ fn locate_exact_using(
             }
         }
     }
-    if let Some(error) = mismatch.or(read_failure).or(first_failure) {
+    if let Some(error) = mismatch
+        .or(read_failure)
+        .or_else(|| walked.failures.first().cloned())
+    {
         return Err(error);
     }
     Ok(None)
@@ -615,6 +639,7 @@ fn walk_with_entry_limit(store: &NativeStore, root: &Path, entry_limit: usize) -
         Harness::Codex | Harness::Pi => visit_tree(store, root, 0, &mut walk, &mut visited),
         Harness::Antigravity | Harness::OpenCode => {}
     }
+    walk.finalize(store.harness());
     walk
 }
 
@@ -1431,7 +1456,7 @@ mod tests {
         let path = write(&root, "project/id.jsonl", "{\"sessionId\":\"id\"}\n");
         let store = NativeStore::claude(root);
         let root = store.root().unwrap();
-        let error = locate_exact_using(&store, walk(&store, root), "id", |store, path| {
+        let error = locate_exact_using(&store, &walk(&store, root), "id", |store, path| {
             probe_with_open(store, path, |_| {
                 Err(io::Error::from(io::ErrorKind::PermissionDenied))
             })
@@ -1471,7 +1496,7 @@ mod tests {
         }
         let store = NativeStore::pi(&root);
         let mut opened = 0;
-        let error = locate_exact_using(&store, walk(&store, &root), "id", |store, path| {
+        let error = locate_exact_using(&store, &walk(&store, &root), "id", |store, path| {
             opened += 1;
             if opened == 1 {
                 probe(store, path)
@@ -1499,7 +1524,7 @@ mod tests {
         }
         let store = NativeStore::pi(&root);
         let mut inspected = 0;
-        let result = locate_exact_using(&store, walk(&store, &root), "id", |store, path| {
+        let result = locate_exact_using(&store, &walk(&store, &root), "id", |store, path| {
             inspected += 1;
             match inspected {
                 1 => {
@@ -1692,7 +1717,7 @@ mod tests {
         let mut prefix_openings = 0;
         for query in ["00000000-0000", "000000000001"] {
             assert!(
-                locate_exact_using(&store, walk(&store, root), query, |_, _| {
+                locate_exact_using(&store, &walk(&store, root), query, |_, _| {
                     prefix_openings += 1;
                     Ok(None)
                 })
@@ -1704,7 +1729,7 @@ mod tests {
 
         let target = ids.last().unwrap();
         let mut exact_openings = 0;
-        let session = locate_exact_using(&store, walk(&store, root), target, |store, path| {
+        let session = locate_exact_using(&store, &walk(&store, root), target, |store, path| {
             exact_openings += 1;
             probe(store, path)
         })
@@ -1935,5 +1960,137 @@ mod tests {
         );
         assert_eq!(codex_filename_id("rollout-2026-01-01T00-00-00-"), None);
         assert_eq!(codex_filename_id("rollout-2026-01-01T00-00-00-000Z"), None);
+    }
+
+    #[test]
+    fn store_catalog_preserves_lookup_order_and_invalidates_on_rewalk() {
+        let temp = Temp::new();
+        let root = temp.path().join("pi");
+        let id = "session-ordered";
+        let tie_id = "session-tie";
+        let body = format!("{{\"type\":\"session\",\"id\":\"{id}\"}}\n");
+        let tie_body = format!("{{\"type\":\"session\",\"id\":\"{tie_id}\"}}\n");
+
+        let older = write(
+            &root,
+            &format!("2026-01-01T00-00-00-000Z_{id}.jsonl"),
+            &body,
+        );
+        let newer = write(
+            &root,
+            &format!("2026-01-02T00-00-00-000Z_{id}.jsonl"),
+            &body,
+        );
+        let tie_b = write(
+            &root,
+            &format!("b/2026-01-03T00-00-00-000Z_{tie_id}.jsonl"),
+            &tie_body,
+        );
+        let tie_a = write(
+            &root,
+            &format!("a/2026-01-03T00-00-00-000Z_{tie_id}.jsonl"),
+            &tie_body,
+        );
+
+        let set_mtime = |path: &Path, secs: u64| {
+            File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_times(
+                    fs::FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(secs)),
+                )
+                .unwrap();
+        };
+        set_mtime(&older, 10);
+        set_mtime(&newer, 20);
+        set_mtime(&tie_a, 15);
+        set_mtime(&tie_b, 15);
+
+        let store = NativeStore::pi(&root);
+        let catalog = StoreCatalog::new();
+        assert_eq!(catalog.generation(), None);
+
+        // Newest modification time wins for the same id; equal mtimes break ties
+        // by ascending path. Both share the first indexed walk.
+        assert_eq!(
+            store
+                .locate_exact_in(&catalog, id)
+                .unwrap()
+                .unwrap()
+                .locator(),
+            Some(newer.as_path())
+        );
+        assert_eq!(
+            store
+                .locate_exact_in(&catalog, tie_id)
+                .unwrap()
+                .unwrap()
+                .locator(),
+            Some(tie_a.as_path())
+        );
+        let first_page = store.candidates_in(&catalog, 10);
+        assert_eq!(
+            first_page
+                .records
+                .iter()
+                .map(|session| session.locator().unwrap())
+                .collect::<Vec<_>>(),
+            vec![newer.as_path(), tie_a.as_path()]
+        );
+        assert_eq!(catalog.walks(), 1);
+        assert_eq!(catalog.generation(), Some(1));
+
+        // Mutating mtimes and writing a new session does not invalidate
+        // un-named exact lookups, preserving single-walk snapshot semantics.
+        let late_id = "session-late";
+        let late = write(
+            &root,
+            &format!("2026-01-04T00-00-00-000Z_{late_id}.jsonl"),
+            &format!("{{\"type\":\"session\",\"id\":\"{late_id}\"}}\n"),
+        );
+        set_mtime(&older, 30);
+        set_mtime(&late, 40);
+        assert!(store.locate_exact_in(&catalog, late_id).unwrap().is_none());
+        assert_eq!(
+            store
+                .locate_exact_in(&catalog, id)
+                .unwrap()
+                .unwrap()
+                .locator(),
+            Some(newer.as_path())
+        );
+        assert_eq!(catalog.walks(), 1);
+
+        // A named lookup miss invalidates the shared walk and rebuilds both the
+        // sorted candidate order and the filename-id index.
+        assert_eq!(
+            store
+                .locate_named_in(&catalog, late_id)
+                .unwrap()
+                .unwrap()
+                .locator(),
+            Some(late.as_path())
+        );
+        assert_eq!(catalog.walks(), 2);
+        assert_eq!(catalog.generation(), Some(2));
+        assert_eq!(
+            store
+                .locate_exact_in(&catalog, id)
+                .unwrap()
+                .unwrap()
+                .locator(),
+            Some(older.as_path())
+        );
+        let refreshed_page = store.candidates_in(&catalog, 10);
+        assert_eq!(
+            refreshed_page
+                .records
+                .iter()
+                .map(|session| session.locator().unwrap())
+                .collect::<Vec<_>>(),
+            vec![late.as_path(), older.as_path(), tie_a.as_path()]
+        );
+        assert_eq!(catalog.walks(), 2);
     }
 }

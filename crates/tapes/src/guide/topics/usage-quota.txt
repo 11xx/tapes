@@ -110,6 +110,6 @@ QUOTA WINDOWS, ALLOWANCE RATES AND FORECASTS
   percent per minute with N lanes at once (each lane's percent over its
   group's median duration; all of them at once by default), the minutes
   until the window is spent at that pace, and whether that comes before the
-  reset. A bound the measurements leave open is null. A model and variant
+  reset. A bound the measurements leave open is absent. A model and variant
   with no measured lanes refuses, naming it; a Claude forecast refuses,
   since Claude records no used percent.

@@ -47,6 +47,8 @@ pub struct CodexBackend {
     catalog: StoreCatalog,
     /// The child headers of the catalog's walk, shared like the catalog.
     lineage: LineageIndex,
+    /// Maximum newest candidate recordings probed when building `lineage`.
+    lineage_probe_limit: usize,
     /// How much of a recording's end a transcript read takes.
     read_bytes: u64,
 }
@@ -71,6 +73,7 @@ impl CodexBackend {
             store: Some(NativeStore::codex(root)),
             catalog: StoreCatalog::new(),
             lineage: LineageIndex::default(),
+            lineage_probe_limit: MAX_LINEAGE_PROBES,
             read_bytes: super::DEFAULT_READ_BYTES,
             native_root: None,
         }
@@ -81,8 +84,17 @@ impl CodexBackend {
             store,
             catalog: StoreCatalog::new(),
             lineage: LineageIndex::default(),
+            lineage_probe_limit: MAX_LINEAGE_PROBES,
             read_bytes: super::DEFAULT_READ_BYTES,
             native_root: None,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_lineage_probe_limit(self, lineage_probe_limit: usize) -> Self {
+        Self {
+            lineage_probe_limit,
+            ..self
         }
     }
 
@@ -962,8 +974,12 @@ impl CodexBackend {
             .as_ref()
             .ok_or_else(|| anyhow!("codex store is unavailable"))?;
         let index = self.lineage.current(&self.catalog, || {
-            let (page, generation) = store.candidates_in_walk(&self.catalog, 100_000);
-            (ChildIndex::from_page(page), generation)
+            let (page, generation) =
+                store.candidates_in_walk(&self.catalog, self.lineage_probe_limit);
+            (
+                ChildIndex::from_page(page, self.lineage_probe_limit),
+                generation,
+            )
         });
         Ok((index, path))
     }
@@ -3702,30 +3718,47 @@ struct ChildIndex {
 }
 
 impl ChildIndex {
-    /// The index of the newest `MAX_LINEAGE_PROBES` candidates of a
-    /// discovery page, from the header fields discovery read. A header
-    /// discovery could not read is a failure of the page, which keeps its
-    /// source and I/O cause as a coverage note.
-    fn from_page(page: agent_tapes_discovery::CandidatePage) -> Self {
-        let mut notes = page
-            .failures
-            .into_iter()
-            .map(|failure| format!("Codex lineage candidate: {failure}"))
-            .collect::<Vec<_>>();
+    /// The index of up to `probe_limit` newest candidates of a discovery page,
+    /// from the header fields discovery read. A header discovery could not
+    /// read is a failure of the page, which keeps its source and I/O cause as
+    /// a coverage note.
+    fn from_page(page: agent_tapes_discovery::CandidatePage, probe_limit: usize) -> Self {
+        let mut hit_enumeration_limit = false;
+        let mut notes = Vec::new();
+        for failure in page.failures {
+            if matches!(
+                failure,
+                agent_tapes_discovery::DiscoveryError::BoundExhausted {
+                    bound: "candidate enumeration limit",
+                    ..
+                }
+            ) {
+                hit_enumeration_limit = true;
+            } else {
+                notes.push(format!("Codex lineage candidate: {failure}"));
+            }
+        }
         notes.extend(
             page.unreadable_ids
                 .into_iter()
                 .map(|id| format!("Codex lineage candidate {id} could not be identified")),
         );
-        if !page.complete && notes.is_empty() {
-            notes.push("Codex lineage candidate coverage is incomplete".to_owned());
-        }
         let files = page
             .records
             .iter()
             .filter(|native| native.locator().is_some())
             .collect::<Vec<_>>();
-        let inspected = files.len().min(MAX_LINEAGE_PROBES);
+        let inspected = files.len().min(probe_limit);
+        let bound = if hit_enumeration_limit {
+            Some(page.scanned.min(probe_limit))
+        } else if files.len() > inspected {
+            Some(inspected)
+        } else {
+            None
+        };
+        if !page.complete && notes.is_empty() && bound.is_none() {
+            notes.push("Codex lineage candidate coverage is incomplete".to_owned());
+        }
         let children = files
             .iter()
             .take(inspected)
@@ -3746,7 +3779,7 @@ impl ChildIndex {
             generation: None,
             notes,
             children,
-            bound: (files.len() > inspected).then_some(inspected),
+            bound,
             ids: page
                 .records
                 .iter()
@@ -3918,11 +3951,11 @@ mod tests {
         let clone = backend.clone();
         let store = backend.store.clone().unwrap();
         let index = backend.lineage.current(&backend.catalog, || {
-            let (page, generation) = store.candidates_in_walk(&backend.catalog, 100_000);
+            let (page, generation) = store.candidates_in_walk(&backend.catalog, MAX_LINEAGE_PROBES);
             // A clone finds a child written after this walk, walking again.
             write_rollout(&root.0, 12, late, Some(parent));
             assert!(clone.locate(late).unwrap().is_some());
-            (ChildIndex::from_page(page), generation)
+            (ChildIndex::from_page(page, MAX_LINEAGE_PROBES), generation)
         });
         assert_eq!(index.children.len(), 1, "built from the first walk");
         assert_eq!(backend.catalog_walks(), 2);
@@ -3936,5 +3969,107 @@ mod tests {
             .collect::<Vec<_>>();
         children.sort();
         assert_eq!(children, vec![first.to_owned(), late.to_owned()]);
+    }
+
+    /// Claim: lineage input collection passes the probe limit into discovery
+    /// so older rollouts past the newest-first bound are never probed, while
+    /// newer children are still indexed and the bound note reports how many
+    /// recordings were inspected.
+    #[test]
+    fn bounded_lineage_inputs_stop_probing_at_limit_newest_first() {
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let root = Store(std::env::temp_dir().join(format!(
+            "tapes-child-bound-{}-{}",
+            std::process::id(),
+            NEXT_STORE.fetch_add(1, Ordering::Relaxed)
+        )));
+        fs::create_dir_all(&root.0).unwrap();
+
+        let parent = "01a30000-0000-7000-8000-000000000001";
+        let oldest_corrupt = "01a30000-0000-7000-8000-000000000002";
+        let older_child = "01a30000-0000-7000-8000-000000000003";
+        let newer_child_a = "01a30000-0000-7000-8000-000000000004";
+        let newer_child_b = "01a30000-0000-7000-8000-000000000005";
+
+        let corrupt_path = root.0.join(format!(
+            "rollout-2026-01-01T08-00-00-{oldest_corrupt}.jsonl"
+        ));
+        fs::write(
+            &corrupt_path,
+            "{\"type\":\"session_meta\",\"payload\":{\"id\":null}}\n",
+        )
+        .unwrap();
+        write_rollout(&root.0, 9, older_child, Some(parent));
+        write_rollout(&root.0, 10, newer_child_a, Some(parent));
+        write_rollout(&root.0, 11, newer_child_b, Some(parent));
+        write_rollout(&root.0, 12, parent, None);
+
+        let set_mtime = |path: &Path, secs: u64| {
+            fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_times(
+                    fs::FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(secs)),
+                )
+                .unwrap();
+        };
+        set_mtime(&corrupt_path, 10);
+        set_mtime(
+            &root
+                .0
+                .join(format!("rollout-2026-01-01T09-00-00-{older_child}.jsonl")),
+            20,
+        );
+        set_mtime(
+            &root
+                .0
+                .join(format!("rollout-2026-01-01T10-00-00-{newer_child_a}.jsonl")),
+            30,
+        );
+        set_mtime(
+            &root
+                .0
+                .join(format!("rollout-2026-01-01T11-00-00-{newer_child_b}.jsonl")),
+            40,
+        );
+        set_mtime(
+            &root
+                .0
+                .join(format!("rollout-2026-01-01T12-00-00-{parent}.jsonl")),
+            50,
+        );
+
+        let backend = CodexBackend::new(&root.0).with_lineage_probe_limit(3);
+        let session = backend.locate(parent).unwrap().unwrap();
+        let lineage = backend.lineage(&session).unwrap();
+        let mut children: Vec<String> = lineage
+            .children
+            .iter()
+            .filter_map(|child| child.session_id.clone())
+            .collect();
+        children.sort();
+        assert_eq!(
+            children,
+            vec![newer_child_a.to_owned(), newer_child_b.to_owned()]
+        );
+        assert!(
+            lineage
+                .notes
+                .iter()
+                .any(|note| note.contains("inspected the newest 3 recordings in the store")),
+            "{:?}",
+            lineage.notes
+        );
+        assert!(
+            !lineage
+                .notes
+                .iter()
+                .any(|note| note.contains("Codex lineage candidate:")),
+            "rollouts past the probe bound must not be probed: {:?}",
+            lineage.notes
+        );
+        assert_eq!(backend.catalog_walks(), 1);
     }
 }

@@ -9,7 +9,7 @@
 //! evidence relates are added as disjoint, and the summary says that
 //! disjointness is inferred from the absence of copy evidence.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use serde::Serialize;
@@ -311,6 +311,94 @@ fn evidence_of(session: &Session) -> Option<&CopyEvidence> {
         .and_then(|detail| detail.copy_evidence.as_ref())
 }
 
+fn build_overlap_graph(sessions: &[Session]) -> (Vec<usize>, Vec<(usize, OverlapEvidence)>) {
+    let mut components = Components((0..sessions.len()).collect());
+    let mut edges: Vec<(usize, OverlapEvidence)> = Vec::new();
+    let mut by_id: HashMap<(&str, &str), Vec<usize>> = HashMap::new();
+    for (index, session) in sessions.iter().enumerate() {
+        by_id
+            .entry((session.harness(), session.id.as_str()))
+            .or_default()
+            .push(index);
+    }
+    let mut siblings: HashMap<(&str, &str), usize> = HashMap::new();
+    let mut unplaced_harnesses: HashSet<&str> = HashSet::new();
+    for (index, session) in sessions.iter().enumerate() {
+        let Some(evidence) = evidence_of(session) else {
+            continue;
+        };
+        for origin in &evidence.copied_origins {
+            match siblings.get(&(session.harness(), origin.as_str())) {
+                Some(&first) if first != index => {
+                    components.join(first, index);
+                    edges.push((index, OverlapEvidence::SharedDeclaredOrigin));
+                }
+                Some(_) => {}
+                None => {
+                    siblings.insert((session.harness(), origin.as_str()), index);
+                }
+            }
+        }
+        for origin in &evidence.origins {
+            for other in by_id
+                .get(&(session.harness(), origin.as_str()))
+                .into_iter()
+                .flatten()
+                .filter(|other| **other != index)
+            {
+                components.join(index, *other);
+                edges.push((index, OverlapEvidence::DeclaredFork));
+            }
+        }
+        if evidence.origin_unplaced {
+            unplaced_harnesses.insert(session.harness());
+        }
+    }
+    if !unplaced_harnesses.is_empty() {
+        let mut prev_by_harness: HashMap<&str, usize> = HashMap::new();
+        for (index, session) in sessions.iter().enumerate() {
+            let harness = session.harness();
+            if !unplaced_harnesses.contains(harness) {
+                continue;
+            }
+            if let Some(prev) = prev_by_harness.insert(harness, index) {
+                components.join(prev, index);
+                edges.push((index, OverlapEvidence::ForkOriginUnplaced));
+            }
+        }
+    }
+    for (kind, witnesses) in [
+        (
+            OverlapEvidence::SharedRequestId,
+            (|evidence: &CopyEvidence| &evidence.request_ids) as fn(&CopyEvidence) -> &Witnesses,
+        ),
+        (
+            OverlapEvidence::SharedMessageUuid,
+            |evidence: &CopyEvidence| &evidence.message_uuids,
+        ),
+    ] {
+        let mut holders: HashMap<u64, usize> = HashMap::new();
+        for (index, session) in sessions.iter().enumerate() {
+            let Some(evidence) = evidence_of(session) else {
+                continue;
+            };
+            for digest in witnesses(evidence).digests() {
+                match holders.get(&digest) {
+                    Some(&first) => {
+                        components.join(first, index);
+                        edges.push((index, kind));
+                    }
+                    None => {
+                        holders.insert(digest, index);
+                    }
+                }
+            }
+        }
+    }
+    let component: Vec<usize> = (0..sessions.len()).map(|i| components.find(i)).collect();
+    (component, edges)
+}
+
 impl Overlap {
     /// Relate `sessions` by what their recordings declare and hold. `keys`
     /// reads one session's consumption event keys, and is asked only for the
@@ -319,82 +407,7 @@ impl Overlap {
         sessions: &[Session],
         keys: &mut dyn FnMut(usize) -> Option<ConsumptionEventKeys>,
     ) -> Self {
-        let mut components = Components((0..sessions.len()).collect());
-        let mut edges: Vec<(usize, OverlapEvidence)> = Vec::new();
-        let mut by_id: HashMap<(&str, &str), Vec<usize>> = HashMap::new();
-        for (index, session) in sessions.iter().enumerate() {
-            by_id
-                .entry((session.harness(), session.id.as_str()))
-                .or_default()
-                .push(index);
-        }
-        let mut siblings: HashMap<(&str, &str), usize> = HashMap::new();
-        for (index, session) in sessions.iter().enumerate() {
-            let Some(evidence) = evidence_of(session) else {
-                continue;
-            };
-            for origin in &evidence.copied_origins {
-                match siblings.get(&(session.harness(), origin.as_str())) {
-                    Some(&first) if first != index => {
-                        components.join(first, index);
-                        edges.push((index, OverlapEvidence::SharedDeclaredOrigin));
-                    }
-                    Some(_) => {}
-                    None => {
-                        siblings.insert((session.harness(), origin.as_str()), index);
-                    }
-                }
-            }
-            for origin in &evidence.origins {
-                for other in by_id
-                    .get(&(session.harness(), origin.as_str()))
-                    .into_iter()
-                    .flatten()
-                    .filter(|other| **other != index)
-                {
-                    components.join(index, *other);
-                    edges.push((index, OverlapEvidence::DeclaredFork));
-                }
-            }
-            if evidence.origin_unplaced {
-                for (other, peer) in sessions.iter().enumerate() {
-                    if other != index && peer.harness() == session.harness() {
-                        components.join(index, other);
-                        edges.push((index, OverlapEvidence::ForkOriginUnplaced));
-                    }
-                }
-            }
-        }
-        for (kind, witnesses) in [
-            (
-                OverlapEvidence::SharedRequestId,
-                (|evidence: &CopyEvidence| &evidence.request_ids)
-                    as fn(&CopyEvidence) -> &Witnesses,
-            ),
-            (
-                OverlapEvidence::SharedMessageUuid,
-                |evidence: &CopyEvidence| &evidence.message_uuids,
-            ),
-        ] {
-            let mut holders: HashMap<u64, usize> = HashMap::new();
-            for (index, session) in sessions.iter().enumerate() {
-                let Some(evidence) = evidence_of(session) else {
-                    continue;
-                };
-                for digest in witnesses(evidence).digests() {
-                    match holders.get(&digest) {
-                        Some(&first) => {
-                            components.join(first, index);
-                            edges.push((index, kind));
-                        }
-                        None => {
-                            holders.insert(digest, index);
-                        }
-                    }
-                }
-            }
-        }
-        let component: Vec<usize> = (0..sessions.len()).map(|i| components.find(i)).collect();
+        let (component, edges) = build_overlap_graph(sessions);
         let mut members: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
         for (index, root) in component.iter().enumerate() {
             members.entry(*root).or_default().push(index);
@@ -492,5 +505,73 @@ mod tests {
         witnesses.observe("b");
         assert_eq!(witnesses.digests().count(), 2);
         assert!(!witnesses.sampled());
+    }
+
+    fn test_session(harness: &str, id: &str, origin_unplaced: bool) -> Session {
+        let mut session = Session {
+            id: id.to_owned(),
+            source: crate::model::SourceDescriptor::installed(harness, format!("{id}.jsonl")),
+            metadata: None,
+            model: None,
+            model_observation: None,
+            model_selections: Vec::new(),
+            launch: None,
+            title: None,
+            derived_title: None,
+            derived_title_truncated: None,
+            directory: None,
+            started_at: None,
+            last_activity_at: None,
+            live: None,
+            cost: None,
+            tokens: None,
+            accounting: None,
+            start_uncertain: false,
+            occurrence: None,
+            usage_detail: None,
+            list_price_estimate: None,
+            t3: None,
+        };
+        if origin_unplaced {
+            session.record_copy_evidence(CopyEvidence {
+                origin_unplaced: true,
+                ..CopyEvidence::default()
+            });
+        }
+        session
+    }
+
+    #[test]
+    fn unplaced_origin_group_emits_linear_chain_and_preserves_components() {
+        let n = 50;
+        let mut sessions: Vec<Session> = (0..n)
+            .map(|index| test_session("pi", &format!("pi-{index}"), true))
+            .collect();
+        // Sessions of another harness stay disjoint; a singleton harness with
+        // an unplaced origin emits no edges and forms no overlap group.
+        for index in 0..5 {
+            sessions.push(test_session("codex", &format!("codex-{index}"), false));
+        }
+        sessions.push(test_session("claude", "claude-solo", true));
+
+        let (components, edges) = build_overlap_graph(&sessions);
+        assert_eq!(edges.len(), n - 1);
+        assert!(edges
+            .iter()
+            .all(|(_, kind)| *kind == OverlapEvidence::ForkOriginUnplaced));
+        assert!(components[..n].iter().all(|root| *root == 0));
+        for (index, &root) in components.iter().enumerate().skip(n) {
+            assert_eq!(root, index);
+        }
+
+        let all_indices: Vec<usize> = (0..sessions.len()).collect();
+        let overlap = Overlap::of(&sessions, &mut |_| None);
+        let buckets = overlap.buckets(&all_indices);
+        assert_eq!(buckets.len(), 1);
+        assert_eq!(buckets[0].members, (0..n).collect::<Vec<_>>());
+        assert_eq!(
+            buckets[0].related(&sessions).evidence,
+            vec![OverlapEvidence::ForkOriginUnplaced]
+        );
     }
 }

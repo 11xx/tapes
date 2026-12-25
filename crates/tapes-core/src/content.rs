@@ -20,6 +20,7 @@ pub const MAX_DESCRIPTOR_TOTAL_CHARS: usize = 16 * 1024;
 pub const MAX_CITATION_FIELD_BYTES: usize = 4 * 1024;
 pub const MAX_CITATION_DESCRIPTOR_BYTES: usize = 16 * 1024;
 pub const MAX_STRUCTURED_DEPTH: usize = 32;
+pub const MAX_STRUCTURED_NODES: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -665,18 +666,30 @@ pub fn artifact_reference_object(
 /// potentially sensitive bodies out of diagnostic output while preserving the
 /// shape a later adapter would need to identify.
 pub fn bounded_shape(value: &Value) -> BoundedText {
-    let shape = shape_value(value, 0);
+    let mut remaining_nodes = MAX_STRUCTURED_NODES;
+    let mut node_limit_hit = false;
+    let shape = shape_value(value, 0, &mut remaining_nodes, &mut node_limit_hit);
     let rendered =
         serde_json::to_string(&shape).unwrap_or_else(|_| "{\"type\":\"unknown\"}".to_owned());
     let chars = rendered.chars().count();
     BoundedText {
         text: rendered.chars().take(MAX_DESCRIPTOR_CHARS).collect(),
         chars,
-        truncated: chars > MAX_DESCRIPTOR_CHARS,
+        truncated: node_limit_hit || chars > MAX_DESCRIPTOR_CHARS,
     }
 }
 
-fn shape_value(value: &Value, depth: usize) -> Value {
+fn shape_value(
+    value: &Value,
+    depth: usize,
+    remaining_nodes: &mut usize,
+    node_limit_hit: &mut bool,
+) -> Value {
+    if *remaining_nodes == 0 {
+        *node_limit_hit = true;
+        return Value::String("node-limit".to_owned());
+    }
+    *remaining_nodes -= 1;
     if depth >= MAX_STRUCTURED_DEPTH {
         return Value::String("depth-limit".to_owned());
     }
@@ -685,20 +698,38 @@ fn shape_value(value: &Value, depth: usize) -> Value {
         Value::Bool(_) => Value::String("boolean".to_owned()),
         Value::Number(_) => Value::String("number".to_owned()),
         Value::String(_) => Value::String("string".to_owned()),
-        Value::Array(values) => Value::Array(
-            values
-                .iter()
-                .take(16)
-                .map(|value| shape_value(value, depth + 1))
-                .collect(),
-        ),
-        Value::Object(values) => Value::Object(
-            values
-                .keys()
-                .take(64)
-                .map(|key| (key.clone(), shape_value(&values[key], depth + 1)))
-                .collect(),
-        ),
+        Value::Array(values) => {
+            let mut out = Vec::new();
+            for item in values.iter().take(16) {
+                if *remaining_nodes == 0 {
+                    *node_limit_hit = true;
+                    out.push(Value::String("node-limit".to_owned()));
+                    break;
+                }
+                out.push(shape_value(
+                    item,
+                    depth + 1,
+                    remaining_nodes,
+                    node_limit_hit,
+                ));
+            }
+            Value::Array(out)
+        }
+        Value::Object(values) => {
+            let mut out = serde_json::Map::new();
+            for (key, item) in values.iter().take(64) {
+                if *remaining_nodes == 0 {
+                    *node_limit_hit = true;
+                    out.insert(key.clone(), Value::String("node-limit".to_owned()));
+                    break;
+                }
+                out.insert(
+                    key.clone(),
+                    shape_value(item, depth + 1, remaining_nodes, node_limit_hit),
+                );
+            }
+            Value::Object(out)
+        }
     }
 }
 
@@ -799,5 +830,52 @@ mod tests {
         assert_eq!(between_scalars.text, "é");
         assert_eq!(between_scalars.chars, 3);
         assert!(between_scalars.truncated);
+    }
+
+    #[test]
+    fn bounded_shape_halts_at_node_cap_for_wide_nested_json() {
+        fn count_nodes(value: &Value) -> usize {
+            match value {
+                Value::Array(items) => 1 + items.iter().map(count_nodes).sum::<usize>(),
+                Value::Object(map) => 1 + map.values().map(count_nodes).sum::<usize>(),
+                _ => 1,
+            }
+        }
+
+        // A 4-level 8-way nested array has 1 + 8 + 64 + 512 + 4096 = 4681 nodes,
+        // staying well under MAX_STRUCTURED_DEPTH while exceeding MAX_STRUCTURED_NODES.
+        let mut wide_array = Value::Number(1.into());
+        for _ in 0..4 {
+            wide_array = Value::Array(vec![wide_array; 8]);
+        }
+        let mut remaining = MAX_STRUCTURED_NODES;
+        let mut hit = false;
+        let shaped = shape_value(&wide_array, 0, &mut remaining, &mut hit);
+        assert_eq!(remaining, 0);
+        assert!(hit);
+        assert!(count_nodes(&shaped) <= MAX_STRUCTURED_NODES + MAX_STRUCTURED_DEPTH);
+
+        let descriptor = bounded_shape(&wide_array);
+        assert!(descriptor.truncated);
+        assert!(descriptor.text.contains("node-limit"));
+        assert!(descriptor.text.chars().count() <= MAX_DESCRIPTOR_CHARS);
+
+        // Wide nested object (32 x 32 = 1057 nodes) also halts cleanly at the cap.
+        let inner: serde_json::Map<String, Value> = (0..32)
+            .map(|i| (format!("k{i}"), Value::String("secret".to_owned())))
+            .collect();
+        let outer: serde_json::Map<String, Value> = (0..32)
+            .map(|i| (format!("g{i}"), Value::Object(inner.clone())))
+            .collect();
+        let object_descriptor = bounded_shape(&Value::Object(outer));
+        assert!(object_descriptor.truncated);
+        assert!(object_descriptor.text.contains("node-limit"));
+        assert!(!object_descriptor.text.contains("secret"));
+
+        // A shape within the node budget does not report a node limit.
+        let small = serde_json::json!({"a": [1, 2, 3], "b": {"c": true}});
+        let small_descriptor = bounded_shape(&small);
+        assert!(!small_descriptor.truncated);
+        assert!(!small_descriptor.text.contains("node-limit"));
     }
 }

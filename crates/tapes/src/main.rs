@@ -2609,7 +2609,7 @@ enum Command {
         /// minute with --concurrency lanes running (each lane's percent over
         /// its group's median duration), the minutes until the window is
         /// spent at that pace, and whether that falls before the reset. A
-        /// bound the measurements leave open is null. A model and variant
+        /// bound the measurements leave open is absent. A model and variant
         /// with no measured lanes refuses, naming it; a Claude forecast
         /// refuses, since Claude records no used percent. `lanes_read` names
         /// the sessions the rates were read from, as --allowance-rates does.
