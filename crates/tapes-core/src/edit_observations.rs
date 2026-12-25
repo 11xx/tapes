@@ -12,7 +12,7 @@ use chrono::{DateTime, Utc};
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::commit_observations::{CommitCall, Outcome};
+use crate::commit_observations::{antigravity_outcome, opencode_outcome, CommitCall, Outcome};
 use crate::git_reader::line_digest;
 use crate::shell_commands::{self, basename, git_subcommand};
 
@@ -506,36 +506,18 @@ impl EditScan {
         scan
     }
 
-    /// An Antigravity tool result: reads any exit code header before falling
-    /// back to the step's status (`DONE` / `ERROR`).
-    pub(crate) fn antigravity(status: Option<&str>, text: &str) -> Self {
-        let stated = text.lines().take(8).find_map(|line| {
-            line.strip_prefix("Command exited with code ")
-                .or_else(|| line.strip_prefix("Exit code: "))
-                .or_else(|| line.strip_prefix("Process exited with code "))
-                .and_then(|code| code.trim().trim_end_matches('.').parse::<i64>().ok())
-                .map(|code| Outcome::from_exit(Some(code)))
-        });
-        let outcome = stated.unwrap_or(match status {
-            Some("DONE") => Outcome::Succeeded,
-            Some("ERROR" | "INVALID" | "CANCELED" | "CANCELLED") => Outcome::Failed,
-            _ => Outcome::Unknown,
-        });
-        Self::outcome_only(outcome)
+    /// An Antigravity tool result: terminal error status wins, then structured
+    /// `exit_code`, then exit-code headers in the leading output lines, then
+    /// `DONE` status.
+    pub(crate) fn antigravity(status: Option<&str>, exit_code: Option<i64>, text: &str) -> Self {
+        Self::outcome_only(antigravity_outcome(status, exit_code, text))
     }
 
     /// An OpenCode tool result from its state object (`status`, optional
     /// `metadata.exit`, optional `metadata.filepath`, and optional
     /// `metadata.diff` / `metadata.filediff`).
     pub(crate) fn opencode(status: Option<&str>, state: &Value) -> Self {
-        let exit = state["metadata"]["exit"].as_i64();
-        let outcome = match (status, exit) {
-            (Some("error"), _) => Outcome::Failed,
-            (_, Some(0)) => Outcome::Succeeded,
-            (_, Some(_)) => Outcome::Failed,
-            (Some("completed"), None) => Outcome::Succeeded,
-            _ => Outcome::Unknown,
-        };
+        let outcome = opencode_outcome(status, state["metadata"]["exit"].as_i64());
         let mut scan = Self::outcome_only(outcome);
         if outcome == Outcome::Failed {
             return scan;
@@ -562,19 +544,21 @@ impl EditScan {
                     Lines::unified(diff),
                 ));
             }
-        } else if let Some(path) = state["metadata"]["filepath"]
+            return scan;
+        }
+        let parsed_input;
+        let input = match &state["input"] {
+            Value::Object(_) => Some(&state["input"]),
+            Value::String(raw) => {
+                parsed_input = serde_json::from_str::<Value>(raw).ok();
+                parsed_input.as_ref().filter(|v| v.is_object())
+            }
+            _ => None,
+        };
+        if let Some(path) = state["metadata"]["filepath"]
             .as_str()
             .filter(|path| !path.is_empty())
         {
-            let parsed_input;
-            let input = match &state["input"] {
-                Value::Object(_) => Some(&state["input"]),
-                Value::String(raw) => {
-                    parsed_input = serde_json::from_str::<Value>(raw).ok();
-                    parsed_input.as_ref().filter(|v| v.is_object())
-                }
-                _ => None,
-            };
             if let Some(input) = input {
                 if let Some(edits) = input["edits"].as_array() {
                     let lines = sum(edits.iter().map(|edit| {
@@ -620,6 +604,30 @@ impl EditScan {
                         Lines::content(content),
                     ));
                 }
+            }
+        }
+        let diff_truncated = state["metadata"]["diff_truncated"].as_bool() == Some(true)
+            || state["metadata"]["diff_truncated"].as_i64() == Some(1);
+        if scan.drafts.is_empty() && diff_truncated && input.is_none() {
+            let path = state["metadata"]["filediff"]["file"]
+                .as_str()
+                .filter(|path| !path.is_empty())
+                .or_else(|| {
+                    state["metadata"]["filepath"]
+                        .as_str()
+                        .filter(|path| !path.is_empty())
+                });
+            if let Some(path) = path {
+                let lines = Lines {
+                    truncated: true,
+                    ..Lines::default()
+                };
+                scan.drafts.extend(FileDraft::new(
+                    path,
+                    EditOp::Edit,
+                    EditShape::UnifiedDiff,
+                    lines,
+                ));
             }
         }
         scan
@@ -1264,7 +1272,7 @@ mod tests {
         let agy_obs = EditFacts::observe(
             Some(&agy_facts),
             Some("edit_file"),
-            &EditScan::antigravity(Some("DONE"), "Edited /work/repo/src/a.rs"),
+            &EditScan::antigravity(Some("DONE"), None, "Edited /work/repo/src/a.rs"),
             false,
             &call,
             None,
@@ -1300,11 +1308,24 @@ mod tests {
         assert_eq!(oc_obs.observations[0].added, digests(&["fn new_fn() {}"]));
 
         assert_eq!(
-            EditScan::antigravity(Some("DONE"), "Command exited with code 1.\nfailed").outcome,
+            EditScan::antigravity(Some("DONE"), None, "Command exited with code 1.\nfailed")
+                .outcome,
             Outcome::Failed
         );
         assert_eq!(
-            EditScan::antigravity(Some("DONE"), "Command exited with code 0.\nok").outcome,
+            EditScan::antigravity(Some("DONE"), None, "Command exited with code 0.\nok").outcome,
+            Outcome::Succeeded
+        );
+        assert_eq!(
+            EditScan::antigravity(Some("ERROR"), Some(0), "Exit code: 0\n").outcome,
+            Outcome::Failed
+        );
+        assert_eq!(
+            EditScan::antigravity(Some("DONE"), Some(1), "Exit code: 0\n").outcome,
+            Outcome::Failed
+        );
+        assert_eq!(
+            EditScan::antigravity(Some("DONE"), Some(0), "Exit code: 1\n").outcome,
             Outcome::Succeeded
         );
         assert_eq!(
@@ -1315,5 +1336,74 @@ mod tests {
             .outcome,
             Outcome::Failed
         );
+        for failed_state in [
+            json!({ "status": "failed" }),
+            json!({ "status": "failed", "metadata": { "exit": 0 } }),
+        ] {
+            let scan = EditScan::opencode(Some("failed"), &failed_state);
+            assert_eq!(scan.outcome, Outcome::Failed);
+            assert!(
+                EditFacts::observe(Some(&oc_facts), Some("edit"), &scan, false, &call, None)
+                    .is_none()
+            );
+        }
+
+        // Omitted oversized diff does not override complete state.input drafts.
+        let truncated_with_input = EditScan::opencode(
+            Some("completed"),
+            &json!({
+                "status": "completed",
+                "input": {
+                    "filePath": "/work/repo/src/c.rs",
+                    "oldString": "fn old_fn() {}",
+                    "newString": "fn new_fn() {}"
+                },
+                "metadata": {
+                    "diff": null,
+                    "diff_truncated": 1,
+                    "filediff": { "file": "/work/repo/src/c.rs" }
+                }
+            }),
+        );
+        let kept = EditFacts::observe(
+            Some(&oc_facts),
+            Some("edit"),
+            &truncated_with_input,
+            false,
+            &call,
+            None,
+        )
+        .unwrap();
+        assert_eq!(kept.observations[0].path, "/work/repo/src/c.rs");
+        assert_eq!(kept.observations[0].added, digests(&["fn new_fn() {}"]));
+        assert!(!kept.observations[0].truncated);
+
+        // When both diff and input were truncated, record the path as truncated
+        // without fabricating line digests.
+        let truncated_without_input = EditScan::opencode(
+            Some("completed"),
+            &json!({
+                "status": "completed",
+                "input": "{\"filePath\":\"/work/repo/src/c.rs\",\"oldString\":\"truncated",
+                "metadata": {
+                    "diff": null,
+                    "diff_truncated": 1,
+                    "filediff": { "file": "/work/repo/src/c.rs" }
+                }
+            }),
+        );
+        let fallback = EditFacts::observe(
+            None,
+            Some("edit"),
+            &truncated_without_input,
+            false,
+            &call,
+            None,
+        )
+        .unwrap();
+        assert_eq!(fallback.observations[0].path, "/work/repo/src/c.rs");
+        assert!(fallback.observations[0].added.is_empty());
+        assert!(fallback.observations[0].removed.is_empty());
+        assert!(fallback.observations[0].truncated);
     }
 }

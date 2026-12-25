@@ -474,9 +474,23 @@ pub(crate) fn scan_result(value: &Value, outcome: Outcome) -> Option<ResultScan>
     result_text(value).map(|text| ResultScan::of(&text, outcome))
 }
 
-/// The commit scan of an Antigravity tool result, reading any exit code
-/// header before falling back to the step's status (`DONE` / `ERROR`).
-pub(crate) fn antigravity_scan(status: Option<&str>, text: &str) -> ResultScan {
+/// The process outcome of an Antigravity tool result: terminal step error
+/// status wins, then structured `exit_code`, then exit-code headers in the
+/// leading output lines, then `DONE` status.
+pub(crate) fn antigravity_outcome(
+    status: Option<&str>,
+    exit_code: Option<i64>,
+    text: &str,
+) -> Outcome {
+    if matches!(
+        status,
+        Some("ERROR" | "FAILED" | "INVALID" | "CANCELED" | "CANCELLED")
+    ) {
+        return Outcome::Failed;
+    }
+    if let Some(code) = exit_code {
+        return Outcome::from_exit(Some(code));
+    }
     let stated = text.lines().take(8).find_map(|line| {
         line.strip_prefix("Command exited with code ")
             .or_else(|| line.strip_prefix("Process exited with code "))
@@ -484,12 +498,31 @@ pub(crate) fn antigravity_scan(status: Option<&str>, text: &str) -> ResultScan {
             .and_then(|code| code.trim().trim_end_matches('.').parse::<i64>().ok())
             .map(|code| Outcome::from_exit(Some(code)))
     });
-    let outcome = stated.unwrap_or(match status {
+    stated.unwrap_or(match status {
         Some("DONE") => Outcome::Succeeded,
-        Some("ERROR" | "INVALID" | "CANCELED" | "CANCELLED") => Outcome::Failed,
         _ => Outcome::Unknown,
-    });
-    ResultScan::of(text, outcome)
+    })
+}
+
+/// The commit scan of an Antigravity tool result.
+pub(crate) fn antigravity_scan(
+    status: Option<&str>,
+    exit_code: Option<i64>,
+    text: &str,
+) -> ResultScan {
+    ResultScan::of(text, antigravity_outcome(status, exit_code, text))
+}
+
+/// The process outcome of an OpenCode tool result from its status and optional
+/// structured `metadata.exit`.
+pub(crate) fn opencode_outcome(status: Option<&str>, exit: Option<i64>) -> Outcome {
+    match (status, exit) {
+        (Some("error" | "failed"), _) => Outcome::Failed,
+        (_, Some(0)) => Outcome::Succeeded,
+        (_, Some(_)) => Outcome::Failed,
+        (Some("completed"), None) => Outcome::Succeeded,
+        _ => Outcome::Unknown,
+    }
 }
 
 /// The commit scan of an OpenCode tool result from its state object
@@ -499,14 +532,7 @@ pub(crate) fn opencode_scan(
     state: &Value,
     returned: &Value,
 ) -> Option<ResultScan> {
-    let exit = state["metadata"]["exit"].as_i64();
-    let outcome = match (status, exit) {
-        (Some("error"), _) => Outcome::Failed,
-        (_, Some(0)) => Outcome::Succeeded,
-        (_, Some(_)) => Outcome::Failed,
-        (Some("completed"), None) => Outcome::Succeeded,
-        _ => Outcome::Unknown,
-    };
+    let outcome = opencode_outcome(status, state["metadata"]["exit"].as_i64());
     scan_result(returned, outcome)
 }
 
@@ -1262,6 +1288,7 @@ mod tests {
         let agy_facts = CommandFacts::of_call(Some("run_command"), &agy_args).unwrap();
         let agy_scan = antigravity_scan(
             Some("DONE"),
+            Some(0),
             "Command exited with code 0.\n[main 1a2b3c4] feat: agy\n",
         );
         let call = CommitCall {
@@ -1274,10 +1301,29 @@ mod tests {
 
         let agy_failed = antigravity_scan(
             Some("DONE"),
+            None,
             "Command exited with code 1.\nfatal: commit hook failed\n",
         );
         assert_eq!(agy_failed.outcome, Outcome::Failed);
         assert!(agy_facts.observe(&agy_failed, &call, None).is_none());
+
+        // Terminal error status and structured exit_code both outrank stdout text.
+        assert_eq!(
+            antigravity_scan(Some("ERROR"), Some(0), "Exit code: 0\n").outcome,
+            Outcome::Failed
+        );
+        assert_eq!(
+            antigravity_scan(Some("DONE"), Some(1), "Exit code: 0\n").outcome,
+            Outcome::Failed
+        );
+        let agy_structured_ok = antigravity_scan(
+            Some("DONE"),
+            Some(0),
+            "Exit code: 1\n[main 2b3c4d5] feat: structured wins\n",
+        );
+        assert_eq!(agy_structured_ok.outcome, Outcome::Succeeded);
+        let agy_structured_obs = agy_facts.observe(&agy_structured_ok, &call, None).unwrap();
+        assert_eq!(agy_structured_obs.observations[0].sha, "2b3c4d5");
 
         let oc_args = serde_json::json!({
             "command": "git commit -m 'feat: oc'"
@@ -1302,5 +1348,15 @@ mod tests {
         .unwrap();
         assert_eq!(oc_failed.outcome, Outcome::Failed);
         assert!(oc_facts.observe(&oc_failed, &call, None).is_none());
+
+        for state in [
+            serde_json::json!({"status": "failed"}),
+            serde_json::json!({"status": "failed", "metadata": {"exit": 0}}),
+        ] {
+            let scan =
+                opencode_scan(Some("failed"), &state, &serde_json::json!("failed\n")).unwrap();
+            assert_eq!(scan.outcome, Outcome::Failed);
+            assert!(oc_facts.observe(&scan, &call, None).is_none());
+        }
     }
 }

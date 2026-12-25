@@ -1612,14 +1612,23 @@ fn read_turns(record: &Value) -> Vec<Turn> {
                 TurnKind::Reasoning,
                 "thinking",
             ));
-            let base_step = record["step_index"].as_u64();
+            let base_step = (record["status"].as_str() == Some("DONE"))
+                .then(|| record["step_index"].as_u64())
+                .flatten();
             if let Some(calls) = record["tool_calls"].as_array() {
                 for (index, call) in calls.iter().enumerate() {
                     if let Some(name) = call["name"].as_str().filter(|name| !name.is_empty()) {
-                        let call_id = base_step
-                            .and_then(|step| step.checked_add(1))
-                            .and_then(|step| step.checked_add(index as u64))
-                            .map(|target| format!("step-{target}"));
+                        let call_id = call["call_id"]
+                            .as_str()
+                            .or_else(|| call["id"].as_str())
+                            .filter(|id| !id.is_empty())
+                            .map(str::to_owned)
+                            .or_else(|| {
+                                base_step
+                                    .and_then(|step| step.checked_add(1))
+                                    .and_then(|step| step.checked_add(index as u64))
+                                    .map(|target| format!("step-{target}"))
+                            });
                         let mut turn = turn(record, Role::Tool, TurnKind::Tool, call.to_string());
                         turn.parts.push(tool_part(
                             call,
@@ -1644,12 +1653,18 @@ fn read_turns(record: &Value) -> Vec<Turn> {
                     .parts
                     .push(tool_part(&record["content"], "content", "tool-result"));
                 result.coverage = Some(tool_coverage());
-                // Antigravity generic result steps follow their planner's
-                // tool_calls in consecutive step_index order without carrying
-                // a separate call ID or tool name.
-                let call_id = record["step_index"]
-                    .as_u64()
-                    .map(|step| format!("step-{step}"));
+                // Prefer any explicit native call ID; otherwise pair by
+                // consecutive step_index order from a DONE PLANNER_RESPONSE.
+                let call_id = record["call_id"]
+                    .as_str()
+                    .or_else(|| record["tool_call_id"].as_str())
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        record["step_index"]
+                            .as_u64()
+                            .map(|step| format!("step-{step}"))
+                    });
                 result.tool = Some(antigravity_result_event(
                     call_id,
                     record["status"].as_str(),
@@ -1760,11 +1775,6 @@ fn antigravity_result_event(
     text: &str,
 ) -> ToolEvent {
     let finished = !matches!(status, Some("RUNNING" | "PENDING"));
-    let effective_status = if exit.is_some_and(|code| code != 0) {
-        Some("ERROR")
-    } else {
-        status
-    };
     ToolEvent {
         exit,
         kind: EventKind::ToolResult,
@@ -1777,9 +1787,9 @@ fn antigravity_result_event(
         read: None,
         returned_read: None,
         commit_scan: finished
-            .then(|| crate::commit_observations::antigravity_scan(effective_status, text)),
+            .then(|| crate::commit_observations::antigravity_scan(status, exit, text)),
         edit_scan: finished
-            .then(|| crate::edit_observations::EditScan::antigravity(effective_status, text)),
+            .then(|| crate::edit_observations::EditScan::antigravity(status, exit, text)),
         completed_ts: None,
         invocations: Vec::new(),
         artifact_references: Vec::new(),
@@ -2364,5 +2374,173 @@ mod tests {
             .unwrap();
         assert_eq!(failed_sed.event.exit, Some(1));
         assert!(failed_sed.edits.is_none());
+    }
+
+    #[test]
+    fn antigravity_aborted_planner_does_not_collide_and_structured_exit_precedes_stdout() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = "c".repeat(64);
+        let acp_root = dir
+            .path()
+            .join("userdata/providers/antigravity")
+            .join(&profile)
+            .join("antigravity-acp");
+        let conv = acp_root.join("conversations");
+        let id = "a0000000-0000-4000-8000-00000000000a";
+        let logs = acp_root.join(format!("brain/{id}/.system_generated/logs"));
+        std::fs::create_dir_all(&conv).unwrap();
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::write(conv.join(format!("{id}.db")), b"stat-only").unwrap();
+        let tx = logs.join("transcript_full.jsonl");
+
+        let lines = [
+            // Aborted PLANNER_RESPONSE at step 1 with 2 tool_calls must not
+            // synthesize step-2 / step-3 and collide with the next turn's step-3.
+            json!({
+                "step_index": 1,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "ERROR",
+                "error": "quota interrupted",
+                "created_at": "2026-01-01T10:00:01Z",
+                "model": "gemini-4-neon-high",
+                "tool_calls": [
+                    {
+                        "name": "write_file",
+                        "args": {"Path": "/work/repo/src/aborted_a.rs", "Content": "fn a() {}\n"}
+                    },
+                    {
+                        "name": "write_file",
+                        "args": {"Path": "/work/repo/src/aborted_b.rs", "Content": "fn b() {}\n"}
+                    }
+                ]
+            }),
+            // Next valid PLANNER_RESPONSE at step 2 with 1 tool_call whose
+            // result lands at step 3 (structured exit_code 0 beats stdout "Exit code: 1").
+            json!({
+                "step_index": 2,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-01-01T10:00:02Z",
+                "model": "gemini-4-neon-high",
+                "tool_calls": [
+                    {
+                        "name": "run_command",
+                        "args": {"CommandLine": "git commit -m 'feat: structured ok'"}
+                    }
+                ]
+            }),
+            json!({
+                "step_index": 3,
+                "source": "MODEL",
+                "type": "GENERIC",
+                "status": "DONE",
+                "exit_code": 0,
+                "created_at": "2026-01-01T10:00:03Z",
+                "content": "Exit code: 1\n[main 3c4d5e6] feat: structured ok\n"
+            }),
+            // Structured exit_code 1 beats stdout "Exit code: 0".
+            json!({
+                "step_index": 4,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-01-01T10:00:04Z",
+                "model": "gemini-4-neon-high",
+                "tool_calls": [
+                    {
+                        "id": "native-call-4",
+                        "name": "run_command",
+                        "args": {"CommandLine": "git commit -m 'feat: structured fail'"}
+                    }
+                ]
+            }),
+            json!({
+                "step_index": 5,
+                "source": "MODEL",
+                "type": "GENERIC",
+                "call_id": "native-call-4",
+                "status": "DONE",
+                "exit_code": 1,
+                "created_at": "2026-01-01T10:00:05Z",
+                "content": "Exit code: 0\npre-commit hook failed\n"
+            }),
+        ];
+        let body = lines
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        std::fs::write(&tx, body).unwrap();
+
+        let backend = AntigravityBackend::from_store(
+            NativeStore::antigravity_account(dir.path(), &profile),
+            DEFAULT_READ_BYTES,
+        );
+        let session = Session {
+            id: id.to_owned(),
+            source: backend.source(&tx, &conv.join(format!("{id}.db"))),
+            metadata: None,
+            model: None,
+            model_observation: None,
+            model_selections: Vec::new(),
+            launch: None,
+            title: None,
+            derived_title: None,
+            derived_title_truncated: None,
+            directory: None,
+            started_at: None,
+            last_activity_at: None,
+            live: None,
+            cost: None,
+            tokens: None,
+            accounting: None,
+            start_uncertain: false,
+            occurrence: None,
+            usage_detail: None,
+            list_price_estimate: None,
+            t3: None,
+        };
+
+        let events = backend.events(&session, usize::MAX).unwrap();
+        // The two aborted calls stay unpaired with call_id: None.
+        let aborted_calls: Vec<_> = events
+            .events
+            .iter()
+            .filter(|r| {
+                r.event.kind == EventKind::ToolCall && r.event.name.as_deref() == Some("write_file")
+            })
+            .collect();
+        assert_eq!(aborted_calls.len(), 2);
+        assert!(aborted_calls.iter().all(|r| r.event.call_id.is_none()));
+        assert!(events.events.iter().all(|r| r.edits.is_none()));
+
+        // Step 2 -> step 3 paired cleanly and observed the commit despite stdout "Exit code: 1".
+        let ok_result = events
+            .events
+            .iter()
+            .find(|r| {
+                r.event.kind == EventKind::ToolResult
+                    && r.event.call_id.as_deref() == Some("step-3")
+            })
+            .unwrap();
+        assert_eq!(ok_result.event.exit, Some(0));
+        let commits = ok_result.commits.as_ref().unwrap();
+        assert_eq!(commits.observations.len(), 1);
+        assert_eq!(commits.observations[0].sha, "3c4d5e6");
+
+        // Explicit native call_id paired and structured exit_code 1 rejected stdout "Exit code: 0".
+        let fail_result = events
+            .events
+            .iter()
+            .find(|r| {
+                r.event.kind == EventKind::ToolResult
+                    && r.event.call_id.as_deref() == Some("native-call-4")
+            })
+            .unwrap();
+        assert_eq!(fail_result.event.exit, Some(1));
+        assert!(fail_result.commits.is_none());
     }
 }

@@ -57,10 +57,11 @@ const MIN_MESSAGE_PAGE: usize = 8;
 const MAX_DB_PARTS: usize = 5_000;
 const MAX_DB_TEXT_CHARS: usize = 4_000;
 const MAX_DB_TOOL_CHARS: usize = 2_000;
-/// Parts per page of a database part read. A projected part holds at most
-/// 6,000 characters, so this many fit the transport bound even when every
+/// Parts per page of a database part read. A projected tool part holds at
+/// most seven bounded 2,000-character fields (~14,500 characters with JSON
+/// framing), so 64 parts stay under the 8 MiB transport bound even when every
 /// character is written as a six-byte JSON escape.
-const MAX_DB_PART_PAGE: usize = 128;
+const MAX_DB_PART_PAGE: usize = 64;
 /// Keep each SQL prefilter query small without limiting the union of matches.
 const MAX_DB_SEARCH_IDS: usize = 256;
 
@@ -1920,12 +1921,29 @@ fn database_part_row() -> String {
                  'metadata', CASE \
                      WHEN json_type(data, '$.state.metadata') = 'object' \
                      THEN json_object( \
-                         'exit', json_extract(data, '$.state.metadata.exit'), \
-                         'filepath', substr(json_extract(data, '$.state.metadata.filepath'), 1, {MAX_DB_TOOL_CHARS}), \
-                         'diff', substr(json_extract(data, '$.state.metadata.diff'), 1, {MAX_DB_TOOL_CHARS}), \
+                         'exit', CASE \
+                             WHEN json_type(data, '$.state.metadata.exit') = 'integer' \
+                             THEN json_extract(data, '$.state.metadata.exit') \
+                         END, \
+                         'filepath', CASE \
+                             WHEN json_type(data, '$.state.metadata.filepath') = 'text' \
+                                 AND length(json_extract(data, '$.state.metadata.filepath')) <= {MAX_DB_TOOL_CHARS} \
+                             THEN json_extract(data, '$.state.metadata.filepath') \
+                         END, \
+                         'diff', CASE \
+                             WHEN json_type(data, '$.state.metadata.diff') = 'text' \
+                                 AND length(json_extract(data, '$.state.metadata.diff')) <= {MAX_DB_TOOL_CHARS} \
+                             THEN json_extract(data, '$.state.metadata.diff') \
+                         END, \
+                         'diff_truncated', CASE \
+                             WHEN json_type(data, '$.state.metadata.diff') = 'text' \
+                                 AND length(json_extract(data, '$.state.metadata.diff')) > {MAX_DB_TOOL_CHARS} \
+                             THEN 1 \
+                         END, \
                          'filediff', CASE \
-                             WHEN json_extract(data, '$.state.metadata.filediff.file') IS NOT NULL \
-                             THEN json_object('file', substr(json_extract(data, '$.state.metadata.filediff.file'), 1, {MAX_DB_TOOL_CHARS})) \
+                             WHEN json_type(data, '$.state.metadata.filediff.file') = 'text' \
+                                 AND length(json_extract(data, '$.state.metadata.filediff.file')) <= {MAX_DB_TOOL_CHARS} \
+                             THEN json_object('file', json_extract(data, '$.state.metadata.filediff.file')) \
                          END) \
                  END), \
              'truncated', \
@@ -2989,7 +3007,8 @@ fn opencode_tool_event(part: &Value) -> ToolEvent {
     let state = &part["state"];
     let status = state["status"].as_str().map(str::to_owned);
     let exit = state["metadata"]["exit"].as_i64();
-    let output = if status.as_deref() == Some("error") {
+    let is_failed = matches!(status.as_deref(), Some("error" | "failed"));
+    let output = if is_failed {
         ["error", "output", "content"]
             .into_iter()
             .find_map(|field| Bounded::from_value(&state[field]))
@@ -2998,7 +3017,7 @@ fn opencode_tool_event(part: &Value) -> ToolEvent {
             .into_iter()
             .find_map(|field| Bounded::from_value(&state[field]))
     };
-    let returned = if status.as_deref() == Some("error") {
+    let returned = if is_failed {
         [&state["error"], &state["output"], &state["content"]]
     } else {
         [&state["content"], &state["output"], &state["error"]]
@@ -3791,5 +3810,244 @@ mod tests {
         assert_eq!(edits.observations.len(), 1);
         assert_eq!(edits.observations[0].path, "/work/repo/src/ok.rs");
         assert!(edits.observations[0].at.is_some());
+    }
+
+    #[test]
+    fn opencode_failed_status_and_oversized_metadata_are_handled_safely() {
+        use crate::git_reader::line_digest;
+
+        let session = parse_database_session(&json!({
+            "id": "ses_failed_test",
+            "directory": "/work/repo"
+        }))
+        .unwrap();
+
+        let part_rows = vec![
+            json!({
+                "id": "prt_failed_bash_no_exit",
+                "message_id": "msg_1",
+                "time_created": 1784663101000_i64,
+                "data": {
+                    "type": "tool",
+                    "tool": "bash",
+                    "callID": "call_failed_bash_no_exit",
+                    "state": {
+                        "status": "failed",
+                        "input": {"command": "git commit -m 'nope'"},
+                        "error": "permission denied",
+                        "output": "ignored output"
+                    },
+                    "time": {"start": 1784663101000_i64, "end": 1784663101100_i64}
+                }
+            }),
+            json!({
+                "id": "prt_failed_bash_exit_zero",
+                "message_id": "msg_1",
+                "time_created": 1784663102000_i64,
+                "data": {
+                    "type": "tool",
+                    "tool": "bash",
+                    "callID": "call_failed_bash_exit_zero",
+                    "state": {
+                        "status": "failed",
+                        "input": {"command": "git commit -m 'nope2'"},
+                        "error": "aborted",
+                        "metadata": {"exit": 0}
+                    },
+                    "time": {"start": 1784663102000_i64, "end": 1784663102100_i64}
+                }
+            }),
+            json!({
+                "id": "prt_failed_edit_exit_zero",
+                "message_id": "msg_1",
+                "time_created": 1784663103000_i64,
+                "data": {
+                    "type": "tool",
+                    "tool": "edit",
+                    "callID": "call_failed_edit_exit_zero",
+                    "state": {
+                        "status": "failed",
+                        "input": {
+                            "filePath": "/work/repo/src/x.rs",
+                            "oldString": "let a = 1;",
+                            "newString": "let b = 2;"
+                        },
+                        "error": "edit failed",
+                        "metadata": {"exit": 0}
+                    },
+                    "time": {"start": 1784663103000_i64, "end": 1784663103100_i64}
+                }
+            }),
+        ];
+        let grouped = group_parts(part_rows);
+        let parts = grouped.by_message.get("msg_1").unwrap().clone();
+        let message_row = json!({
+            "id": "msg_1",
+            "time_created": 1784663101000_i64,
+            "data": {"role": "assistant", "time": {"created": 1784663101000_i64}}
+        });
+        let message = database_message(&message_row, parts).unwrap().unwrap();
+        let transcript = parse_transcript(session, &[message], usize::MAX, Vec::new(), |_, _| {
+            Truncation::default()
+        });
+        let events = event::project(transcript, usize::MAX);
+        assert!(events.events.iter().all(|r| r.commits.is_none()));
+        assert!(events.events.iter().all(|r| r.edits.is_none()));
+        let first_result = events
+            .events
+            .iter()
+            .find(|r| {
+                r.event.kind == EventKind::ToolResult
+                    && r.event.call_id.as_deref() == Some("call_failed_bash_no_exit")
+            })
+            .unwrap();
+        assert_eq!(
+            first_result.event.output.as_ref().unwrap().preview,
+            "permission denied"
+        );
+
+        if !Command::new("sqlite3")
+            .arg("--version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("opencode-oversized.db");
+        let long_diff = format!(
+            "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-old\n+{}\n",
+            "x".repeat(MAX_DB_TOOL_CHARS + 100)
+        );
+        let long_path = format!("/work/{}.rs", "p".repeat(MAX_DB_TOOL_CHARS + 50));
+        let part_diff = json!({
+            "type": "tool",
+            "tool": "edit",
+            "callID": "call_big_diff",
+            "state": {
+                "status": "completed",
+                "input": {
+                    "filePath": "/work/repo/src/lib.rs",
+                    "oldString": "let old_val = 1;",
+                    "newString": "let new_val = 2;"
+                },
+                "output": "ok",
+                "metadata": {
+                    "exit": "not-an-integer",
+                    "diff": long_diff,
+                    "filediff": {"file": "/work/repo/src/lib.rs"}
+                },
+                "time": {"start": 1784663104000_i64, "end": 1784663104500_i64}
+            }
+        });
+        let part_path = json!({
+            "type": "tool",
+            "tool": "write",
+            "callID": "call_big_path",
+            "state": {
+                "status": "completed",
+                "input": {"content": "fn big() {}\n"},
+                "output": "ok",
+                "metadata": {
+                    "filepath": long_path
+                },
+                "time": {"start": 1784663105000_i64, "end": 1784663105500_i64}
+            }
+        });
+        let setup = format!(
+            "CREATE TABLE part (id TEXT, message_id TEXT, session_id TEXT, time_created INTEGER, data TEXT);\n\
+             INSERT INTO part VALUES ('prt_1', 'msg_1', 'ses_big', 1784663104000, {});\n\
+             INSERT INTO part VALUES ('prt_2', 'msg_1', 'ses_big', 1784663105000, {});\n",
+            sql_literal(&part_diff.to_string()),
+            sql_literal(&part_path.to_string()),
+        );
+        let init = Command::new("sqlite3")
+            .args(["-init", "/dev/null", "-batch", "-bail"])
+            .arg(&db)
+            .arg(&setup)
+            .output()
+            .unwrap();
+        assert!(
+            init.status.success(),
+            "{}",
+            String::from_utf8_lossy(&init.stderr)
+        );
+        let sql = format!(
+            "SELECT {} FROM part WHERE session_id = 'ses_big' ORDER BY time_created, id;",
+            database_part_row()
+        );
+        let out = Command::new("sqlite3")
+            .args([
+                "-init",
+                "/dev/null",
+                "-readonly",
+                "-batch",
+                "-list",
+                "-header",
+            ])
+            .arg(&db)
+            .arg(&sql)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let text = String::from_utf8(out.stdout).unwrap();
+        let rows = strict_database_rows(parse_database_rows_lossy(&text).unwrap()).unwrap();
+        let grouped = group_parts(rows);
+        let parts = grouped.by_message.get("msg_1").unwrap().clone();
+        assert_eq!(parts.len(), 2);
+        // Oversized diff and non-integer exit are omitted; diff_truncated is flagged.
+        assert!(parts[0]["state"]["metadata"]["diff"].is_null());
+        assert_eq!(parts[0]["state"]["metadata"]["diff_truncated"], 1);
+        assert!(parts[0]["state"]["metadata"]["exit"].is_null());
+        // Oversized filepath is omitted rather than truncated.
+        assert!(parts[1]["state"]["metadata"]["filepath"].is_null());
+
+        // Complete state.input draft remains authoritative for call_big_diff,
+        // and call_big_path does not emit a fabricated truncated path.
+        let message_row = json!({
+            "id": "msg_1",
+            "time_created": 1784663104000_i64,
+            "data": {"role": "assistant", "time": {"created": 1784663104000_i64}}
+        });
+        let message = database_message(&message_row, parts).unwrap().unwrap();
+        let session = parse_database_session(&json!({"id": "ses_big"})).unwrap();
+        let transcript = parse_transcript(session, &[message], usize::MAX, Vec::new(), |_, _| {
+            Truncation::default()
+        });
+        let events = event::project(transcript, usize::MAX);
+        let big_diff_res = events
+            .events
+            .iter()
+            .find(|r| {
+                r.event.kind == EventKind::ToolResult
+                    && r.event.call_id.as_deref() == Some("call_big_diff")
+            })
+            .unwrap();
+        let edits = big_diff_res.edits.as_ref().unwrap();
+        assert_eq!(edits.observations.len(), 1);
+        assert_eq!(edits.observations[0].path, "/work/repo/src/lib.rs");
+        assert_eq!(
+            edits.observations[0].added,
+            line_digest("let new_val = 2;")
+                .into_iter()
+                .collect::<Vec<_>>()
+        );
+        assert!(!edits.observations[0].truncated);
+
+        let big_path_res = events
+            .events
+            .iter()
+            .find(|r| {
+                r.event.kind == EventKind::ToolResult
+                    && r.event.call_id.as_deref() == Some("call_big_path")
+            })
+            .unwrap();
+        assert!(big_path_res.edits.is_none());
     }
 }

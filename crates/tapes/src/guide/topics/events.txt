@@ -58,9 +58,10 @@ TOOL EVENTS
   redirection or a heredoc. The shas come from the whole result text, not
   the 200-character preview; Codex results are read after unwrapping the
   JSON object each command's result is nested in, with its `exit_code`.
-  Claude `Bash`, Codex shell and exec calls (CommandExecution included) and
-  Pi `bash` take part; a result whose call is outside the read reports
-  nothing unless the harness recorded the commit itself. A result holds at
+  Claude `Bash`, Codex shell and exec calls (CommandExecution included),
+  Pi `bash`, Antigravity `run_command`, and OpenCode `bash` take part; a
+  result whose call is outside the read reports nothing unless the harness
+  recorded the commit itself. A result holds at
   most 32 observations and says `truncated` when it saw more; a read holds at
   most 1024, the first, and the events object states `commits` {kept,
   omitted, truncated_calls} when a cap dropped any.
@@ -79,12 +80,16 @@ TOOL EVENTS
   record gave the lines: `structured-patch` (the hunks Claude records with
   Edit and Write results), `old-new` (the call's old and new text, diffed
   here by dropping their common beginning and end), `content` (a written
-  file's lines), `unified-diff` (Pi's `details.patch` and Codex's
-  `FileChange` record), `apply-patch` (the `*** Begin Patch` text of an
-  `apply_patch` call that succeeded, read only when no `FileChange` record
-  holds the same call), `bash-edit-diff` (Claude's `toolUseResult.bashEditDiff`
-  for a shell call). Where a result carries hunks they win over the call's
-  text. A failed call reports nothing. Claude `MultiEdit` and `NotebookEdit`
+  file's lines), `unified-diff` (Pi's `details.patch`, Codex's `FileChange`
+  record, and OpenCode's `state.metadata.diff` when within the projection
+  bound), `apply-patch` (the `*** Begin Patch` text of an `apply_patch` call
+  that succeeded, read only when no `FileChange` record holds the same call),
+  `bash-edit-diff` (Claude's `toolUseResult.bashEditDiff` for a shell call).
+  Antigravity (`edit_file`, `write_file`, `write_to_file`,
+  `replace_file_content`, `multi_replace_file_content`) and OpenCode (`edit`,
+  `write`, `apply_patch`, with `state.metadata.filepath` fallback when
+  bounded) also take part. Where a result carries hunks they win over the
+  call's text. A failed call reports nothing. Claude `MultiEdit` and `NotebookEdit`
   are read from their documented input; no recording on the machine that
   verified this holds either, so those two shapes are unverified. Claude
   records `bashEditDiff` for any file change a shell call caused, so the
@@ -111,7 +116,9 @@ TOOL EVENTS
   ordinal retains that turn coordinate, including for call/result pairs. Pairing is
   exact within the bounded read; an incomplete call or result says whether its
   counterpart was not reached or not recorded. `exit` is an integer process
-  status on completed Codex CommandExecution events when exit_code is recorded.
+  status on completed Codex CommandExecution events when exit_code is
+  recorded, Antigravity generic tool results when exit_code is recorded, and
+  OpenCode tool results when state.metadata.exit is recorded as an integer.
   Claude Bash and Pi bash results omit it because their recordings supply no
   structured process status. Output text never supplies an exit status. Event ordinals are the same
   turn coordinates show prints. event_id stays stable across read windows;
