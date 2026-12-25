@@ -236,7 +236,7 @@ impl OpenCodeBackend {
                 end = Position::encode(&boundary)?;
             }
         }
-        if !full && (state["scan_limited"] == true || state["more"] == true) {
+        if !full && (json_truthy(&state["scan_limited"]) || json_truthy(&state["more"])) {
             stop = Stop::ScanBytes;
         }
         if !observed.is_empty() {
@@ -400,4 +400,23 @@ fn database_items(row: &Value, point: &Cursor) -> Result<Vec<Item>> {
         });
     }
     Ok(items)
+}
+
+fn json_truthy(value: &Value) -> bool {
+    value.as_bool() == Some(true) || value.as_i64() == Some(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn json_truthy_accepts_sqlite_integers_and_booleans() {
+        assert!(json_truthy(&json!(true)));
+        assert!(json_truthy(&json!(1)));
+        assert!(!json_truthy(&json!(false)));
+        assert!(!json_truthy(&json!(0)));
+        assert!(!json_truthy(&Value::Null));
+    }
 }

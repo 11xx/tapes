@@ -472,7 +472,16 @@ impl OpenCodeBackend {
                 // 3.53.4 quotes a value that contains `"`.
                 let bytes = self.command_bytes_with(
                     OsStr::new("sqlite3"),
-                    &["-readonly", "-batch", "-list", "-header", database, query],
+                    &[
+                        "-init",
+                        "/dev/null",
+                        "-readonly",
+                        "-batch",
+                        "-list",
+                        "-header",
+                        database,
+                        query,
+                    ],
                     "opencode database",
                 )?;
                 return String::from_utf8(bytes)

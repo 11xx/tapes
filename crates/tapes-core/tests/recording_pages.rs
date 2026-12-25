@@ -1747,3 +1747,57 @@ fn span_database_extensions_refuse_without_claiming_canonical_gaps() {
         Some(Refusal::Unsupported { .. })
     ));
 }
+
+#[test]
+fn database_scan_limited_pages_stop_with_scan_bytes_and_resume() {
+    let db = Database::new(5);
+    let reader = db.reader();
+    let options = limits(10).with_scan_bytes(1000);
+    let mut page = reader.head(&options).unwrap();
+    assert!(
+        matches!(page.stop, Stop::ScanBytes),
+        "expected Stop::ScanBytes, got {:?}",
+        page.stop
+    );
+    let mut collected = texts(&page);
+    let mut scan_stops = 1;
+    for _ in 0..10 {
+        if matches!(page.stop, Stop::End) {
+            break;
+        }
+        assert!(matches!(page.stop, Stop::ScanBytes));
+        page = reader.forwards(&page.end, &options).unwrap();
+        collected.extend(texts(&page));
+        if matches!(page.stop, Stop::ScanBytes) {
+            scan_stops += 1;
+        }
+    }
+    assert!(matches!(page.stop, Stop::End));
+    assert_eq!(collected, ["db-0", "db-1", "db-2", "db-3", "db-4"]);
+    assert!(scan_stops >= 4);
+}
+
+#[test]
+fn interior_cursor_resumes_in_both_directions_with_small_scan_budget() {
+    for harness in ["claude", "codex", "pi"] {
+        let fixture = Fixture::new(harness, 100);
+        let reader = fixture.reader();
+        let all = reader.head(&limits(200)).unwrap();
+        let cursor = all.items[50].start.clone();
+        for scan_bytes in [2048, 4096, 8192] {
+            let options = limits(2).with_scan_bytes(scan_bytes);
+            let older = reader.before(&cursor, &options).unwrap();
+            assert_eq!(
+                texts(&older),
+                [all.items[48].text.clone(), all.items[49].text.clone()],
+                "{harness} before scan_bytes={scan_bytes}"
+            );
+            let newer = reader.forwards(&cursor, &options).unwrap();
+            assert_eq!(
+                texts(&newer),
+                [all.items[50].text.clone(), all.items[51].text.clone()],
+                "{harness} forwards scan_bytes={scan_bytes}"
+            );
+        }
+    }
+}

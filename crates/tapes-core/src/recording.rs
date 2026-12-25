@@ -42,6 +42,7 @@ pub const PAGE_SCHEMA: &str = "tapes-recording-page/1";
 pub const MAX_SCAN_BYTES: usize = 64 * 1024 * 1024;
 const BLOCK: usize = 8192;
 const ANCHOR_BYTES: u64 = 4096;
+const ANCHOR_CHUNK: usize = 512;
 const MAX_POSITION_BYTES: usize = 4096;
 
 /// Consumers retain a wildcard arm when matching item kinds.
@@ -502,7 +503,7 @@ impl Recording {
                 }
                 .into());
             }
-            if offset > 0 && window.byte(offset - 1)? != b'\n' {
+            if offset > 0 && window.byte_backward(offset - 1)? != b'\n' {
                 return Err(Refusal::InvalidCoordinate {
                     reason: "offset is inside a record or an unfinished final line".to_owned(),
                 }
@@ -608,9 +609,19 @@ impl Window {
         self.lo + self.data.len() as u64
     }
     fn byte(&mut self, offset: u64) -> Result<u8> {
+        self.byte_with(offset, false, BLOCK)
+    }
+    fn byte_backward(&mut self, offset: u64) -> Result<u8> {
+        self.byte_with(offset, true, BLOCK)
+    }
+    fn byte_with(&mut self, offset: u64, backward: bool, chunk: usize) -> Result<u8> {
         ensure!(offset < self.metadata.len(), "position outside recording");
+        ensure!(
+            offset >= self.scan_lo && offset < self.scan_hi,
+            "position outside scan window"
+        );
         if self.data.is_empty() {
-            self.lo = offset;
+            self.lo = if backward { offset + 1 } else { offset };
         }
         if offset < self.lo || offset >= self.hi() {
             let remaining = self.budget.saturating_sub(self.data.len());
@@ -621,18 +632,11 @@ impl Window {
                 }
                 .into());
             }
+            let step = chunk.clamp(1, remaining) as u64;
             let (lo, hi) = if offset < self.lo {
-                (
-                    self.lo
-                        .saturating_sub(BLOCK.min(remaining) as u64)
-                        .max(self.scan_lo),
-                    self.lo,
-                )
+                (self.lo.saturating_sub(step).max(self.scan_lo), self.lo)
             } else {
-                (
-                    self.hi(),
-                    (self.hi() + BLOCK.min(remaining) as u64).min(self.scan_hi),
-                )
+                (self.hi(), self.hi().saturating_add(step).min(self.scan_hi))
             };
             let mut data = vec![0; (hi - lo) as usize];
             self.file.seek(SeekFrom::Start(lo))?;
@@ -647,6 +651,10 @@ impl Window {
                 self.data.extend(data);
             }
         }
+        ensure!(
+            offset >= self.lo && offset < self.hi(),
+            "position outside loaded window"
+        );
         Ok(self.data[(offset - self.lo) as usize])
     }
     fn slice(&self, lo: u64, hi: u64) -> Vec<u8> {
@@ -657,11 +665,11 @@ impl Window {
     }
     fn line_before(&mut self, end: u64) -> Result<(u64, Vec<u8>)> {
         ensure!(
-            end > 0 && self.byte(end - 1)? == b'\n',
+            end > 0 && self.byte_backward(end - 1)? == b'\n',
             "position is not a record boundary"
         );
         let mut start = end - 1;
-        while start > self.scan_lo && self.byte(start - 1)? != b'\n' {
+        while start > self.scan_lo && self.byte_backward(start - 1)? != b'\n' {
             start -= 1;
         }
         Ok((start, self.slice(start, end)))
@@ -682,12 +690,17 @@ impl Window {
         }
         let mut hash = Sha256::new();
         if offset > 0 {
-            if self.byte(offset - 1)? != b'\n' {
+            let lower = offset.saturating_sub(ANCHOR_BYTES).max(self.scan_lo);
+            let anchor_chunk = |cursor: u64| {
+                usize::try_from(cursor.saturating_sub(lower))
+                    .unwrap_or(ANCHOR_CHUNK)
+                    .clamp(1, ANCHOR_CHUNK)
+            };
+            if self.byte_with(offset - 1, true, anchor_chunk(offset))? != b'\n' {
                 return Err(changed("position is not a record boundary"));
             }
             let mut start = offset - 1;
-            let lower = offset.saturating_sub(ANCHOR_BYTES).max(self.scan_lo);
-            while start > lower && self.byte(start - 1)? != b'\n' {
+            while start > lower && self.byte_with(start - 1, true, anchor_chunk(start))? != b'\n' {
                 start -= 1;
             }
             let from = (start - self.lo) as usize;
@@ -731,7 +744,7 @@ impl Window {
             return Err(changed("preceding record tail digest differs"));
         }
         ensure!(
-            cursor.offset == 0 || self.byte(cursor.offset - 1)? == b'\n',
+            cursor.offset == 0 || self.byte_backward(cursor.offset - 1)? == b'\n',
             "position is not a record boundary"
         );
         if cursor.part > 0 {
@@ -850,7 +863,7 @@ fn file_page(recording: &Recording, direction: Direction<'_>, limits: &Limits) -
         Direction::Head => (0, 0),
         Direction::Tail => {
             let mut end = window.metadata.len();
-            while end > 0 && window.byte(end - 1)? != b'\n' {
+            while end > 0 && window.byte_backward(end - 1)? != b'\n' {
                 end -= 1;
             }
             pending_bytes = window.metadata.len() - end;
@@ -1704,5 +1717,50 @@ mod tests {
                 .downcast_ref::<Refusal>(),
             Some(Refusal::Unsupported { .. })
         ));
+    }
+
+    #[test]
+    fn window_byte_rejects_jumps_outside_loaded_window_and_probes_backward() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("recording.jsonl");
+        let mut content = Vec::new();
+        for n in 0..200 {
+            content.extend_from_slice(
+                format!("{{\"line\":{n},\"pad\":\"{}\"}}\n", "a".repeat(120)).as_bytes(),
+            );
+        }
+        std::fs::write(&path, &content).unwrap();
+        let recording = Recording {
+            id: "fixture".to_owned(),
+            harness: "claude".to_owned(),
+            path: Some(path.clone()),
+            database: None,
+            store: None,
+            child: None,
+        };
+
+        // Jumping far ahead or behind an already loaded window returns an error
+        // instead of panicking when indexing `self.data`.
+        let mut window = Window::new(&path, &recording, 20_000).unwrap();
+        assert_eq!(window.byte(0).unwrap(), b'{');
+        assert!(window.byte(content.len() as u64 - 1).is_err());
+
+        let mut window = Window::new(&path, &recording, 20_000).unwrap();
+        let tail_offset = content.len() as u64 - 1;
+        assert_eq!(window.byte_backward(tail_offset).unwrap(), b'\n');
+        assert!(window.byte_backward(0).is_err());
+
+        // Probing an interior boundary anchor reads backward within the small
+        // budget without loading bytes ahead of the cursor offset.
+        let interior = content
+            .iter()
+            .enumerate()
+            .filter_map(|(index, byte)| (*byte == b'\n').then_some(index as u64 + 1))
+            .nth(100)
+            .unwrap();
+        let mut window = Window::new(&path, &recording, 1024).unwrap();
+        assert!(!window.anchor(interior).unwrap().is_empty());
+        assert_eq!(window.hi(), interior);
+        assert!(window.data.len() <= 1024);
     }
 }

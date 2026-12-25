@@ -2073,17 +2073,17 @@ impl Transcript {
             self.turns.drain(..total - tail);
         }
         let returned = self.turns.len();
-        let exact = self
-            .truncation
-            .window
-            .as_ref()
-            .is_none_or(|window| window.omitted_exact);
-        if total > returned || !exact {
+        let prior = self.truncation.window.as_ref();
+        let prior_omitted = prior.map_or(0, |window| window.omitted);
+        let exact = prior.is_none_or(|window| window.omitted_exact);
+        let bound = prior.map_or(tail, |window| window.bound.min(tail));
+        let omitted = prior_omitted.saturating_add(total.saturating_sub(returned));
+        if prior_omitted > 0 || !exact || total > returned {
             self.truncation.window = Some(TurnWindow {
                 returned,
-                omitted: total - returned,
+                omitted,
                 omitted_from: End::Head,
-                bound: tail,
+                bound,
                 ordinals: ordinal_range(&self.turns),
                 omitted_exact: exact,
             });
@@ -2121,19 +2121,20 @@ impl Transcript {
         let returned = self.turns.len();
         // A read that stopped once its own window was full knows only a floor
         // for what came before it, and the exchange inherits that floor.
-        let exact = self
-            .truncation
-            .window
-            .as_ref()
-            .is_none_or(|window| window.omitted_exact);
-        self.truncation.window = (total > returned || !exact).then(|| TurnWindow {
-            returned,
-            omitted: total - returned,
-            omitted_from: End::Head,
-            bound: tail,
-            ordinals: ordinal_range(&self.turns),
-            omitted_exact: exact,
-        });
+        let prior = self.truncation.window.as_ref();
+        let prior_omitted = prior.map_or(0, |window| window.omitted);
+        let exact = prior.is_none_or(|window| window.omitted_exact);
+        let bound = prior.map_or(tail, |window| window.bound.min(tail));
+        let omitted = prior_omitted.saturating_add(total.saturating_sub(returned));
+        self.truncation.window =
+            (prior_omitted > 0 || !exact || total > returned).then(|| TurnWindow {
+                returned,
+                omitted,
+                omitted_from: End::Head,
+                bound,
+                ordinals: ordinal_range(&self.turns),
+                omitted_exact: exact,
+            });
         self.truncated = !self.truncation.is_empty();
         self.projection = Some(projection);
         self
@@ -3217,5 +3218,147 @@ mod tests {
         transcript.trailing_record = None;
         let value = serde_json::to_value(&transcript).unwrap();
         assert!(value.get("trailing_record").is_none());
+    }
+
+    fn turn_with(role: Role, kind: TurnKind, ordinal: usize, text: &str) -> Turn {
+        Turn {
+            origin: None,
+            text_truncated: None,
+            text_chars: None,
+            context_event: None,
+            model: None,
+            role,
+            kind,
+            text: text.into(),
+            ts: None,
+            ordinal,
+            native_id: None,
+            request_turn_id: None,
+            metadata: None,
+            record_ref: None,
+            parts: Vec::new(),
+            coverage: None,
+            channel: None,
+            recipient: None,
+            tool: None,
+        }
+    }
+
+    #[test]
+    fn project_and_apply_tail_preserve_prior_window_omissions() {
+        let turns = vec![
+            turn_with(Role::Tool, TurnKind::Tool, 10, "tool-1"),
+            turn_with(Role::User, TurnKind::Operator, 11, "ask"),
+            turn_with(Role::Tool, TurnKind::Tool, 12, "tool-2"),
+            turn_with(Role::Assistant, TurnKind::Assistant, 13, "answer"),
+        ];
+        let transcript = Transcript::new(
+            session(),
+            turns,
+            Truncation {
+                window: Some(TurnWindow {
+                    returned: 4,
+                    omitted: 10,
+                    omitted_from: End::Head,
+                    bound: 4,
+                    ordinals: Some(OrdinalRange {
+                        first: 10,
+                        last: 13,
+                    }),
+                    omitted_exact: true,
+                }),
+                range: None,
+                source: Vec::new(),
+            },
+            None,
+            Vec::new(),
+        );
+
+        let projected = transcript.clone().project(TurnSelection::EXCHANGE, 4);
+        assert!(projected.truncated);
+        assert_eq!(projected.turns.len(), 2);
+        assert_eq!(
+            projected.truncation.window,
+            Some(TurnWindow {
+                returned: 2,
+                omitted: 10,
+                omitted_from: End::Head,
+                bound: 4,
+                ordinals: Some(OrdinalRange {
+                    first: 11,
+                    last: 13
+                }),
+                omitted_exact: true,
+            })
+        );
+
+        let tighter = transcript.clone().project(TurnSelection::EXCHANGE, 1);
+        assert!(tighter.truncated);
+        assert_eq!(tighter.turns.len(), 1);
+        assert_eq!(
+            tighter.truncation.window,
+            Some(TurnWindow {
+                returned: 1,
+                omitted: 11,
+                omitted_from: End::Head,
+                bound: 1,
+                ordinals: Some(OrdinalRange {
+                    first: 13,
+                    last: 13
+                }),
+                omitted_exact: true,
+            })
+        );
+
+        let mut tailed = transcript;
+        tailed.apply_tail(2);
+        assert!(tailed.truncated);
+        assert_eq!(tailed.turns.len(), 2);
+        assert_eq!(
+            tailed.truncation.window,
+            Some(TurnWindow {
+                returned: 2,
+                omitted: 12,
+                omitted_from: End::Head,
+                bound: 2,
+                ordinals: Some(OrdinalRange {
+                    first: 12,
+                    last: 13
+                }),
+                omitted_exact: true,
+            })
+        );
+
+        let mut inexact = Transcript::new(
+            session(),
+            vec![turn_with(Role::Assistant, TurnKind::Assistant, 7, "last")],
+            Truncation {
+                window: Some(TurnWindow {
+                    returned: 1,
+                    omitted: 7,
+                    omitted_from: End::Head,
+                    bound: 1,
+                    ordinals: Some(OrdinalRange { first: 7, last: 7 }),
+                    omitted_exact: false,
+                }),
+                range: None,
+                source: Vec::new(),
+            },
+            None,
+            Vec::new(),
+        );
+        inexact.apply_tail(1);
+        assert!(inexact.truncated);
+        assert_eq!(
+            inexact.truncation.window,
+            Some(TurnWindow {
+                returned: 1,
+                omitted: 7,
+                omitted_from: End::Head,
+                bound: 1,
+                ordinals: Some(OrdinalRange { first: 7, last: 7 }),
+                omitted_exact: false,
+            })
+        );
     }
 }

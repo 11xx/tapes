@@ -1723,7 +1723,7 @@ fn create_opencode_sqlite_proxy(bin: &Path) {
     }
     fs::write(
         &proxy,
-        "#!/bin/sh\nexec \"${0%/*}/opencode\" db --format tsv \"$6\"\n",
+        "#!/bin/sh\nwhile [ $# -gt 1 ]; do shift; done\nexec \"${0%/*}/opencode\" db --format tsv \"$1\"\n",
     )
     .unwrap();
     fs::set_permissions(&proxy, fs::Permissions::from_mode(0o700)).unwrap();

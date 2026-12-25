@@ -494,6 +494,8 @@ impl OpenCodeStore {
                     &[
                         OsString::from("-readonly"),
                         OsString::from("-batch"),
+                        OsString::from("-init"),
+                        OsString::from("/dev/null"),
                         OsString::from("-list"),
                         OsString::from("-header"),
                         OsString::from(database),
@@ -900,15 +902,15 @@ fn decode_tsv_cell(cell: &str) -> Option<String> {
     if !cell.ends_with('"') || cell.len() < 2 {
         return None;
     }
-    let mut decoded = String::with_capacity(cell.len() - 2);
+    let mut decoded = Vec::with_capacity(cell.len() - 2);
     let mut bytes = cell[1..cell.len() - 1].bytes().peekable();
     while let Some(byte) = bytes.next() {
         if byte == b'"' {
             bytes.next_if_eq(&b'"')?;
         }
-        decoded.push(byte as char);
+        decoded.push(byte);
     }
-    Some(decoded)
+    String::from_utf8(decoded).ok()
 }
 
 fn malformed_database_id(line: &str) -> Option<String> {
@@ -1742,5 +1744,47 @@ mod tests {
         } else {
             std::env::remove_var("XDG_DATA_HOME");
         }
+    }
+
+    #[test]
+    fn decode_tsv_cell_preserves_multibyte_utf8_and_escaped_quotes() {
+        assert_eq!(
+            decode_tsv_cell("\"ses_café\"\"日本語\"\"🎉\"").as_deref(),
+            Some("ses_café\"日本語\"🎉")
+        );
+        assert_eq!(
+            decode_tsv_cell("ses_plain_é").as_deref(),
+            Some("ses_plain_é")
+        );
+        assert_eq!(decode_tsv_cell("\"unterminated"), None);
+        assert_eq!(decode_tsv_cell("\"bad\"quote\""), None);
+    }
+
+    #[test]
+    fn stable_sqlite3_query_passes_init_dev_null() {
+        let _lock = XDG_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let temp = Temp::new();
+        fs::write(temp.path().join("opencode.db"), b"SQLite format 3\0").unwrap();
+        let log = temp.path().join("sqlite3.args");
+        fake_program(
+            &temp,
+            "sqlite3",
+            &format!(
+                "printf '%s\\n' \"$*\" > '{}'; printf 'row\\n{{\"id\":\"ses_native\",\"title\":\"safe\"}}\\n'",
+                log.display()
+            ),
+        );
+        let old_path = path_with_first(temp.path());
+        let store = OpenCodeStore::stable_at("opencode", temp.path());
+        let result = store.locate_exact("ses_native");
+        restore_path(old_path);
+        let session = result.unwrap().unwrap();
+        assert_eq!(session.id(), "ses_native");
+        let args = fs::read_to_string(log).unwrap();
+        assert!(args.contains("-readonly"), "args: {args}");
+        assert!(args.contains("-batch"), "args: {args}");
+        assert!(args.contains("-init /dev/null"), "args: {args}");
+        assert!(args.contains("-list"), "args: {args}");
+        assert!(args.contains("-header"), "args: {args}");
     }
 }
