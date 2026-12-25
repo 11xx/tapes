@@ -1741,6 +1741,7 @@ fn parse_diff(bytes: &[u8], truncated: bool, limits: &Limits) -> Changes {
     };
     let mut section: Option<usize> = None;
     let mut sections = 0_usize;
+    let mut last_header: Option<&[u8]> = None;
     let mut in_hunk = false;
     let mut commit_digests = 0_usize;
     for line in bytes.split(|&byte| byte == b'\n') {
@@ -1749,8 +1750,23 @@ fn parse_diff(bytes: &[u8], truncated: bool, limits: &Limits) -> Changes {
             continue;
         }
         if line.starts_with(b"diff --git ") {
-            section = Some(sections);
-            sections += 1;
+            // A type change (`T`) emits one raw entry followed by two patch
+            // sections with the same `diff --git` header: one deleting the old
+            // object type and one adding the new one. Keep both on the same
+            // raw path so later paths are not shifted.
+            let continuation = section.is_some_and(|at| {
+                changes
+                    .paths
+                    .get(at)
+                    .is_some_and(|path| path.status == ChangeStatus::TypeChanged)
+            }) && last_header == Some(line);
+            if continuation {
+                last_header = None;
+            } else {
+                section = Some(sections);
+                sections += 1;
+                last_header = Some(line);
+            }
             in_hunk = false;
             continue;
         }
@@ -1921,4 +1937,114 @@ fn require_revisions<S: AsRef<str>>(revisions: impl IntoIterator<Item = S>) -> R
 
 fn text(bytes: &[u8]) -> std::borrow::Cow<'_, str> {
     String::from_utf8_lossy(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn digests(lines: &[&str]) -> Vec<u64> {
+        lines.iter().filter_map(|line| line_digest(line)).collect()
+    }
+
+    #[test]
+    fn parse_diff_keeps_typechanged_dual_sections_aligned_with_later_paths() {
+        let diff = concat!(
+            "d4b93fad9f4fa34911e0ad734870404416d16df6\n",
+            ":100644 120000 94954abda49de8615a048f8d2e64b5de848e27a1 4cbb553f3f4ac2ee7b01ff6c951d6bf583c39c15 T\ta.txt\n",
+            ":100644 100644 2fa992c0b8b5c6acd2bdd4fa31de29d29799bdd5 597568530d9514f73d47909b1745970debc8ea0f M\tb.txt\n",
+            ":100644 100644 9495c3c5a31810439c36d49aad161b7f3db75d09 c4bba30953563d0e406795005a6ba579467ab600 M\tc d.txt\n",
+            "\n",
+            "diff --git a/a.txt b/a.txt\n",
+            "deleted file mode 100644\n",
+            "index 94954ab..0000000\n",
+            "--- a/a.txt\n",
+            "+++ /dev/null\n",
+            "@@ -1,2 +0,0 @@\n",
+            "-hello\n",
+            "-world\n",
+            "diff --git a/a.txt b/a.txt\n",
+            "new file mode 120000\n",
+            "index 0000000..4cbb553\n",
+            "--- /dev/null\n",
+            "+++ b/a.txt\n",
+            "@@ -0,0 +1 @@\n",
+            "+target.txt\n",
+            "diff --git a/b.txt b/b.txt\n",
+            "index 2fa992c..5975685 100644\n",
+            "--- a/b.txt\n",
+            "+++ b/b.txt\n",
+            "@@ -1 +1,2 @@\n",
+            " keep\n",
+            "+changed\n",
+            "diff --git a/c d.txt b/c d.txt\n",
+            "index 9495c3c..c4bba30 100644\n",
+            "--- a/c d.txt\n",
+            "+++ b/c d.txt\n",
+            "@@ -1 +1,2 @@\n",
+            " space\n",
+            "+more\n",
+        );
+
+        let changes = parse_diff(diff.as_bytes(), false, &Limits::default());
+        assert_eq!(changes.paths.len(), 3);
+        assert_eq!(changes.paths[0].path, "a.txt");
+        assert_eq!(changes.paths[0].status, ChangeStatus::TypeChanged);
+        assert_eq!(changes.paths[0].removed, digests(&["hello", "world"]));
+        assert_eq!(changes.paths[0].added, digests(&["target.txt"]));
+
+        assert_eq!(changes.paths[1].path, "b.txt");
+        assert_eq!(changes.paths[1].status, ChangeStatus::Modified);
+        assert_eq!(changes.paths[1].added, digests(&["changed"]));
+        assert!(changes.paths[1].removed.is_empty());
+
+        assert_eq!(changes.paths[2].path, "c d.txt");
+        assert_eq!(changes.paths[2].status, ChangeStatus::Modified);
+        assert_eq!(changes.paths[2].added, digests(&["more"]));
+        assert!(changes.paths[2].removed.is_empty());
+    }
+
+    #[test]
+    fn parse_diff_handles_consecutive_typechanged_entries_and_truncation() {
+        let diff = concat!(
+            ":100644 100644 1111111111111111111111111111111111111111 2222222222222222222222222222222222222222 M\tafter.txt\n",
+            ":100644 120000 3333333333333333333333333333333333333333 4444444444444444444444444444444444444444 T\tbin_to_link\n",
+            ":120000 100644 5555555555555555555555555555555555555555 6666666666666666666666666666666666666666 T\tlink_to_file\n",
+            "\n",
+            "diff --git a/after.txt b/after.txt\n",
+            "@@ -1 +1,2 @@\n",
+            " one\n",
+            "+two\n",
+            "diff --git a/bin_to_link b/bin_to_link\n",
+            "deleted file mode 100644\n",
+            "Binary files a/bin_to_link and /dev/null differ\n",
+            "diff --git a/bin_to_link b/bin_to_link\n",
+            "new file mode 120000\n",
+            "@@ -0,0 +1 @@\n",
+            "+dst\n",
+            "diff --git a/link_to_file b/link_to_file\n",
+            "deleted file mode 120000\n",
+            "@@ -1 +0,0 @@\n",
+            "-target.txt\n",
+            "diff --git a/link_to_file b/link_to_file\n",
+            "new file mode 100644\n",
+            "@@ -0,0 +1 @@\n",
+            "+real file\n",
+        );
+
+        let changes = parse_diff(diff.as_bytes(), false, &Limits::default());
+        assert_eq!(changes.paths.len(), 3);
+        assert_eq!(changes.paths[0].added, digests(&["two"]));
+        assert_eq!(changes.paths[1].content, ContentKind::Binary);
+        assert_eq!(changes.paths[2].removed, digests(&["target.txt"]));
+        assert_eq!(changes.paths[2].added, digests(&["real file"]));
+
+        // Truncating during the second half of `bin_to_link` marks it and
+        // `link_to_file` truncated, while leaving `after.txt` complete.
+        let cut = diff.find("diff --git a/link_to_file").unwrap();
+        let partial = parse_diff(&diff.as_bytes()[..cut], true, &Limits::default());
+        assert!(!partial.paths[0].digests_truncated);
+        assert!(partial.paths[1].digests_truncated);
+        assert!(partial.paths[2].digests_truncated);
+    }
 }

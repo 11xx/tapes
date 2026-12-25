@@ -604,26 +604,30 @@ impl SessionEvidence {
     }
 
     /// The stretches of the timeline the session spent outside the
-    /// repository, oldest first.
+    /// repository, oldest first, disjoint and merged.
     fn elsewhere(&self) -> Vec<Piece> {
         let mut marks: Vec<&Location> = self.locations.iter().collect();
         marks.sort_by_key(|location| location.at);
         let mut outside: Vec<Piece> = Vec::new();
         for (index, location) in marks.iter().enumerate() {
+            // A location immediately superseded at the same timestamp (including
+            // two untimed marks) holds no interval of its own.
+            if marks
+                .get(index + 1)
+                .is_some_and(|next| next.at == location.at)
+            {
+                continue;
+            }
             if !location.outside {
                 continue;
             }
             let to = marks.get(index + 1).and_then(|next| next.at);
-            match outside.last_mut() {
-                Some(last) if last.to == location.at => last.to = to,
-                _ => outside.push(Piece {
-                    from: location.at,
-                    to,
-                }),
-            }
+            outside.push(Piece {
+                from: location.at,
+                to,
+            });
         }
-        outside.retain(|piece| piece.from.zip(piece.to).is_none_or(|(from, to)| from < to));
-        outside
+        normalize_pieces(outside)
     }
 }
 
@@ -1467,32 +1471,39 @@ fn cut_elsewhere(pieces: &mut Vec<Piece>, entries: Vec<Entry>, elsewhere: &[Piec
     if elsewhere.is_empty() {
         return entries;
     }
+    let elsewhere = normalize_pieces(elsewhere.to_vec());
+    if elsewhere.is_empty() {
+        return entries;
+    }
+    let old = std::mem::take(pieces);
     let mut cut = Vec::new();
+    let mut place = |piece: Piece| match pieces.iter().position(|held| *held == piece) {
+        Some(position) => position,
+        None => {
+            pieces.push(piece);
+            pieces.len() - 1
+        }
+    };
     for entry in entries {
         let estimated = matches!(
             &entry.owner,
             Owner::Item { evidence, .. } if evidence.basis == Basis::WorkingStretch
         );
         let Some(at) = entry.piece.filter(|_| estimated) else {
-            cut.push(entry);
+            let piece = entry.piece.map(|at| place(old[at]));
+            cut.push(Entry { piece, ..entry });
             continue;
         };
-        let own = pieces[at];
+        let own = old[at];
         let mut away: Vec<Piece> = elsewhere
             .iter()
             .filter_map(|piece| own.meet(piece))
             .collect();
         if away.is_empty() {
-            cut.push(entry);
+            let piece = Some(place(own));
+            cut.push(Entry { piece, ..entry });
             continue;
         }
-        let mut place = |piece: Piece| match pieces.iter().position(|held| *held == piece) {
-            Some(position) => position,
-            None => {
-                pieces.push(piece);
-                pieces.len() - 1
-            }
-        };
         for piece in away.clone() {
             cut.push(Entry {
                 piece: Some(place(piece)),
@@ -1541,39 +1552,42 @@ impl Partition {
     /// same session divided with every tier, gives an item to
     /// [`Reason::TiersNotAsked`]: only the tiers left out would place it.
     pub fn name_tiers_not_asked(&mut self, full: &Partition) {
-        let owned: Vec<Piece> = full
-            .entries
-            .iter()
-            .filter(|entry| matches!(entry.owner, Owner::Item { .. }))
-            .filter_map(|entry| entry.piece.map(|piece| full.pieces[piece]))
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
-        let mut pieces = self.pieces.clone();
+        let owned = normalize_pieces(
+            full.entries
+                .iter()
+                .filter(|entry| matches!(entry.owner, Owner::Item { .. }))
+                .filter_map(|entry| entry.piece.map(|piece| full.pieces[piece]))
+                .collect(),
+        );
+        let old = std::mem::take(&mut self.pieces);
+        let mut pieces = Vec::new();
         let mut entries = Vec::new();
+        let mut place = |piece: Piece| match pieces.iter().position(|held| *held == piece) {
+            Some(position) => position,
+            None => {
+                pieces.push(piece);
+                pieces.len() - 1
+            }
+        };
         for entry in std::mem::take(&mut self.entries) {
             let (Some(at), Owner::Unattributed(reason)) = (entry.piece, &entry.owner) else {
-                entries.push(entry);
+                let piece = entry.piece.map(|at| place(old[at]));
+                entries.push(Entry { piece, ..entry });
                 continue;
             };
             if *reason == Reason::Elsewhere {
-                entries.push(entry);
+                let piece = Some(place(old[at]));
+                entries.push(Entry { piece, ..entry });
                 continue;
             }
-            let own = self.pieces[at];
+            let own = old[at];
             let mut covered: Vec<Piece> =
                 owned.iter().filter_map(|piece| own.meet(piece)).collect();
             if covered.is_empty() {
-                entries.push(entry);
+                let piece = Some(place(own));
+                entries.push(Entry { piece, ..entry });
                 continue;
             }
-            let mut place = |piece: Piece| match pieces.iter().position(|held| *held == piece) {
-                Some(position) => position,
-                None => {
-                    pieces.push(piece);
-                    pieces.len() - 1
-                }
-            };
             for piece in covered.clone() {
                 entries.push(Entry {
                     piece: Some(place(piece)),
@@ -1695,7 +1709,30 @@ impl Partition {
     }
 }
 
-/// The parts of `piece` that none of `covered`, disjoint parts of it, holds.
+/// Sort, drop empty pieces, and coalesce overlapping or contiguous pieces.
+fn normalize_pieces(mut pieces: Vec<Piece>) -> Vec<Piece> {
+    pieces.retain(|piece| piece.from.zip(piece.to).is_none_or(|(from, to)| from < to));
+    pieces.sort();
+    let mut merged: Vec<Piece> = Vec::new();
+    for piece in pieces {
+        match merged.last_mut() {
+            Some(last) => match (last.to, piece.from) {
+                (None, _) => {}
+                (Some(end), None) => {
+                    last.to = piece.to.map(|to| end.max(to));
+                }
+                (Some(end), Some(start)) if start <= end => {
+                    last.to = piece.to.map(|to| end.max(to));
+                }
+                _ => merged.push(piece),
+            },
+            None => merged.push(piece),
+        }
+    }
+    merged
+}
+
+/// The parts of `piece` that none of `covered` holds.
 fn uncovered(piece: Piece, covered: &mut [Piece]) -> Vec<Piece> {
     covered.sort();
     let mut rest = Vec::new();
@@ -1710,7 +1747,7 @@ fn uncovered(piece: Piece, covered: &mut [Piece]) -> Vec<Piece> {
             }
         }
         match held.to {
-            Some(end) => cursor = Some(end),
+            Some(end) => cursor = Some(cursor.map_or(end, |current| current.max(end))),
             None => return rest,
         }
     }
@@ -2088,4 +2125,263 @@ pub struct Selection {
     pub selected: Vec<Share>,
     pub unselected: Vec<Share>,
     pub uncommitted: Vec<Share>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    fn ts(secs: i64) -> Instant {
+        chrono::Utc.timestamp_opt(secs, 0).single().unwrap()
+    }
+
+    fn loc(at: Option<i64>, outside: bool) -> Location {
+        Location {
+            at: at.map(ts),
+            cwd: PathBuf::from(if outside { "/outside" } else { "/repo" }),
+            branch: None,
+            outside,
+        }
+    }
+
+    #[test]
+    fn elsewhere_drops_superseded_untimed_marks_and_normalizes_intervals() {
+        let evidence = SessionEvidence {
+            locations: vec![
+                loc(None, true),
+                loc(None, false),
+                loc(Some(10), true),
+                loc(Some(20), false),
+            ],
+            ..SessionEvidence::default()
+        };
+        assert_eq!(
+            evidence.elsewhere(),
+            vec![Piece {
+                from: Some(ts(10)),
+                to: Some(ts(20)),
+            }]
+        );
+
+        let adjacent = SessionEvidence {
+            locations: vec![
+                loc(None, true),
+                loc(Some(10), true),
+                loc(Some(20), false),
+                loc(Some(30), true),
+            ],
+            ..SessionEvidence::default()
+        };
+        assert_eq!(
+            adjacent.elsewhere(),
+            vec![
+                Piece {
+                    from: None,
+                    to: Some(ts(20)),
+                },
+                Piece {
+                    from: Some(ts(30)),
+                    to: None,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn uncovered_never_regresses_cursor_on_nested_or_overlapping_intervals() {
+        let own = Piece {
+            from: Some(ts(0)),
+            to: Some(ts(30)),
+        };
+        let mut nested = vec![
+            Piece {
+                from: Some(ts(0)),
+                to: Some(ts(30)),
+            },
+            Piece {
+                from: Some(ts(10)),
+                to: Some(ts(20)),
+            },
+        ];
+        assert!(uncovered(own, &mut nested).is_empty());
+
+        let mut partial = vec![
+            Piece {
+                from: Some(ts(5)),
+                to: Some(ts(25)),
+            },
+            Piece {
+                from: Some(ts(10)),
+                to: Some(ts(15)),
+            },
+        ];
+        assert_eq!(
+            uncovered(own, &mut partial),
+            vec![
+                Piece {
+                    from: Some(ts(0)),
+                    to: Some(ts(5)),
+                },
+                Piece {
+                    from: Some(ts(25)),
+                    to: Some(ts(30)),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn cut_elsewhere_removes_superseded_parent_pieces_and_conserves_requests() {
+        let mut pieces = vec![Piece {
+            from: Some(ts(0)),
+            to: Some(ts(30)),
+        }];
+        let item_owner = Owner::Item {
+            work: Item::work(Work::commit("deadbeef")),
+            evidence: Evidence {
+                tier: Tier::Estimated,
+                basis: Basis::WorkingStretch,
+            },
+        };
+        let entries = vec![Entry {
+            piece: Some(0),
+            split: Vec::new(),
+            owner: item_owner.clone(),
+        }];
+        let elsewhere = vec![Piece {
+            from: Some(ts(10)),
+            to: Some(ts(20)),
+        }];
+        let cut = cut_elsewhere(&mut pieces, entries, &elsewhere);
+        let partition = Partition {
+            pieces,
+            entries: cut,
+            evidence: Vec::new(),
+            stretches: true,
+        };
+        assert!(!partition.pieces.contains(&Piece {
+            from: Some(ts(0)),
+            to: Some(ts(30)),
+        }));
+        let stamps = vec![Some(ts(5)), Some(ts(15)), Some(ts(25))];
+        let counts = partition.requests(&stamps);
+        assert_eq!(counts.iter().sum::<u64>(), 3);
+        let elsewhere_count: u64 = partition
+            .entries
+            .iter()
+            .zip(&counts)
+            .filter(|(entry, _)| entry.owner == Owner::Unattributed(Reason::Elsewhere))
+            .map(|(_, count)| *count)
+            .sum();
+        let kept_count: u64 = partition
+            .entries
+            .iter()
+            .zip(&counts)
+            .filter(|(entry, _)| entry.owner == item_owner)
+            .map(|(_, count)| *count)
+            .sum();
+        assert_eq!(elsewhere_count, 1);
+        assert_eq!(kept_count, 2);
+    }
+
+    #[test]
+    fn name_tiers_not_asked_removes_superseded_parent_pieces_and_conserves_requests() {
+        let mut restricted = Partition {
+            pieces: vec![Piece {
+                from: Some(ts(0)),
+                to: Some(ts(30)),
+            }],
+            entries: vec![Entry {
+                piece: Some(0),
+                split: Vec::new(),
+                owner: Owner::Unattributed(Reason::BetweenItems),
+            }],
+            evidence: Vec::new(),
+            stretches: true,
+        };
+        let full = Partition {
+            pieces: vec![Piece {
+                from: Some(ts(10)),
+                to: Some(ts(20)),
+            }],
+            entries: vec![Entry {
+                piece: Some(0),
+                split: Vec::new(),
+                owner: Owner::Item {
+                    work: Item::work(Work::commit("deadbeef")),
+                    evidence: Evidence {
+                        tier: Tier::Estimated,
+                        basis: Basis::WorkingStretch,
+                    },
+                },
+            }],
+            evidence: Vec::new(),
+            stretches: true,
+        };
+        restricted.name_tiers_not_asked(&full);
+        assert!(!restricted.pieces.contains(&Piece {
+            from: Some(ts(0)),
+            to: Some(ts(30)),
+        }));
+        let stamps = vec![Some(ts(5)), Some(ts(15)), Some(ts(25))];
+        let counts = restricted.requests(&stamps);
+        assert_eq!(counts.iter().sum::<u64>(), 3);
+        let not_asked: u64 = restricted
+            .entries
+            .iter()
+            .zip(&counts)
+            .filter(|(entry, _)| entry.owner == Owner::Unattributed(Reason::TiersNotAsked))
+            .map(|(_, count)| *count)
+            .sum();
+        let no_evidence: u64 = restricted
+            .entries
+            .iter()
+            .zip(&counts)
+            .filter(|(entry, _)| entry.owner == Owner::Unattributed(Reason::BetweenItems))
+            .map(|(_, count)| *count)
+            .sum();
+        assert_eq!(not_asked, 1);
+        assert_eq!(no_evidence, 2);
+    }
+
+    #[test]
+    fn cut_elsewhere_handles_unnormalized_overlapping_elsewhere_inputs() {
+        let mut pieces = vec![Piece {
+            from: Some(ts(0)),
+            to: Some(ts(30)),
+        }];
+        let item_owner = Owner::Item {
+            work: Item::work(Work::commit("deadbeef")),
+            evidence: Evidence {
+                tier: Tier::Estimated,
+                basis: Basis::WorkingStretch,
+            },
+        };
+        let entries = vec![Entry {
+            piece: Some(0),
+            split: Vec::new(),
+            owner: item_owner.clone(),
+        }];
+        let overlapping = vec![
+            Piece {
+                from: None,
+                to: None,
+            },
+            Piece {
+                from: Some(ts(10)),
+                to: Some(ts(20)),
+            },
+        ];
+        let cut = cut_elsewhere(&mut pieces, entries, &overlapping);
+        assert_eq!(
+            pieces,
+            vec![Piece {
+                from: Some(ts(0)),
+                to: Some(ts(30)),
+            }]
+        );
+        assert_eq!(cut.len(), 1);
+        assert_eq!(cut[0].owner, Owner::Unattributed(Reason::Elsewhere));
+    }
 }

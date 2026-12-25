@@ -28,7 +28,7 @@ pub(crate) struct Command {
     pub(crate) redirects: Vec<String>,
 }
 
-pub(crate) const SHELL_TOOLS: [&str; 8] = [
+pub(crate) const SHELL_TOOLS: [&str; 9] = [
     "bash",
     "shell",
     "exec",
@@ -37,6 +37,7 @@ pub(crate) const SHELL_TOOLS: [&str; 8] = [
     "commandexecution",
     "container.exec",
     "local_shell",
+    "run_command",
 ];
 
 const SHELLS: [&str; 5] = ["bash", "sh", "zsh", "dash", "ksh"];
@@ -88,20 +89,23 @@ pub(crate) fn commands(arguments: &str) -> Vec<Command> {
 
 /// The shell scripts a shell tool call's recorded arguments hold.
 fn scripts(arguments: &str) -> Vec<String> {
+    if let Ok(value) = serde_json::from_str::<Value>(arguments) {
+        let extracted = value_scripts(&value);
+        if !extracted.is_empty() || !arguments.contains("tools.exec_command") {
+            return extracted;
+        }
+    }
     if arguments.contains("tools.exec_command") {
         return javascript_commands(arguments);
     }
-    match serde_json::from_str::<Value>(arguments) {
-        Ok(value) => value_scripts(&value),
-        Err(_) => Vec::new(),
-    }
+    Vec::new()
 }
 
 fn value_scripts(value: &Value) -> Vec<String> {
     match value {
         Value::String(script) => vec![script.clone()],
         Value::Array(argv) => argv_script(argv).into_iter().collect(),
-        Value::Object(object) => ["command", "cmd", "argv"]
+        Value::Object(object) => ["command", "cmd", "argv", "CommandLine", "command_line"]
             .into_iter()
             .find_map(|key| object.get(key))
             .map(value_scripts)
@@ -276,6 +280,15 @@ impl Scanner<'_> {
         self.at += width;
         self.flush_word();
         if self.words.is_empty() {
+            if !self.redirects.is_empty() && self.out.len() < MAX_COMMANDS {
+                self.out.push(Command {
+                    after: self.sep,
+                    words: Vec::new(),
+                    redirects: std::mem::take(&mut self.redirects),
+                });
+                self.sep = next;
+                return;
+            }
             if self.sep == Sep::Start || next != Sep::Seq {
                 self.sep = next;
             }
@@ -297,15 +310,27 @@ impl Scanner<'_> {
                     && name.chars().all(|c| c == '_' || c.is_ascii_alphanumeric())
                     && !name.starts_with(|c: char| c.is_ascii_digit())
             });
-            if assignment || PREFIXES.contains(&first.as_str()) || first == "env" {
+            if assignment || PREFIXES.contains(&first.as_str()) {
                 words.remove(0);
-            } else if first == "timeout" && words.len() > 2 {
-                words.drain(..2);
+            } else if first == "env" {
+                words.remove(0);
+                strip_env_options(&mut words);
+            } else if first == "timeout" {
+                words.remove(0);
+                strip_timeout_options(&mut words);
             } else {
                 break;
             }
         }
+        let redirects = std::mem::take(&mut self.redirects);
         if words.is_empty() {
+            if !redirects.is_empty() && self.out.len() < MAX_COMMANDS {
+                self.out.push(Command {
+                    after: self.sep,
+                    words,
+                    redirects,
+                });
+            }
             return;
         }
         let refs = words.iter().map(String::as_str).collect::<Vec<_>>();
@@ -316,17 +341,31 @@ impl Scanner<'_> {
         if let Some(script) = operand {
             if self.depth < MAX_SHELL_DEPTH {
                 let script = script.to_owned();
-                let mut inner = Vec::new();
-                scan_shell(&script, self.depth + 1, self.sep, &mut inner);
-                self.out.extend(inner);
+                let before = self.out.len();
+                scan_shell(&script, self.depth + 1, self.sep, self.out);
+                if !redirects.is_empty() {
+                    if self.out.len() > before {
+                        if let Some(last) = self.out.last_mut() {
+                            last.redirects.extend(redirects);
+                        }
+                    } else if self.out.len() < MAX_COMMANDS {
+                        self.out.push(Command {
+                            after: self.sep,
+                            words: Vec::new(),
+                            redirects,
+                        });
+                    }
+                }
                 return;
             }
         }
-        self.out.push(Command {
-            after: self.sep,
-            words,
-            redirects: std::mem::take(&mut self.redirects),
-        });
+        if self.out.len() < MAX_COMMANDS {
+            self.out.push(Command {
+                after: self.sep,
+                words,
+                redirects,
+            });
+        }
     }
 
     fn single_quoted(&mut self) {
@@ -451,6 +490,12 @@ impl Scanner<'_> {
                 }
                 '\\' => {
                     self.at += 1;
+                    if let Some(escaped) = self.peek(0) {
+                        self.at += 1;
+                        if escaped != '\n' {
+                            word.push(escaped);
+                        }
+                    }
                 }
                 c if c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')' | '<' | '>') => {
                     break
@@ -490,6 +535,52 @@ impl Scanner<'_> {
     }
 }
 
+/// Strip flags (and flag arguments) that follow `env` before its assignments
+/// or command.
+fn strip_env_options(words: &mut Vec<String>) {
+    while let Some(first) = words.first().map(String::as_str) {
+        match first {
+            "--" => {
+                words.remove(0);
+                break;
+            }
+            "-u" | "--unset" | "-C" | "--chdir" | "-S" | "--split-string" | "--block-signal"
+            | "--default-signal" | "--ignore-signal" => {
+                let drop = 2.min(words.len());
+                words.drain(..drop);
+            }
+            arg if arg.starts_with('-') && arg != "-" => {
+                words.remove(0);
+            }
+            _ => break,
+        }
+    }
+}
+
+/// Strip flags and the duration argument that follow `timeout` before its
+/// command.
+fn strip_timeout_options(words: &mut Vec<String>) {
+    while let Some(first) = words.first().map(String::as_str) {
+        match first {
+            "--" => {
+                words.remove(0);
+                break;
+            }
+            "-k" | "--kill-after" | "-s" | "--signal" => {
+                let drop = 2.min(words.len());
+                words.drain(..drop);
+            }
+            arg if arg.starts_with('-') => {
+                words.remove(0);
+            }
+            _ => break,
+        }
+    }
+    if !words.is_empty() {
+        words.remove(0);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -511,6 +602,65 @@ mod tests {
         assert_eq!(
             redirects("make 2>&1 | tail -3; echo done 1>&2; sort < in > out.txt"),
             [vec![], vec![], vec![], vec!["out.txt".to_owned()]]
+        );
+    }
+
+    #[test]
+    fn antigravity_run_command_and_opencode_bash_are_recognized() {
+        assert!(is_shell_tool(Some("run_command")));
+        assert!(is_shell_tool(Some("bash")));
+        let args = serde_json::json!({
+            "CommandLine": "git add -A && git commit -m 'feat: test'",
+            "Cwd": "/work/repo"
+        })
+        .to_string();
+        let parsed = commands(&args);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(
+            git_subcommand(&parsed[1].words).map(|(sub, _)| sub),
+            Some("commit")
+        );
+    }
+
+    #[test]
+    fn json_command_mentioning_tools_exec_command_is_not_misrouted() {
+        let args = serde_json::json!({
+            "argv": ["git", "grep", "tools.exec_command", "src/shell_commands.rs"]
+        })
+        .to_string();
+        let parsed = commands(&args);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(
+            git_subcommand(&parsed[0].words).map(|(sub, _)| sub),
+            Some("grep")
+        );
+    }
+
+    #[test]
+    fn env_and_timeout_options_and_redirects_are_preserved() {
+        let args = serde_json::json!({
+            "command": "env -u GIT_DIR -C /repo FOO=1 git commit -m x; timeout -s KILL 30 git log -1"
+        })
+        .to_string();
+        let parsed = commands(&args);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(
+            git_subcommand(&parsed[0].words).map(|(sub, _)| sub),
+            Some("commit")
+        );
+        assert_eq!(
+            git_subcommand(&parsed[1].words).map(|(sub, _)| sub),
+            Some("log")
+        );
+
+        assert_eq!(
+            redirects("> bare.rs; A=1 > assigned.rs; sh -c 'echo hi' > sub.rs; cat > my\\ file.rs"),
+            [
+                vec!["bare.rs".to_owned()],
+                vec!["assigned.rs".to_owned()],
+                vec!["sub.rs".to_owned()],
+                vec!["my file.rs".to_owned()],
+            ]
         );
     }
 }

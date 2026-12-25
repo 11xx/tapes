@@ -188,7 +188,9 @@ impl GitOperation {
     /// with a kind of `committed` or `amended`.
     pub(crate) fn of_claude(structured: &Value) -> Option<Self> {
         let commit = &structured["gitOperation"]["commit"];
-        let sha = commit["sha"].as_str().filter(|sha| is_sha(sha))?;
+        let sha = commit["sha"]
+            .as_str()
+            .filter(|sha| is_structured_sha(sha))?;
         matches!(commit["kind"].as_str(), Some("committed" | "amended")).then(|| Self {
             sha: sha.to_owned(),
             branch: commit["branch"].as_str().and_then(bounded_name),
@@ -288,7 +290,7 @@ fn printed_line(line: &str) -> Option<Printed> {
     }
     if let Some(rest) = line.strip_prefix("commit ") {
         let sha = rest.split([' ', '\t']).next()?;
-        return (sha.len() >= 40 && is_sha(sha)).then(|| Printed {
+        return (sha.len() >= 40 && is_structured_sha(sha)).then(|| Printed {
             shown: Shown::Header,
             sha: sha.to_owned(),
             subject: None,
@@ -311,7 +313,7 @@ fn summary_line(line: &str) -> Option<Printed> {
     let close = line.find(']')?;
     // `[<branch> <sha>]`, `[<branch> (root-commit) <sha>]`, `[detached HEAD <sha>]`.
     let (head, sha) = line[1..close].rsplit_once(' ')?;
-    if head.is_empty() || !is_sha(sha) {
+    if head.is_empty() || !is_structured_sha(sha) {
         return None;
     }
     let branch = head
@@ -337,14 +339,25 @@ fn bounded_subject(text: &str) -> Option<String> {
     (!text.is_empty()).then(|| text.chars().take(MAX_SUBJECT_CHARS).collect())
 }
 
-/// A lowercase hex object name. An abbreviation must hold a digit: an
-/// all-letter run is as likely a word (`defaced`) as a sha.
-fn is_sha(word: &str) -> bool {
+/// A lowercase hex object name in a position already known to carry a commit
+/// id (a structured git operation, a commit summary line, or a git revision
+/// argument). An abbreviation must hold a digit so plain words (`defaced`)
+/// are not read as shas.
+fn is_structured_sha(word: &str) -> bool {
     (MIN_SHA_LEN..=MAX_SHA_LEN).contains(&word.len())
         && word
             .bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
         && (word.len() >= 40 || word.bytes().any(|byte| byte.is_ascii_digit()))
+}
+
+/// A lowercase hex object name in unstructured command output. An abbreviation
+/// must hold both a digit and a hex letter (`a`..=`f`), so neither plain words
+/// (`defaced`) nor decimal numbers such as dates, timestamps, PIDs or byte
+/// counts (`20260415`, `1700000000`) are read as shas.
+fn is_sha(word: &str) -> bool {
+    is_structured_sha(word)
+        && (word.len() >= 40 || word.bytes().any(|byte| (b'a'..=b'f').contains(&byte)))
 }
 
 /// The text of a tool result: a string, or the text parts of an array joined
@@ -434,11 +447,12 @@ impl Decoded {
             Value::String(text) => self.text(text, depth),
             Value::Array(items) => items.iter().for_each(|item| self.walk(item, depth)),
             Value::Object(object) => {
-                let exit = match &object.get("exit_code") {
-                    Some(Value::Number(code)) => code.as_i64(),
-                    Some(Value::String(code)) => code.trim().parse().ok(),
-                    _ => None,
-                };
+                let exit = object_exit_code(object).or_else(|| {
+                    object
+                        .get("metadata")
+                        .and_then(Value::as_object)
+                        .and_then(object_exit_code)
+                });
                 match exit {
                     Some(0) => self.succeeded = true,
                     Some(_) => self.failed = true,
@@ -458,6 +472,52 @@ impl Decoded {
 /// The scan of a result's text, when the value holds text.
 pub(crate) fn scan_result(value: &Value, outcome: Outcome) -> Option<ResultScan> {
     result_text(value).map(|text| ResultScan::of(&text, outcome))
+}
+
+/// The commit scan of an Antigravity tool result, reading any exit code
+/// header before falling back to the step's status (`DONE` / `ERROR`).
+#[allow(dead_code)]
+pub(crate) fn antigravity_scan(status: Option<&str>, text: &str) -> ResultScan {
+    let stated = text.lines().take(8).find_map(|line| {
+        line.strip_prefix("Command exited with code ")
+            .or_else(|| line.strip_prefix("Process exited with code "))
+            .or_else(|| line.strip_prefix("Exit code: "))
+            .and_then(|code| code.trim().trim_end_matches('.').parse::<i64>().ok())
+            .map(|code| Outcome::from_exit(Some(code)))
+    });
+    let outcome = stated.unwrap_or(match status {
+        Some("DONE") => Outcome::Succeeded,
+        Some("ERROR" | "INVALID" | "CANCELED" | "CANCELLED") => Outcome::Failed,
+        _ => Outcome::Unknown,
+    });
+    ResultScan::of(text, outcome)
+}
+
+/// The commit scan of an OpenCode tool result from its state object
+/// (`status`, `metadata.exit`) and returned value.
+#[allow(dead_code)]
+pub(crate) fn opencode_scan(
+    status: Option<&str>,
+    state: &Value,
+    returned: &Value,
+) -> Option<ResultScan> {
+    let exit = state["metadata"]["exit"].as_i64();
+    let outcome = match (status, exit) {
+        (Some("error"), _) => Outcome::Failed,
+        (_, Some(0)) => Outcome::Succeeded,
+        (_, Some(_)) => Outcome::Failed,
+        (Some("completed"), None) => Outcome::Succeeded,
+        _ => Outcome::Unknown,
+    };
+    scan_result(returned, outcome)
+}
+
+fn object_exit_code(object: &serde_json::Map<String, Value>) -> Option<i64> {
+    match object.get("exit_code") {
+        Some(Value::Number(code)) => code.as_i64(),
+        Some(Value::String(code)) => code.trim().parse().ok(),
+        _ => None,
+    }
 }
 
 // ------------------------------------------------------------------ calls
@@ -830,13 +890,23 @@ fn prints_head(sub: &str, args: &[&str]) -> bool {
     if args.contains(&"--") {
         return false;
     }
-    let revs = args
-        .iter()
-        .filter(|arg| !arg.starts_with('-') && arg.parse::<u64>().is_err())
-        .collect::<Vec<_>>();
+    let mut revs: Vec<&str> = Vec::new();
+    let mut iter = args.iter().copied();
+    while let Some(arg) = iter.next() {
+        if matches!(
+            arg,
+            "-n" | "--max-count" | "--format" | "--pretty" | "--date" | "--encoding"
+        ) {
+            iter.next();
+            continue;
+        }
+        if !arg.starts_with('-') && arg.parse::<u64>().is_err() {
+            revs.push(arg);
+        }
+    }
     // A range that ends at `HEAD` lists the commits since its start, `HEAD` first.
-    let ends_at_head = |rev: &&&str| {
-        **rev == "HEAD"
+    let ends_at_head = |rev: &&str| {
+        *rev == "HEAD"
             || rev
                 .strip_suffix("..HEAD")
                 .or_else(|| rev.strip_suffix(".."))
@@ -845,14 +915,14 @@ fn prints_head(sub: &str, args: &[&str]) -> bool {
     match sub {
         "log" | "show" | "rev-list" => {
             revs.iter()
-                .all(|rev| **rev == "HEAD" || (sub != "show" && ends_at_head(rev)))
+                .all(|rev| *rev == "HEAD" || (sub != "show" && ends_at_head(rev)))
                 && !args.iter().any(|arg| {
                     FILTERS.iter().any(|filter| arg.starts_with(filter))
                         || arg.starts_with("-S")
                         || arg.starts_with("-G")
                 })
         }
-        "rev-parse" => revs.as_slice() == [&"HEAD"],
+        "rev-parse" => revs.as_slice() == ["HEAD"],
         _ => false,
     }
 }
@@ -904,9 +974,35 @@ fn commit_count(args: &[&str]) -> Option<usize> {
     })
 }
 
-/// The line count of a `head` invocation's arguments.
+/// The line count of a `head` invocation's arguments: `-N`, `-n N`, `-nN`,
+/// `--lines=N`, `--lines N`. A negative count (all but the last N lines) gives
+/// no fixed upper bound.
 fn line_count(args: &[&str]) -> Option<usize> {
-    commit_count(args).filter(|_| !args.is_empty())
+    let mut iter = args.iter().copied();
+    while let Some(arg) = iter.next() {
+        if let Some(count) = arg.strip_prefix("--lines=") {
+            return (!count.starts_with('-'))
+                .then(|| count.parse().ok())
+                .flatten();
+        }
+        if matches!(arg, "-n" | "--lines") {
+            let count = iter.next()?;
+            return (!count.starts_with('-'))
+                .then(|| count.parse().ok())
+                .flatten();
+        }
+        if let Some(count) = arg.strip_prefix("-n") {
+            return (!count.starts_with('-'))
+                .then(|| count.parse().ok())
+                .flatten();
+        }
+        if let Some(count) = arg.strip_prefix('-') {
+            if let Ok(lines) = count.parse::<usize>() {
+                return Some(lines);
+            }
+        }
+    }
+    None
 }
 
 /// Whether the printing command prints `<sha> <subject>` per commit.
@@ -937,7 +1033,7 @@ fn named_shas(args: &[&str]) -> Vec<String> {
         for end in arg.split("...").flat_map(|part| part.split("..")) {
             let end = end.trim_start_matches('^');
             let end = end.split(['~', '^']).next().unwrap_or(end);
-            if is_sha(end) && !shas.iter().any(|sha| related(sha, end)) {
+            if is_structured_sha(end) && !shas.iter().any(|sha| related(sha, end)) {
                 shas.push(end.to_owned());
             }
         }
@@ -1109,5 +1205,104 @@ mod tests {
         assert!(!is_sha("defaced"));
         assert!(is_sha("def4ced"));
         assert!(is_sha(&"a".repeat(40)));
+    }
+
+    #[test]
+    fn pure_decimal_numbers_are_not_shas_in_unstructured_output() {
+        assert!(!is_sha("20260415"));
+        assert!(!is_sha("1700000000"));
+        assert!(!is_sha("1234567"));
+        assert!(is_sha("5d6e7f8"));
+
+        let facts = facts("git commit -q -m x && git log -1 --oneline");
+        let scan = ResultScan::of(
+            "20260415 build log\n1700000000 finished\n5d6e7f8 fix: real commit\n",
+            Outcome::Succeeded,
+        );
+        let call = CommitCall {
+            ordinal: 1,
+            call_id: None,
+        };
+        let observed = facts.observe(&scan, &call, None).unwrap();
+        assert_eq!(observed.observations.len(), 1);
+        assert_eq!(observed.observations[0].sha, "5d6e7f8");
+        assert_eq!(observed.observations[0].found, CommitFound::ChainedOutput);
+    }
+
+    #[test]
+    fn spaced_git_log_options_and_negative_head_counts_are_handled() {
+        let spaced = facts("git commit -q -m x && git log -1 --format \"%H %s\" --date short");
+        assert_eq!(spaced.blocks.len(), 1);
+        assert!(spaced.blocks[0].from_head);
+        assert_eq!(spaced.blocks[0].limit, Some(1));
+
+        assert_eq!(line_count(&["-n", "-2"]), None);
+        assert_eq!(line_count(&["-n", "3"]), Some(3));
+        assert_eq!(line_count(&["--lines=4"]), Some(4));
+        assert_eq!(line_count(&["--lines=-2"]), None);
+    }
+
+    #[test]
+    fn decoded_result_reads_metadata_exit_code() {
+        let value = serde_json::json!(
+            r#"{"output":"[main 1a2b3c4] feat: ok\n","metadata":{"exit_code":0}}"#
+        );
+        let (text, outcome) = decoded_result(&value).unwrap();
+        assert_eq!(outcome, Outcome::Succeeded);
+        assert!(text.contains("1a2b3c4"));
+
+        let failed = serde_json::json!(r#"{"output":"error","metadata":{"exit_code":1}}"#);
+        assert_eq!(decoded_result(&failed).unwrap().1, Outcome::Failed);
+    }
+
+    #[test]
+    fn antigravity_and_opencode_commit_scans_observe_created_commits() {
+        let agy_args = serde_json::json!({
+            "CommandLine": "git commit -m 'feat: agy'"
+        })
+        .to_string();
+        let agy_facts = CommandFacts::of_call(Some("run_command"), &agy_args).unwrap();
+        let agy_scan = antigravity_scan(
+            Some("DONE"),
+            "Command exited with code 0.\n[main 1a2b3c4] feat: agy\n",
+        );
+        let call = CommitCall {
+            ordinal: 1,
+            call_id: None,
+        };
+        let agy_obs = agy_facts.observe(&agy_scan, &call, None).unwrap();
+        assert_eq!(agy_obs.observations[0].sha, "1a2b3c4");
+        assert!(agy_obs.observations[0].created);
+
+        let agy_failed = antigravity_scan(
+            Some("DONE"),
+            "Command exited with code 1.\nfatal: commit hook failed\n",
+        );
+        assert_eq!(agy_failed.outcome, Outcome::Failed);
+        assert!(agy_facts.observe(&agy_failed, &call, None).is_none());
+
+        let oc_args = serde_json::json!({
+            "command": "git commit -m 'feat: oc'"
+        })
+        .to_string();
+        let oc_facts = CommandFacts::of_call(Some("bash"), &oc_args).unwrap();
+        let oc_scan = opencode_scan(
+            Some("completed"),
+            &serde_json::json!({"status": "completed", "metadata": {"exit": 0}}),
+            &serde_json::json!("[main 9f8e7d6] feat: oc\n"),
+        )
+        .unwrap();
+        let oc_obs = oc_facts.observe(&oc_scan, &call, None).unwrap();
+        assert_eq!(oc_obs.observations[0].sha, "9f8e7d6");
+        assert!(oc_obs.observations[0].created);
+
+        let oc_failed = opencode_scan(
+            Some("completed"),
+            &serde_json::json!({"status": "completed", "metadata": {"exit": 2}}),
+            &serde_json::json!("commit hook failed\n"),
+        )
+        .unwrap();
+        assert_eq!(oc_failed.outcome, Outcome::Failed);
+        assert!(oc_facts.observe(&oc_failed, &call, None).is_none());
     }
 }

@@ -1282,7 +1282,7 @@ struct Contribution<'a> {
 struct TallyAcc {
     requests: u64,
     sessions: BTreeSet<SessionKey>,
-    models: BTreeMap<(String, String), (Counts, [bool; 5])>,
+    models: BTreeMap<(String, String, [bool; 5]), Counts>,
     unexplained: BTreeMap<(String, String), Counts>,
     conventions: BTreeMap<String, TokenConvention>,
     estimate: Option<EstimateSum>,
@@ -1313,6 +1313,18 @@ fn masked(counts: &Counts, mask: [bool; 5]) -> Tokens {
     }
 }
 
+fn mask_counts(counts: &Counts, mask: [bool; 5]) -> Counts {
+    Counts {
+        input: if mask[0] { counts.input } else { 0 },
+        output: if mask[1] { counts.output } else { 0 },
+        reasoning: if mask[2] { counts.reasoning } else { 0 },
+        cache_read: if mask[3] { counts.cache_read } else { 0 },
+        cache_write: if mask[4] { counts.cache_write } else { 0 },
+        ephemeral_5m: if mask[4] { counts.ephemeral_5m } else { 0 },
+        ephemeral_1h: if mask[4] { counts.ephemeral_1h } else { 0 },
+    }
+}
+
 impl TallyAcc {
     fn add(&mut self, contribution: &Contribution<'_>, prices: Option<&PriceTable>) {
         let Contribution {
@@ -1337,18 +1349,18 @@ impl TallyAcc {
             to: session.last_activity_at,
         };
         for (model, counts) in &amount.models {
-            let entry = self
-                .models
-                .entry((harness.clone(), model.clone()))
-                .or_insert((Counts::default(), [true; 5]));
-            entry.0.add(counts);
-            for (held, own) in entry.1.iter_mut().zip(mask) {
-                *held &= own;
-            }
+            let filtered = mask_counts(counts, mask);
+            self.models
+                .entry((harness.clone(), model.clone(), mask))
+                .or_default()
+                .add(&filtered);
             if let (Some(table), Some(convention)) = (prices, convention) {
-                let writes = counts.cache_writes();
-                let disjoint =
-                    DisjointTokens::from_native(&masked(counts, mask), *convention, Some(&writes));
+                let writes = filtered.cache_writes();
+                let disjoint = DisjointTokens::from_native(
+                    &masked(&filtered, mask),
+                    *convention,
+                    Some(&writes),
+                );
                 let sum = PricedShare {
                     disjoint: &disjoint,
                     model,
@@ -1392,15 +1404,8 @@ impl TallyAcc {
     fn merge(&mut self, other: &TallyAcc) {
         self.requests += other.requests;
         self.sessions.extend(other.sessions.iter().cloned());
-        for (key, (counts, mask)) in &other.models {
-            let entry = self
-                .models
-                .entry(key.clone())
-                .or_insert((Counts::default(), [true; 5]));
-            entry.0.add(counts);
-            for (held, own) in entry.1.iter_mut().zip(mask) {
-                *held &= *own;
-            }
+        for (key, counts) in &other.models {
+            self.models.entry(key.clone()).or_default().add(counts);
         }
         for (key, counts) in &other.unexplained {
             self.unexplained.entry(key.clone()).or_default().add(counts);
@@ -1427,8 +1432,8 @@ impl TallyAcc {
             sessions: self.sessions.len(),
             ..DisjointSum::default()
         };
-        let mut models = Vec::new();
-        for ((harness, model), (counts, mask)) in &self.models {
+        let mut by_model: BTreeMap<(String, String), (Counts, [bool; 5])> = BTreeMap::new();
+        for ((harness, model, mask), counts) in &self.models {
             let tokens = masked(counts, *mask);
             let writes = counts.cache_writes();
             if let Some(convention) = self.conventions.get(harness) {
@@ -1437,11 +1442,23 @@ impl TallyAcc {
                     &DisjointTokens::from_native(&tokens, *convention, Some(&writes)),
                 );
             }
+            let entry = by_model
+                .entry((harness.clone(), model.clone()))
+                .or_insert((Counts::default(), [false; 5]));
+            entry.0.add(counts);
+            for (held, own) in entry.1.iter_mut().zip(*mask) {
+                *held |= own;
+            }
+        }
+        let mut models = Vec::new();
+        for ((harness, model), (counts, mask)) in by_model {
+            let tokens = masked(&counts, mask);
+            let writes = counts.cache_writes();
             models.push(ModelTokens {
-                harness: harness.clone(),
-                model: model.clone(),
+                harness,
+                model,
                 tokens,
-                cache_write: (counts.cache_write > 0).then_some(writes),
+                cache_write: (mask[4] && counts.cache_write > 0).then_some(writes),
             });
         }
         let unexplained = self
@@ -1735,4 +1752,149 @@ struct SessionAccs {
     unattributed: TallyAcc,
     unselected: TallyAcc,
     labelled: TallyAcc,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::change_attribution::Partition;
+
+    fn session(id: &str, measured: Tokens) -> SessionAttribution {
+        SessionAttribution {
+            session: SessionKey {
+                harness: "claude".to_owned(),
+                id: id.to_owned(),
+            },
+            placement: Placement::Recording,
+            parent: None,
+            agent: "claude:claude-fixture".to_owned(),
+            rules: BTreeSet::new(),
+            started_at: None,
+            last_activity_at: None,
+            billing: None,
+            measured: Some(measured),
+            placed_by_every_tier: None,
+            partition: Partition::default(),
+            amounts: None,
+            notes: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn tally_keeps_mixed_measurement_tokens_cache_write_disjoint_and_estimate_consistent() {
+        let table = PriceTable::parse(
+            r#"
+schema = "tapes-price-table/1"
+currency = "USD"
+
+[[models]]
+id = "claude-fixture"
+effective = 2026-01-01
+source = "fixture"
+per_million = { uncached_input = 3.0, cache_read = 0.3, cache_write_5m = 3.75, cache_write_1h = 6.0, output = 15.0 }
+"#,
+        )
+        .unwrap();
+        let convention = TokenConvention::of("claude");
+
+        let with_cache_write = session(
+            "s1",
+            Tokens {
+                input: Some(1_000_000),
+                output: Some(100_000),
+                reasoning: None,
+                cache_read: Some(0),
+                cache_write: Some(1_000_000),
+            },
+        );
+        let without_cache_write = session(
+            "s2",
+            Tokens {
+                input: Some(1_000_000),
+                output: Some(100_000),
+                reasoning: None,
+                cache_read: Some(0),
+                cache_write: None,
+            },
+        );
+
+        let mut a1 = Amount {
+            requests: 1,
+            ..Amount::default()
+        };
+        a1.models.insert(
+            "claude-fixture".to_owned(),
+            Counts {
+                input: 1_000_000,
+                output: 100_000,
+                reasoning: 0,
+                cache_read: 0,
+                cache_write: 1_000_000,
+                ephemeral_5m: 1_000_000,
+                ephemeral_1h: 0,
+            },
+        );
+        let mut a2 = Amount {
+            requests: 1,
+            ..Amount::default()
+        };
+        a2.models.insert(
+            "claude-fixture".to_owned(),
+            Counts {
+                input: 1_000_000,
+                output: 100_000,
+                reasoning: 0,
+                cache_read: 0,
+                cache_write: 0,
+                ephemeral_5m: 0,
+                ephemeral_1h: 0,
+            },
+        );
+
+        let mut tally_acc = TallyAcc::default();
+        tally_acc.add(
+            &Contribution {
+                session: &with_cache_write,
+                convention,
+                amount: &a1,
+            },
+            Some(&table),
+        );
+        tally_acc.add(
+            &Contribution {
+                session: &without_cache_write,
+                convention,
+                amount: &a2,
+            },
+            Some(&table),
+        );
+
+        let finished = tally_acc.finish();
+        assert_eq!(finished.models.len(), 1);
+        let model = &finished.models[0];
+        assert_eq!(model.tokens.input, Some(2_000_000));
+        assert_eq!(model.tokens.output, Some(200_000));
+        assert_eq!(model.tokens.reasoning, None);
+        assert_eq!(model.tokens.cache_write, Some(1_000_000));
+        assert_eq!(
+            model.cache_write,
+            Some(CacheWrites {
+                ephemeral_5m: Some(1_000_000),
+                ephemeral_1h: None,
+                ttl_unrecorded: None,
+            })
+        );
+        let disjoint = finished.disjoint.as_ref().unwrap();
+        assert_eq!(disjoint.cache_write, model.cache_write);
+        assert_eq!(disjoint.total, None);
+        assert!(!disjoint
+            .measurement_completeness
+            .is_complete(&["cache_write"]));
+        let estimate = finished.list_price_estimate.as_ref().unwrap();
+        let expected = 2.0 * 3.0 + 0.2 * 15.0 + 1.0 * 3.75;
+        assert!((estimate.amount.unwrap() - expected).abs() < 1e-9);
+        assert!(!estimate
+            .measurement_completeness
+            .is_complete(&["cache_write"]));
+    }
 }

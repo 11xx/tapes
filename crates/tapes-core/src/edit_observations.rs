@@ -290,9 +290,17 @@ impl Lines {
     fn unified(text: &str) -> Self {
         let mut lines = Self::default();
         let mut in_hunk = false;
-        for line in text.lines() {
+        let mut iter = text.lines().peekable();
+        while let Some(line) = iter.next() {
             if line.starts_with("@@") {
                 in_hunk = true;
+            } else if line.starts_with("diff --git ") {
+                in_hunk = false;
+            } else if line.starts_with("--- ")
+                && iter.peek().is_some_and(|next| next.starts_with("+++ "))
+            {
+                in_hunk = false;
+                iter.next();
             } else if in_hunk {
                 lines.diff_line(line);
             }
@@ -353,6 +361,16 @@ fn apply_patch(text: &str) -> Vec<FileDraft> {
         } else if let Some(path) = line.strip_prefix("*** Delete File: ") {
             finish(&mut drafts, current.take());
             current = Some((path.trim().to_owned(), EditOp::Delete, Lines::default()));
+        } else if let Some(dest) = line.strip_prefix("*** Move to: ") {
+            if let Some((path, _, _)) = current.as_mut() {
+                let dest = dest.trim();
+                if !dest.is_empty() {
+                    *path = dest.to_owned();
+                }
+            }
+        } else if line.starts_with("*** End Patch") {
+            finish(&mut drafts, current.take());
+            break;
         } else if line.starts_with("*** ") || line.starts_with("@@") {
             continue;
         } else if let Some((_, _, lines)) = current.as_mut() {
@@ -476,10 +494,10 @@ impl EditScan {
         if let Some(patch) = message["details"]["patch"].as_str() {
             let path = patch
                 .lines()
-                .find_map(|line| line.strip_prefix("+++ "))
+                .find_map(unified_plus_path)
                 .unwrap_or_default();
             scan.drafts.extend(FileDraft::new(
-                path.trim(),
+                path,
                 EditOp::Edit,
                 EditShape::UnifiedDiff,
                 Lines::unified(patch),
@@ -488,30 +506,110 @@ impl EditScan {
         scan
     }
 
-    /// A Codex tool result's text: a patch application states its ending.
-    pub(crate) fn codex_text(text: &str) -> Self {
-        let head = text.lines().take(6).collect::<Vec<_>>();
-        let outcome = if head
-            .iter()
-            .any(|line| line.starts_with("apply_patch verification failed"))
+    /// An Antigravity tool result: reads any exit code header before falling
+    /// back to the step's status (`DONE` / `ERROR`).
+    #[allow(dead_code)]
+    pub(crate) fn antigravity(status: Option<&str>, text: &str) -> Self {
+        let stated = text.lines().take(6).find_map(|line| {
+            line.strip_prefix("Command exited with code ")
+                .or_else(|| line.strip_prefix("Exit code: "))
+                .or_else(|| line.strip_prefix("Process exited with code "))
+                .and_then(|code| code.trim().trim_end_matches('.').parse::<i64>().ok())
+                .map(|code| Outcome::from_exit(Some(code)))
+        });
+        let outcome = stated.unwrap_or(match status {
+            Some("DONE") => Outcome::Succeeded,
+            Some("ERROR" | "INVALID" | "CANCELED" | "CANCELLED") => Outcome::Failed,
+            _ => Outcome::Unknown,
+        });
+        Self::outcome_only(outcome)
+    }
+
+    /// An OpenCode tool result from its state object (`status`, optional
+    /// `metadata.exit`, and optional `metadata.diff` / `metadata.filediff`).
+    #[allow(dead_code)]
+    pub(crate) fn opencode(status: Option<&str>, state: &Value) -> Self {
+        let exit = state["metadata"]["exit"].as_i64();
+        let outcome = match (status, exit) {
+            (Some("error"), _) => Outcome::Failed,
+            (_, Some(0)) => Outcome::Succeeded,
+            (_, Some(_)) => Outcome::Failed,
+            (Some("completed"), None) => Outcome::Succeeded,
+            _ => Outcome::Unknown,
+        };
+        let mut scan = Self::outcome_only(outcome);
+        if outcome == Outcome::Failed {
+            return scan;
+        }
+        if let Some(diff) = state["metadata"]["diff"]
+            .as_str()
+            .filter(|diff| !diff.is_empty())
         {
+            let plus_paths: Vec<&str> = diff.lines().filter_map(unified_plus_path).collect();
+            let path = state["metadata"]["filediff"]["file"]
+                .as_str()
+                .filter(|path| !path.is_empty())
+                .or_else(|| (plus_paths.len() == 1).then_some(plus_paths[0]));
+            if let Some(path) = path {
+                scan.drafts.extend(FileDraft::new(
+                    path,
+                    EditOp::Edit,
+                    EditShape::UnifiedDiff,
+                    Lines::unified(diff),
+                ));
+            }
+        }
+        scan
+    }
+
+    /// A Codex tool result's text: a patch application states its ending,
+    /// either directly or wrapped in a JSON object with `output` and
+    /// `metadata.exit_code` / `exit_code`.
+    pub(crate) fn codex_text(text: &str) -> Self {
+        let trimmed = text.trim_start();
+        if trimmed.starts_with('{') {
+            if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
+                let output = value["output"].as_str().unwrap_or_default();
+                let text_outcome = Self::codex_plain_outcome(output);
+                if text_outcome == Outcome::Failed {
+                    return Self::outcome_only(Outcome::Failed);
+                }
+                let exit = json_exit_code(&value)
+                    .or_else(|| value.get("metadata").and_then(json_exit_code));
+                if let Some(code) = exit {
+                    return Self::outcome_only(Outcome::from_exit(Some(code)));
+                }
+                if text_outcome != Outcome::Unknown {
+                    return Self::outcome_only(text_outcome);
+                }
+            }
+        }
+        Self::outcome_only(Self::codex_plain_outcome(text))
+    }
+
+    fn codex_plain_outcome(text: &str) -> Outcome {
+        let head = text.lines().take(6).collect::<Vec<_>>();
+        if head.iter().any(|line| {
+            line.starts_with("apply_patch verification failed") || *line == "Script failed"
+        }) {
             Outcome::Failed
         } else if let Some(code) = head
             .iter()
-            .find_map(|line| line.strip_prefix("Exit code: "))
+            .find_map(|line| {
+                line.strip_prefix("Exit code: ")
+                    .or_else(|| line.strip_prefix("Process exited with code "))
+            })
             .and_then(|code| code.trim().parse::<i64>().ok())
         {
             Outcome::from_exit(Some(code))
-        } else if let Some(code) = head
+        } else if head
             .iter()
-            .find_map(|line| line.strip_prefix("Process exited with code "))
-            .and_then(|code| code.trim().parse::<i64>().ok())
+            .any(|line| line.starts_with("Success. Updated the following files:"))
         {
-            Outcome::from_exit(Some(code))
+            Outcome::Succeeded
         } else {
             Outcome::Unknown
-        };
-        Self::outcome_only(outcome)
+        }
     }
 
     /// A Codex `FileChange` item: the runtime's own record of each file it
@@ -524,27 +622,50 @@ impl EditScan {
         });
         scan.runtime = true;
         for (path, change) in item["changes"].as_object().into_iter().flatten() {
-            let (op, shape, lines) = match change["type"].as_str() {
+            let (dest, op, shape, lines) = match change["type"].as_str() {
                 Some("update") => (
+                    change["move_path"]
+                        .as_str()
+                        .filter(|dest| !dest.is_empty())
+                        .unwrap_or(path),
                     EditOp::Edit,
                     EditShape::UnifiedDiff,
                     Lines::unified(change["unified_diff"].as_str().unwrap_or_default()),
                 ),
                 Some("add") => (
+                    path.as_str(),
                     EditOp::Write,
                     EditShape::Content,
                     Lines::content(change["content"].as_str().unwrap_or_default()),
                 ),
                 Some("delete") => (
+                    path.as_str(),
                     EditOp::Delete,
                     EditShape::Content,
                     Lines::deleted(change["content"].as_str().unwrap_or_default()),
                 ),
                 _ => continue,
             };
-            scan.drafts.extend(FileDraft::new(path, op, shape, lines));
+            scan.drafts.extend(FileDraft::new(dest, op, shape, lines));
         }
         scan
+    }
+}
+
+fn unified_plus_path(line: &str) -> Option<&str> {
+    let rest = line.strip_prefix("+++ ")?;
+    let path = rest.split('\t').next().unwrap_or(rest).trim();
+    if path.is_empty() || path == "/dev/null" {
+        return None;
+    }
+    Some(path.strip_prefix("b/").unwrap_or(path))
+}
+
+fn json_exit_code(value: &Value) -> Option<i64> {
+    match value.get("exit_code") {
+        Some(Value::Number(code)) => code.as_i64(),
+        Some(Value::String(code)) => code.trim().parse().ok(),
+        _ => None,
     }
 }
 
@@ -586,9 +707,19 @@ impl EditFacts {
     pub(crate) fn of_call(name: Option<&str>, arguments: &str) -> Option<Self> {
         let tool = name?;
         let drafts = match tool {
-            "Edit" | "MultiEdit" | "Write" | "NotebookEdit" | "edit" | "write" | "apply_patch" => {
-                call_drafts(tool, arguments)
-            }
+            "Edit"
+            | "MultiEdit"
+            | "Write"
+            | "NotebookEdit"
+            | "edit"
+            | "write"
+            | "apply_patch"
+            | "patch"
+            | "edit_file"
+            | "write_file"
+            | "write_to_file"
+            | "replace_file_content"
+            | "multi_replace_file_content" => call_drafts(tool, arguments),
             _ if shell_commands::is_shell_tool(Some(tool)) => {
                 return Some(Self {
                     tool: tool.to_owned(),
@@ -611,17 +742,24 @@ impl EditFacts {
 fn call_drafts(tool: &str, arguments: &str) -> Vec<FileDraft> {
     let Ok(input) = serde_json::from_str::<Value>(arguments) else {
         // A patch tool's argument is the patch text itself.
-        return if tool == "apply_patch" {
+        return if matches!(tool, "apply_patch" | "patch") {
             apply_patch(arguments)
         } else {
             Vec::new()
         };
     };
     let text = |key: &str| input[key].as_str().unwrap_or_default();
-    let path = ["file_path", "path", "notebook_path"]
-        .into_iter()
-        .find_map(|key| input[key].as_str())
-        .unwrap_or_default();
+    let path = [
+        "file_path",
+        "filePath",
+        "path",
+        "notebook_path",
+        "Path",
+        "TargetFile",
+    ]
+    .into_iter()
+    .find_map(|key| input[key].as_str())
+    .unwrap_or_default();
     let one = |op, shape, lines| FileDraft::new(path, op, shape, lines).into_iter().collect();
     match tool {
         "Edit" => one(
@@ -649,17 +787,77 @@ fn call_drafts(tool: &str, arguments: &str) -> Vec<FileDraft> {
             EditShape::Content,
             Lines::content(text("new_source")),
         ),
-        "edit" => one(
+        "edit" => {
+            let lines = if let Some(edits) = input["edits"].as_array() {
+                sum(edits.iter().map(|edit| {
+                    let old = edit["oldText"]
+                        .as_str()
+                        .or_else(|| edit["oldString"].as_str())
+                        .or_else(|| edit["old_string"].as_str())
+                        .unwrap_or_default();
+                    let new = edit["newText"]
+                        .as_str()
+                        .or_else(|| edit["newString"].as_str())
+                        .or_else(|| edit["new_string"].as_str())
+                        .unwrap_or_default();
+                    Lines::old_new(old, new)
+                }))
+            } else if let (Some(old), Some(new)) =
+                (input["oldText"].as_str(), input["newText"].as_str())
+            {
+                Lines::old_new(old, new)
+            } else if let (Some(old), Some(new)) =
+                (input["oldString"].as_str(), input["newString"].as_str())
+            {
+                Lines::old_new(old, new)
+            } else {
+                Lines::old_new(text("old_string"), text("new_string"))
+            };
+            one(EditOp::Edit, EditShape::OldNew, lines)
+        }
+        "edit_file" => {
+            let lines = if let Some(edits) = input["Edits"].as_array() {
+                sum(edits.iter().map(|edit| {
+                    Lines::old_new(
+                        edit["Target"].as_str().unwrap_or_default(),
+                        edit["Replacement"].as_str().unwrap_or_default(),
+                    )
+                }))
+            } else {
+                Lines::old_new(text("Target"), text("Replacement"))
+            };
+            one(EditOp::Edit, EditShape::OldNew, lines)
+        }
+        "write_file" => one(
+            EditOp::Write,
+            EditShape::Content,
+            Lines::content(text("Content")),
+        ),
+        "write_to_file" => one(
+            EditOp::Write,
+            EditShape::Content,
+            Lines::content(text("CodeContent")),
+        ),
+        "replace_file_content" => one(
             EditOp::Edit,
             EditShape::OldNew,
-            sum(input["edits"].as_array().into_iter().flatten().map(|edit| {
-                Lines::old_new(
-                    edit["oldText"].as_str().unwrap_or_default(),
-                    edit["newText"].as_str().unwrap_or_default(),
-                )
-            })),
+            Lines::old_new(text("TargetContent"), text("ReplacementContent")),
         ),
-        "apply_patch" => ["input", "patch"]
+        "multi_replace_file_content" => one(
+            EditOp::Edit,
+            EditShape::OldNew,
+            sum(input["ReplacementChunks"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|chunk| {
+                    Lines::old_new(
+                        chunk["TargetContent"].as_str().unwrap_or_default(),
+                        chunk["ReplacementContent"].as_str().unwrap_or_default(),
+                    )
+                })),
+        ),
+        "apply_patch" | "patch" => ["input", "patch", "patchText"]
             .into_iter()
             .find_map(|key| input[key].as_str())
             .map(apply_patch)
@@ -907,5 +1105,152 @@ mod tests {
         assert!(facts("git apply fix.patch").writes_files);
         assert!(facts("make | tee build/out.rs").writes_files);
         assert!(!facts("make 2>&1 | tee /tmp/build.log").writes_files);
+    }
+
+    #[test]
+    fn codex_text_recognizes_json_and_plain_apply_patch_outcomes() {
+        let json_ok = r#"{"output":"Success. Updated the following files:\nM src/lib.rs\n","metadata":{"exit_code":0,"duration_seconds":0.0}}"#;
+        assert_eq!(EditScan::codex_text(json_ok).outcome, Outcome::Succeeded);
+
+        let plain_ok = "Success. Updated the following files:\nM src/lib.rs\n";
+        assert_eq!(EditScan::codex_text(plain_ok).outcome, Outcome::Succeeded);
+
+        let json_fail = r#"{"output":"apply_patch verification failed: context mismatch","metadata":{"exit_code":1}}"#;
+        assert_eq!(EditScan::codex_text(json_fail).outcome, Outcome::Failed);
+
+        let json_output_only =
+            r#"{"output":"Success. Updated the following files:\nA src/new.rs\n"}"#;
+        assert_eq!(
+            EditScan::codex_text(json_output_only).outcome,
+            Outcome::Succeeded
+        );
+
+        let patch = "*** Begin Patch\n*** Update File: src/lib.rs\n@@\n-old\n+new\n*** End Patch\n";
+        let facts = EditFacts::of_call(Some("apply_patch"), patch).unwrap();
+        let call = EditCall {
+            ordinal: 1,
+            call_id: Some("call_1".to_owned()),
+        };
+        let observed = EditFacts::observe(
+            Some(&facts),
+            Some("apply_patch"),
+            &EditScan::codex_text(json_ok),
+            false,
+            &call,
+            None,
+        )
+        .unwrap();
+        assert_eq!(observed.observations.len(), 1);
+        assert_eq!(observed.observations[0].path, "src/lib.rs");
+        assert_eq!(observed.observations[0].added, digests(&["new"]));
+    }
+
+    #[test]
+    fn apply_patch_handles_move_to_and_stops_at_end_patch() {
+        let patch = concat!(
+            "*** Begin Patch\n",
+            "*** Update File: src/old.rs\n",
+            "*** Move to: src/renamed.rs\n",
+            "@@\n",
+            "-old line\n",
+            "+new line\n",
+            "*** End Patch\n",
+            "+trailing prose after patch\n",
+        );
+        let drafts = apply_patch(patch);
+        assert_eq!(drafts.len(), 1);
+        assert_eq!(drafts[0].path, "src/renamed.rs");
+        assert_eq!(drafts[0].lines.added, digests(&["new line"]));
+        assert_eq!(drafts[0].lines.removed, digests(&["old line"]));
+    }
+
+    #[test]
+    fn unified_diff_skips_subsequent_file_headers() {
+        let diff = concat!(
+            "--- a/first.rs\n",
+            "+++ b/first.rs\n",
+            "@@ -1 +1 @@\n",
+            "-alpha\n",
+            "+beta\n",
+            "diff --git a/second.rs b/second.rs\n",
+            "--- a/second.rs\n",
+            "+++ b/second.rs\n",
+            "@@ -1 +1 @@\n",
+            "-gamma\n",
+            "+delta\n",
+        );
+        let lines = Lines::unified(diff);
+        assert_eq!(lines.removed, digests(&["alpha", "gamma"]));
+        assert_eq!(lines.added, digests(&["beta", "delta"]));
+    }
+
+    #[test]
+    fn antigravity_and_opencode_edit_tools_and_scans_are_observed() {
+        let call = EditCall {
+            ordinal: 2,
+            call_id: None,
+        };
+
+        let agy_edit = json!({
+            "Path": "/work/repo/src/a.rs",
+            "Target": "let old = 1;",
+            "Replacement": "let new = 2;"
+        })
+        .to_string();
+        let agy_facts = EditFacts::of_call(Some("edit_file"), &agy_edit).unwrap();
+        let agy_obs = EditFacts::observe(
+            Some(&agy_facts),
+            Some("edit_file"),
+            &EditScan::antigravity(Some("DONE"), "Edited /work/repo/src/a.rs"),
+            false,
+            &call,
+            None,
+        )
+        .unwrap();
+        assert_eq!(agy_obs.observations[0].path, "/work/repo/src/a.rs");
+        assert_eq!(agy_obs.observations[0].added, digests(&["let new = 2;"]));
+
+        let agy_write = json!({
+            "Path": "/work/repo/src/b.rs",
+            "Content": "pub fn fresh() {}\n"
+        })
+        .to_string();
+        let agy_write_facts = EditFacts::of_call(Some("write_file"), &agy_write).unwrap();
+        assert_eq!(agy_write_facts.drafts[0].op, EditOp::Write);
+        assert_eq!(
+            agy_write_facts.drafts[0].lines.added,
+            digests(&["pub fn fresh() {}"])
+        );
+
+        let oc_edit = json!({
+            "filePath": "/work/repo/src/c.rs",
+            "oldString": "fn old_fn() {}",
+            "newString": "fn new_fn() {}"
+        })
+        .to_string();
+        let oc_facts = EditFacts::of_call(Some("edit"), &oc_edit).unwrap();
+        let oc_scan = EditScan::opencode(Some("completed"), &json!({ "status": "completed" }));
+        let oc_obs =
+            EditFacts::observe(Some(&oc_facts), Some("edit"), &oc_scan, false, &call, None)
+                .unwrap();
+        assert_eq!(oc_obs.observations[0].path, "/work/repo/src/c.rs");
+        assert_eq!(oc_obs.observations[0].added, digests(&["fn new_fn() {}"]));
+
+        assert_eq!(
+            EditScan::antigravity(Some("DONE"), "Command exited with code 1.\nfailed").outcome,
+            Outcome::Failed
+        );
+        assert_eq!(
+            EditScan::antigravity(Some("DONE"), "Command exited with code 0.\nok").outcome,
+            Outcome::Succeeded
+        );
+        assert_eq!(
+            EditScan::opencode(
+                Some("completed"),
+                &json!({ "status": "completed", "metadata": { "exit": 2 } })
+            )
+            .outcome,
+            Outcome::Failed
+        );
     }
 }

@@ -6,11 +6,39 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
+use sha2::{Digest, Sha256};
 
 use super::{CommitFacts, Params, Via};
 use crate::git_reader::{Commit, CommitSet, DefaultBranchSource, GitReader, Resolution, Worktree};
 use crate::scope::Scope;
 use crate::span::Instant;
+
+/// Cache scope for observed-sha resolution: the commit universe and the
+/// digest-matching thresholds that determine resolution results.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct ResolveScope {
+    universe: [u8; 32],
+    edit_lines: usize,
+    edit_overlap_bits: u64,
+}
+
+impl ResolveScope {
+    fn of(universe: &Universe, params: &Params) -> Self {
+        let overlap = if params.edit_overlap == 0.0 {
+            0.0
+        } else {
+            params.edit_overlap
+        };
+        Self {
+            universe: universe.fingerprint,
+            edit_lines: params.edit_lines,
+            edit_overlap_bits: overlap.to_bits(),
+        }
+    }
+}
+
+type ResolvedEntry = Option<(String, Via)>;
+type ResolveCache = HashMap<ResolveScope, HashMap<String, ResolvedEntry>>;
 
 /// One repository, read through `git`, read-only.
 pub struct Repository {
@@ -24,7 +52,7 @@ pub struct Repository {
     pub remotes: BTreeSet<String>,
     /// The local name of the branch work is measured against.
     pub default_branch: Option<String>,
-    resolved: RefCell<HashMap<String, Option<(String, Via)>>>,
+    resolved: RefCell<ResolveCache>,
     lifetimes: RefCell<BTreeMap<String, (Instant, Instant)>>,
 }
 
@@ -33,6 +61,25 @@ pub struct Repository {
 pub(crate) struct Universe {
     pub set: CommitSet,
     pub facts: Vec<CommitFacts>,
+    fingerprint: [u8; 32],
+}
+
+impl Universe {
+    fn new(set: CommitSet, facts: Vec<CommitFacts>) -> Self {
+        let mut hasher = Sha256::new();
+        for commit in &set.commits {
+            hasher.update((commit.sha.len() as u64).to_le_bytes());
+            hasher.update(commit.sha.as_bytes());
+        }
+        let digest = hasher.finalize();
+        let mut fingerprint = [0_u8; 32];
+        fingerprint.copy_from_slice(&digest);
+        Self {
+            set,
+            facts,
+            fingerprint,
+        }
+    }
 }
 
 impl Repository {
@@ -100,6 +147,7 @@ impl Repository {
     /// This replaces any lifetimes set before.
     pub fn set_lifetimes(&self, lifetimes: BTreeMap<String, (Instant, Instant)>) {
         *self.lifetimes.borrow_mut() = lifetimes;
+        self.resolved.borrow_mut().clear();
     }
 
     /// The commits whose windows meet `[from, to]`.
@@ -133,7 +181,7 @@ impl Repository {
             .iter()
             .map(|commit| facts_of(commit, lifetimes.get(&commit.sha).copied()))
             .collect();
-        Ok(Universe { set, facts })
+        Ok(Universe::new(set, facts))
     }
 
     /// The commits the repository's history names on each of `branches`:
@@ -193,7 +241,8 @@ impl Repository {
         params: &Params,
     ) -> Result<Option<(String, Via)>> {
         self.resolve_all(universe, &[observed], params)?;
-        Ok(self.resolved.borrow()[observed].clone())
+        let scope = ResolveScope::of(universe, params);
+        Ok(self.resolved.borrow()[&scope][observed].clone())
     }
 
     /// Resolve each of `observed` as [`Repository::resolve`] does, with one
@@ -204,11 +253,19 @@ impl Repository {
         observed: &[&str],
         params: &Params,
     ) -> Result<()> {
-        let mut fresh: Vec<&str> = observed
-            .iter()
-            .copied()
-            .filter(|observed| !self.resolved.borrow().contains_key(*observed))
-            .collect();
+        let scope = ResolveScope::of(universe, params);
+        let mut fresh: Vec<&str> = {
+            let resolved = self.resolved.borrow();
+            let cached = resolved.get(&scope);
+            observed
+                .iter()
+                .copied()
+                .filter(|observed| cached.is_none_or(|map| !map.contains_key(*observed)))
+                .collect()
+        };
+        if fresh.is_empty() {
+            return Ok(());
+        }
         fresh.sort_unstable();
         fresh.dedup();
         let resolutions = self.reader.resolve_all(&universe.set, &fresh)?;
@@ -233,8 +290,9 @@ impl Repository {
             settled.push((observed, resolved));
         }
         let mut resolved = self.resolved.borrow_mut();
+        let cache = resolved.entry(scope).or_default();
         for (observed, resolution) in settled {
-            resolved.insert(observed.to_owned(), resolution);
+            cache.insert(observed.to_owned(), resolution);
         }
         Ok(())
     }
@@ -316,4 +374,117 @@ pub fn normalize_remote(url: &str) -> Option<String> {
     let path = path.trim_end_matches('/');
     let path = path.strip_suffix(".git").unwrap_or(path);
     (!host.is_empty() && !path.is_empty()).then(|| format!("{host}/{path}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+    use std::fs;
+    use std::process::Command;
+    use tempfile::TempDir;
+
+    fn git(dir: &Path, config: &Path, args: &[&str]) -> String {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=Fixture Author"])
+            .args(["-c", "user.email=author@example.invalid"])
+            .args(["-c", "commit.gpgsign=false"])
+            .args(["-c", "core.hooksPath=/dev/null"])
+            .env("GIT_CONFIG_GLOBAL", config)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    }
+
+    fn commit_at(dir: &Path, config: &Path, file: &str, body: &str, secs: i64) -> String {
+        fs::write(dir.join(file), body).unwrap();
+        git(dir, config, &["add", "-A"]);
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=Fixture Author"])
+            .args(["-c", "user.email=author@example.invalid"])
+            .args(["-c", "commit.gpgsign=false"])
+            .args(["-c", "core.hooksPath=/dev/null"])
+            .env("GIT_CONFIG_GLOBAL", config)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_DATE", format!("{secs} +0000"))
+            .env("GIT_COMMITTER_DATE", format!("{secs} +0000"))
+            .args(["commit", "-q", "-m", file])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        git(dir, config, &["rev-parse", "HEAD"])
+    }
+
+    #[test]
+    fn resolved_cache_is_scoped_by_universe_and_params() {
+        let root = TempDir::with_prefix("tapes-repo-cache-").unwrap();
+        let config = root.path().join("gitconfig");
+        fs::write(&config, "").unwrap();
+        let dir = root.path().join("work");
+        fs::create_dir(&dir).unwrap();
+        git(&dir, &config, &["init", "-q", "-b", "main"]);
+
+        let t1 = 1_700_000_000_i64;
+        let t2 = t1 + 24 * 3600;
+        let first = commit_at(
+            &dir,
+            &config,
+            "a.rs",
+            "fn alpha_one() {}\nfn alpha_two() {}\n",
+            t1,
+        );
+        let second = commit_at(
+            &dir,
+            &config,
+            "b.rs",
+            "fn beta_one() {}\nfn beta_two() {}\n",
+            t2,
+        );
+
+        let reader = GitReader::at(&dir)
+            .unwrap()
+            .unwrap()
+            .with_env("GIT_CONFIG_GLOBAL", &config)
+            .with_env("GIT_CONFIG_NOSYSTEM", "1");
+        let repository = Repository::with_reader(reader, &dir).unwrap();
+        let params = Params::default();
+
+        let ts = |secs| chrono::Utc.timestamp_opt(secs, 0).single().unwrap();
+        let first_universe = repository
+            .universe(ts(t1 - 60), ts(t1 + 60), &params)
+            .unwrap();
+        let second_universe = repository
+            .universe(ts(t2 - 60), ts(t2 + 60), &params)
+            .unwrap();
+
+        assert_eq!(
+            repository
+                .resolve(&first_universe, &second, &params)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            repository
+                .resolve(&second_universe, &second, &params)
+                .unwrap(),
+            Some((second.clone(), Via::Exact))
+        );
+        assert_eq!(
+            repository
+                .resolve(&first_universe, &first, &params)
+                .unwrap(),
+            Some((first, Via::Exact))
+        );
+    }
 }

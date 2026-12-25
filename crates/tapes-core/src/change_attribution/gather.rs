@@ -331,7 +331,8 @@ pub(super) fn assign_parents(members: &mut [Member]) {
     }
 }
 
-/// Add the subagent recordings of the members at `positions`.
+/// Add the subagent recordings of the members at `positions`, deduplicating
+/// against members already present and across parents in the same call.
 pub(super) fn add_children(
     backends: &[Box<dyn Backend>],
     gathered: &mut Gathered,
@@ -345,37 +346,57 @@ pub(super) fn add_children(
         backends[member.backend].window_children(&member.session)
     });
     crate::parallel::release_freed();
-    let found: Vec<(Session, usize)> = parents
+    let existing: BTreeMap<SessionKey, usize> = gathered
+        .members
         .iter()
-        .zip(&windows)
-        .flat_map(|(member, (found, _))| found.iter().map(|child| (child.clone(), member.backend)))
+        .enumerate()
+        .map(|(index, member)| (member.key(), index))
         .collect();
-    let mut reads = crate::parallel::map_costliest_first(
-        &found,
-        |(child, _)| recording_bytes(child),
-        |(child, backend)| read_session(backends[*backend].as_ref(), child),
-    )
-    .into_iter();
-    crate::parallel::release_freed();
-    let mut children: Vec<Member> = Vec::new();
+    let mut seen: BTreeSet<SessionKey> = existing.keys().cloned().collect();
+    let mut promote: Vec<(usize, SessionKey)> = Vec::new();
+    let mut to_read: Vec<(Session, usize, SessionKey)> = Vec::new();
     let mut unreadable: Vec<(SessionKey, String)> = Vec::new();
-    let mut read_count = 0;
     for (member, (found, failures)) in parents.iter().zip(windows) {
+        let parent_key = member.key();
         for failure in failures {
-            unreadable.push((member.key(), failure));
+            unreadable.push((parent_key.clone(), failure));
         }
         for child in found {
-            read_count += 1;
-            match reads.next().expect("every child was read") {
-                Ok(read) => children.push(Member {
-                    session: child,
-                    backend: member.backend,
-                    rules: BTreeSet::from([MemberRule::Child]),
-                    parent: Some(member.key()),
-                    read,
-                }),
-                Err(error) => unreadable.push((key_of(&child), format!("{error:#}"))),
+            let child_key = key_of(&child);
+            if let Some(&index) = existing.get(&child_key) {
+                promote.push((index, parent_key.clone()));
+                continue;
             }
+            if seen.insert(child_key) {
+                to_read.push((child, member.backend, parent_key.clone()));
+            }
+        }
+    }
+    let reads = crate::parallel::map_costliest_first(
+        &to_read,
+        |(child, _, _)| recording_bytes(child),
+        |(child, backend, _)| read_session(backends[*backend].as_ref(), child),
+    );
+    crate::parallel::release_freed();
+    let read_count = to_read.len();
+    let mut children: Vec<Member> = Vec::new();
+    for ((child, backend, parent_key), result) in to_read.into_iter().zip(reads) {
+        match result {
+            Ok(read) => children.push(Member {
+                session: child,
+                backend,
+                rules: BTreeSet::from([MemberRule::Child]),
+                parent: Some(parent_key),
+                read,
+            }),
+            Err(error) => unreadable.push((key_of(&child), format!("{error:#}"))),
+        }
+    }
+    for (index, parent_key) in promote {
+        let member = &mut gathered.members[index];
+        member.rules.insert(MemberRule::Child);
+        if member.parent.is_none() && member.key() != parent_key {
+            member.parent = Some(parent_key);
         }
     }
     gathered.membership.read += read_count;
@@ -1121,13 +1142,23 @@ fn evidence(
 }
 
 /// The absolute paths a tool call's argument text names as a directory to
-/// work in or a file to write: the values of `workdir`, `cwd`, `file_path`,
-/// `notebook_path` and `path` members, wherever they appear in JSON or in a
-/// script that embeds JSON, and for a shell tool the operands of `cd` and
-/// `git -C` in its commands.
+/// work in or a file to write: the values of `workdir`, `cwd`, `Cwd`,
+/// `file_path`, `filePath`, `notebook_path`, `path`, `Path` and `TargetFile`
+/// members, wherever they appear in JSON or in a script that embeds JSON, and
+/// for a shell tool the operands of `cd` and `git -C` in its commands.
 fn named_directories(text: &str, shell: bool) -> Vec<PathBuf> {
     let mut found: Vec<PathBuf> = Vec::new();
-    for key in ["workdir", "cwd", "file_path", "notebook_path", "path"] {
+    for key in [
+        "workdir",
+        "cwd",
+        "Cwd",
+        "file_path",
+        "filePath",
+        "notebook_path",
+        "path",
+        "Path",
+        "TargetFile",
+    ] {
         let quoted = format!("\"{key}\"");
         let mut rest = text;
         while let Some(at) = rest.find(&quoted) {
@@ -1169,8 +1200,11 @@ fn named_directories(text: &str, shell: bool) -> Vec<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use super::named_directories;
-    use std::path::PathBuf;
+    use super::{add_children, named_directories, read_session, Gathered, Member, MemberRule};
+    use crate::backend::claude::ClaudeBackend;
+    use crate::backend::Backend;
+    use std::collections::BTreeSet;
+    use std::path::{Path, PathBuf};
 
     #[test]
     fn named_directories_reads_members_and_shell_operands() {
@@ -1188,6 +1222,48 @@ mod tests {
             named_directories(edit, false),
             vec![PathBuf::from("/w/four/src/lib.rs")]
         );
+        let agy_and_oc = r#"{"Path":"/w/five/a.rs","TargetFile":"/w/six/b.rs","filePath":"/w/seven/c.rs","Cwd":"/w/eight"}"#;
+        assert_eq!(
+            named_directories(agy_and_oc, false),
+            vec![
+                PathBuf::from("/w/eight"),
+                PathBuf::from("/w/five/a.rs"),
+                PathBuf::from("/w/seven/c.rs"),
+                PathBuf::from("/w/six/b.rs"),
+            ]
+        );
         assert!(named_directories(r#"{"path":"relative/file"}"#, false).is_empty());
+    }
+
+    #[test]
+    fn add_children_deduplicates_existing_members_and_duplicate_parent_positions() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/claude-family");
+        let backend: Box<dyn Backend> = Box::new(ClaudeBackend::new(root));
+        let lead = backend
+            .locate("40000000-0000-4000-8000-000000000001")
+            .unwrap()
+            .unwrap();
+        let (children, failures) = backend.window_children(&lead);
+        assert!(failures.is_empty());
+        assert_eq!(children.len(), 1);
+        let child = children.into_iter().next().unwrap();
+
+        let lead_read = read_session(backend.as_ref(), &lead).unwrap();
+        let child_read = read_session(backend.as_ref(), &child).unwrap();
+        let backends = vec![backend];
+        let mut gathered = Gathered {
+            members: vec![
+                Member::new(lead_read, 0, BTreeSet::from([MemberRule::Evidence])),
+                Member::new(child_read, 0, BTreeSet::from([MemberRule::Evidence])),
+            ],
+            membership: Default::default(),
+        };
+        let lead_key = gathered.members[0].key();
+        add_children(&backends, &mut gathered, &[0, 0]);
+        assert_eq!(gathered.members.len(), 2);
+        assert_eq!(gathered.membership.read, 0);
+        assert!(gathered.members[1].rules.contains(&MemberRule::Evidence));
+        assert!(gathered.members[1].rules.contains(&MemberRule::Child));
+        assert_eq!(gathered.members[1].parent, Some(lead_key));
     }
 }
