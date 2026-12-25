@@ -4,6 +4,7 @@
 //! interpretation and any delivery decision belong to its caller.
 
 mod antigravity;
+mod command;
 mod error;
 mod file;
 mod opencode;

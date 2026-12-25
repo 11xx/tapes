@@ -184,7 +184,7 @@ fn inspect(
     }
     let command_path = std::path::absolute(database)
         .map_err(|error| DiscoveryError::io(&coordinate, "resolve database location", &error))?;
-    let bytes = crate::opencode::run_command_with_xdg(
+    let bytes = crate::command::run_command_with_xdg(
         OsStr::new("sqlite3"),
         &[
             "-readonly".into(),
