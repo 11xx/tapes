@@ -305,17 +305,23 @@ fn project_mapping_message(
         .get("recipient")
         .and_then(JsonNode::as_str)
         .map(str::to_owned);
-    let is_tool_call = author_role == Some("assistant")
-        && recipient
-            .as_deref()
-            .is_some_and(|r| !r.is_empty() && r != "all");
-    let is_tool_result = author_role == Some("tool");
-
     let content_node = message.get("content");
     let content_type = content_node
         .and_then(|c| c.get("content_type"))
         .and_then(JsonNode::as_str)
         .or_else(|| message.get("content_type").and_then(JsonNode::as_str));
+
+    let is_tool_call = author_role == Some("assistant")
+        && recipient
+            .as_deref()
+            .is_some_and(|r| !r.is_empty() && r != "all")
+        && !matches!(
+            content_type,
+            Some(
+                "thoughts" | "reasoning_recap" | "user_editable_context" | "model_editable_context"
+            )
+        );
+    let is_tool_result = author_role == Some("tool");
 
     let role = match content_type {
         Some("thoughts" | "reasoning_recap") => "reasoning",
@@ -330,7 +336,7 @@ fn project_mapping_message(
         .and_then(JsonNode::as_bool)
         == Some(true);
 
-    let message_kind = if is_tool_call || role == "tool" {
+    let message_kind = if role == "tool" {
         "tool"
     } else if role == "reasoning" {
         "reasoning"
@@ -653,42 +659,38 @@ fn extract_json_content_parts(
             }
         }
         Some("tether_browsing_display") => {
-            if let Some(result) = content.get("result") {
-                if has_non_empty_text(result) {
-                    emit_text_node_parts(
-                        result,
-                        message,
-                        format!("{msg_ptr}/content/result"),
-                        "tool-output",
-                        "tether_browsing_display",
-                        service,
-                        conversation_seq,
-                        conversation_native_id,
-                        node_id,
-                        object_id,
-                        ctx,
-                        parts,
-                        assets,
-                    );
-                }
-            } else if let Some(summary) = content.get("summary") {
-                if has_non_empty_text(summary) {
-                    emit_text_node_parts(
-                        summary,
-                        message,
-                        format!("{msg_ptr}/content/summary"),
-                        "tool-output",
-                        "tether_browsing_display",
-                        service,
-                        conversation_seq,
-                        conversation_native_id,
-                        node_id,
-                        object_id,
-                        ctx,
-                        parts,
-                        assets,
-                    );
-                }
+            if let Some(result) = content.get("result").filter(|r| has_non_empty_text(r)) {
+                emit_text_node_parts(
+                    result,
+                    message,
+                    format!("{msg_ptr}/content/result"),
+                    "tool-output",
+                    "tether_browsing_display",
+                    service,
+                    conversation_seq,
+                    conversation_native_id,
+                    node_id,
+                    object_id,
+                    ctx,
+                    parts,
+                    assets,
+                );
+            } else if let Some(summary) = content.get("summary").filter(|s| has_non_empty_text(s)) {
+                emit_text_node_parts(
+                    summary,
+                    message,
+                    format!("{msg_ptr}/content/summary"),
+                    "tool-output",
+                    "tether_browsing_display",
+                    service,
+                    conversation_seq,
+                    conversation_native_id,
+                    node_id,
+                    object_id,
+                    ctx,
+                    parts,
+                    assets,
+                );
             }
         }
         Some("tether_quote") => {
@@ -711,22 +713,26 @@ fn extract_json_content_parts(
             }
         }
         Some("computer_output") => {
-            if let Some(text) = content.get("state").and_then(|s| s.get("text")) {
-                emit_text_node_parts(
-                    text,
-                    message,
-                    format!("{msg_ptr}/content/state/text"),
-                    "tool-output",
-                    "computer_output",
-                    service,
-                    conversation_seq,
-                    conversation_native_id,
-                    node_id,
-                    object_id,
-                    ctx,
-                    parts,
-                    assets,
-                );
+            if let Some(state) = content.get("state") {
+                for field in ["text", "dom", "title", "url"] {
+                    if let Some(val) = state.get(field).filter(|v| has_non_empty_text(v)) {
+                        emit_text_node_parts(
+                            val,
+                            message,
+                            format!("{msg_ptr}/content/state/{field}"),
+                            "tool-output",
+                            "computer_output",
+                            service,
+                            conversation_seq,
+                            conversation_native_id,
+                            node_id,
+                            object_id,
+                            ctx,
+                            parts,
+                            assets,
+                        );
+                    }
+                }
             }
             if let Some(shot) = content.get("screenshot") {
                 extract_asset_object_part(
@@ -2350,12 +2356,12 @@ pub fn project_cos_conversation(
                     Some(c) => (
                         "/call".to_owned(),
                         c.raw_span(),
-                        Some(serde_json::to_string(&c.to_bounded_value()).unwrap_or_default()),
+                        Some(content::bounded_shape(&c.to_bounded_value()).text),
                     ),
                     None => (
                         "".to_owned(),
                         record.raw_span(),
-                        Some(serde_json::to_string(&record.to_bounded_value()).unwrap_or_default()),
+                        Some(content::bounded_shape(&record.to_bounded_value()).text),
                     ),
                 };
                 let parts = vec![MessagePart {
@@ -2937,11 +2943,7 @@ fn turn_kind_str(kind: TurnKind) -> &'static str {
 
 pub fn json_timestamp(node: &JsonNode) -> Option<DateTime<Utc>> {
     if let Some(number) = node.as_f64() {
-        if number.is_finite() {
-            let seconds = number.trunc() as i64;
-            let nanos = (number.fract().abs() * 1_000_000_000.0).round() as u32;
-            return DateTime::from_timestamp(seconds, nanos);
-        }
+        return crate::input::unix_f64_to_datetime(number);
     }
     node.as_str()
         .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
@@ -3210,5 +3212,169 @@ mod tests {
             &later_assets,
         );
         assert_eq!(recomputed, msg_first.content_sha256);
+    }
+
+    #[test]
+    fn cos_tool_call_descriptor_is_bounded_shape() {
+        let meta_raw = r#"{"conversationId":"conv-cos-bound","title":"Bound"}"#;
+        let (meta_node, _, _) = parse_single_json(meta_raw.as_bytes()).unwrap();
+        let huge = "x".repeat(50_000);
+        let msg_raw = format!(
+            "{{\"kind\":\"tool_call\",\"seq\":1,\"time\":1765000015000,\"call\":{{\"id\":\"call-big\",\"name\":\"exec\",\"payload\":\"{huge}\"}}}}"
+        );
+        let (msg_node, _, _) = parse_single_json(msg_raw.as_bytes()).unwrap();
+        let mut ctx = ProjectContext::new();
+        let projected = project_cos_conversation(
+            &meta_node,
+            "obj-meta",
+            vec![CosParsedMessage {
+                member: "messages/01.json".to_owned(),
+                object_id: "obj-msg".to_owned(),
+                node: msg_node,
+            }],
+            Vec::new(),
+            &mut ctx,
+        )
+        .unwrap();
+        assert_eq!(projected.messages.len(), 1);
+        let descriptor = projected.messages[0].parts[0]
+            .descriptor
+            .as_deref()
+            .unwrap();
+        assert!(
+            descriptor.len() <= content::MAX_DESCRIPTOR_CHARS,
+            "descriptor exceeded bound: {}",
+            descriptor.len()
+        );
+        assert!(!descriptor.contains(&huge));
+        assert!(descriptor.contains("\"payload\":\"string\""));
+    }
+
+    #[test]
+    fn tether_browsing_display_falls_back_to_summary_when_result_empty() {
+        let raw = r#"{
+            "id": "conv-tether",
+            "current_node": "n1",
+            "mapping": {
+                "n1": {
+                    "id": "n1",
+                    "parent": null,
+                    "message": {
+                        "id": "n1",
+                        "author": { "role": "tool", "name": "browser" },
+                        "content": {
+                            "content_type": "tether_browsing_display",
+                            "result": "",
+                            "summary": "Fallback summary text"
+                        }
+                    }
+                }
+            }
+        }"#;
+        let (node, _, _) = parse_single_json(raw.as_bytes()).unwrap();
+        let mut ctx = ProjectContext::new();
+        let projected = project_mapping_conversation(
+            &node,
+            "obj-1",
+            "openai-export",
+            PROFILE_OPENAI_MAPPING_V1,
+            &mut ctx,
+        )
+        .unwrap();
+        assert_eq!(projected.messages.len(), 1);
+        assert_eq!(projected.messages[0].parts.len(), 1);
+        assert_eq!(
+            projected.messages[0].parts[0].pointer,
+            "/mapping/n1/message/content/summary"
+        );
+    }
+
+    #[test]
+    fn computer_output_reads_dom_title_and_url_alongside_text() {
+        let raw = r#"{
+            "id": "conv-comp",
+            "current_node": "n1",
+            "mapping": {
+                "n1": {
+                    "id": "n1",
+                    "parent": null,
+                    "message": {
+                        "id": "n1",
+                        "author": { "role": "tool", "name": "computer" },
+                        "content": {
+                            "content_type": "computer_output",
+                            "state": {
+                                "text": "visible text",
+                                "dom": "<main>dom body</main>",
+                                "title": "Docs",
+                                "url": "https://example.test/docs"
+                            }
+                        }
+                    }
+                }
+            }
+        }"#;
+        let (node, _, _) = parse_single_json(raw.as_bytes()).unwrap();
+        let mut ctx = ProjectContext::new();
+        let projected = project_mapping_conversation(
+            &node,
+            "obj-1",
+            "openai-export",
+            PROFILE_OPENAI_MAPPING_V1,
+            &mut ctx,
+        )
+        .unwrap();
+        assert_eq!(projected.messages.len(), 1);
+        let pointers: Vec<&str> = projected.messages[0]
+            .parts
+            .iter()
+            .map(|p| p.pointer.as_str())
+            .collect();
+        assert_eq!(
+            pointers,
+            vec![
+                "/mapping/n1/message/content/state/text",
+                "/mapping/n1/message/content/state/dom",
+                "/mapping/n1/message/content/state/title",
+                "/mapping/n1/message/content/state/url",
+            ]
+        );
+    }
+
+    #[test]
+    fn thoughts_with_tool_recipient_have_consistent_reasoning_role_and_kind() {
+        let raw = r#"{
+            "id": "conv-thoughts",
+            "current_node": "n1",
+            "mapping": {
+                "n1": {
+                    "id": "n1",
+                    "parent": null,
+                    "message": {
+                        "id": "n1",
+                        "author": { "role": "assistant" },
+                        "recipient": "web.run",
+                        "content": {
+                            "content_type": "thoughts",
+                            "thoughts": [{ "summary": "plan", "content": "reason first" }]
+                        }
+                    }
+                }
+            }
+        }"#;
+        let (node, _, _) = parse_single_json(raw.as_bytes()).unwrap();
+        let mut ctx = ProjectContext::new();
+        let projected = project_mapping_conversation(
+            &node,
+            "obj-1",
+            "openai-export",
+            PROFILE_OPENAI_MAPPING_V1,
+            &mut ctx,
+        )
+        .unwrap();
+        assert_eq!(projected.messages.len(), 1);
+        assert_eq!(projected.messages[0].role, "reasoning");
+        assert_eq!(projected.messages[0].message_kind, "reasoning");
+        assert!(projected.messages[0].tool.is_none());
     }
 }

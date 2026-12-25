@@ -437,7 +437,7 @@ impl<W: Write> StreamWriter<W> {
     ) -> Result<()> {
         self.write_json_line(header)?;
         let mut remaining = header.bytes;
-        let mut buffer = [0u8; 256 * 1024];
+        let mut buffer = vec![0u8; 256 * 1024];
         while remaining > 0 {
             let want = remaining.min(buffer.len() as u64) as usize;
             let read = reader.read(&mut buffer[..want])?;

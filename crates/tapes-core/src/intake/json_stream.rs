@@ -361,10 +361,11 @@ struct TrackedReader<R: Read> {
     pos: usize,
     len: usize,
     offset: u64,
-    peeked: Option<u8>,
+    member_hash_pos: usize,
     member_hasher: Sha256,
     record_active: bool,
     record_start: u64,
+    record_hash_pos: usize,
     record_hasher: Sha256,
     record_bytes: u64,
     record_inline: Option<Vec<u8>>,
@@ -384,10 +385,11 @@ impl<R: Read> TrackedReader<R> {
             pos: 0,
             len: 0,
             offset: 0,
-            peeked: None,
+            member_hash_pos: 0,
             member_hasher: Sha256::new(),
             record_active: false,
             record_start: 0,
+            record_hash_pos: 0,
             record_hasher: Sha256::new(),
             record_bytes: 0,
             record_inline: None,
@@ -397,6 +399,19 @@ impl<R: Read> TrackedReader<R> {
             scan_remaining,
             decoded_remaining,
             budget_exhausted: None,
+        }
+    }
+
+    fn flush_hashes(&mut self) {
+        if self.member_hash_pos < self.pos {
+            self.member_hasher
+                .update(&self.buf[self.member_hash_pos..self.pos]);
+            self.member_hash_pos = self.pos;
+        }
+        if self.record_active && self.record_hash_pos < self.pos {
+            self.record_hasher
+                .update(&self.buf[self.record_hash_pos..self.pos]);
+            self.record_hash_pos = self.pos;
         }
     }
 
@@ -436,12 +451,14 @@ impl<R: Read> TrackedReader<R> {
     fn start_record(&mut self) {
         self.record_active = true;
         self.record_start = self.offset;
+        self.record_hash_pos = self.pos;
         self.record_hasher = Sha256::new();
         self.record_bytes = 0;
         self.record_inline = Some(Vec::new());
     }
 
     fn finish_record(&mut self) -> (ByteSpan, Option<Vec<u8>>, String) {
+        self.flush_hashes();
         self.record_active = false;
         let span = ByteSpan {
             start: self.record_start,
@@ -452,73 +469,71 @@ impl<R: Read> TrackedReader<R> {
         (span, inline, sha256)
     }
 
-    fn next_raw_byte(&mut self) -> io::Result<Option<u8>> {
-        if let Some(b) = self.peeked.take() {
-            return Ok(Some(b));
+    fn fill_buf(&mut self) -> io::Result<bool> {
+        self.flush_hashes();
+        if let Some(kind) = self.budget_exhausted {
+            return Err(io::Error::other(kind.detail()));
         }
-        if self.pos == self.len {
-            if let Some(kind) = self.budget_exhausted {
-                return Err(io::Error::other(kind.detail()));
-            }
-            let exhausted = if self.scan_remaining == Some(0) {
-                Some(BudgetKind::Scan)
-            } else if self.decoded_remaining == Some(0) {
-                Some(BudgetKind::Decoded)
-            } else {
-                None
-            };
-            if let Some(kind) = exhausted {
-                let mut probe = [0u8; 1];
-                let n = self.inner.read(&mut probe)?;
-                if n == 0 {
-                    return Ok(None);
-                }
-                self.budget_exhausted = Some(kind);
-                return Err(io::Error::other(kind.detail()));
-            }
-            let mut max_read = self.buf.len();
-            if let Some(rem) = self.scan_remaining {
-                max_read = max_read.min(rem.min(usize::MAX as u64) as usize);
-            }
-            if let Some(rem) = self.decoded_remaining {
-                max_read = max_read.min(rem.min(usize::MAX as u64) as usize);
-            }
-            let n = self.inner.read(&mut self.buf[..max_read])?;
+        let exhausted = if self.scan_remaining == Some(0) {
+            Some(BudgetKind::Scan)
+        } else if self.decoded_remaining == Some(0) {
+            Some(BudgetKind::Decoded)
+        } else {
+            None
+        };
+        if let Some(kind) = exhausted {
+            let mut probe = [0u8; 1];
+            let n = self.inner.read(&mut probe)?;
             if n == 0 {
-                return Ok(None);
+                self.pos = 0;
+                self.len = 0;
+                self.member_hash_pos = 0;
+                self.record_hash_pos = 0;
+                return Ok(false);
             }
-            if let Some(rem) = &mut self.scan_remaining {
-                *rem = rem.saturating_sub(n as u64);
-            }
-            if let Some(rem) = &mut self.decoded_remaining {
-                *rem = rem.saturating_sub(n as u64);
-            }
-            self.pos = 0;
-            self.len = n;
+            self.budget_exhausted = Some(kind);
+            return Err(io::Error::other(kind.detail()));
         }
-        let b = self.buf[self.pos];
-        self.pos += 1;
-        Ok(Some(b))
+        let mut max_read = self.buf.len();
+        if let Some(rem) = self.scan_remaining {
+            max_read = max_read.min(rem.min(usize::MAX as u64) as usize);
+        }
+        if let Some(rem) = self.decoded_remaining {
+            max_read = max_read.min(rem.min(usize::MAX as u64) as usize);
+        }
+        let n = self.inner.read(&mut self.buf[..max_read])?;
+        self.pos = 0;
+        self.len = n;
+        self.member_hash_pos = 0;
+        self.record_hash_pos = 0;
+        if n == 0 {
+            return Ok(false);
+        }
+        if let Some(rem) = &mut self.scan_remaining {
+            *rem = rem.saturating_sub(n as u64);
+        }
+        if let Some(rem) = &mut self.decoded_remaining {
+            *rem = rem.saturating_sub(n as u64);
+        }
+        Ok(true)
     }
 
     fn peek_byte(&mut self) -> io::Result<Option<u8>> {
-        if self.peeked.is_some() {
-            return Ok(self.peeked);
+        if self.pos == self.len && !self.fill_buf()? {
+            return Ok(None);
         }
-        let b = self.next_raw_byte()?;
-        self.peeked = b;
-        Ok(b)
+        Ok(Some(self.buf[self.pos]))
     }
 
     fn consume_byte(&mut self) -> io::Result<Option<u8>> {
-        let Some(b) = self.next_raw_byte()? else {
+        if self.pos == self.len && !self.fill_buf()? {
             return Ok(None);
-        };
+        }
+        let b = self.buf[self.pos];
+        self.pos += 1;
         self.offset += 1;
-        self.member_hasher.update([b]);
         if self.record_active {
             self.record_bytes += 1;
-            self.record_hasher.update([b]);
             if let Some(inline) = &mut self.record_inline {
                 if inline.len() < INLINE_RECORD_BUFFER_LIMIT {
                     inline.push(b);
@@ -548,11 +563,24 @@ impl<R: Read> TrackedReader<R> {
     /// without buffering them into `separator_bytes`.
     fn drain_to_eof(&mut self) -> io::Result<()> {
         self.cancel_separator();
+        if !self.record_active {
+            loop {
+                if self.pos < self.len {
+                    self.offset += (self.len - self.pos) as u64;
+                    self.pos = self.len;
+                }
+                if !self.fill_buf()? {
+                    break;
+                }
+            }
+            return Ok(());
+        }
         while self.consume_byte()?.is_some() {}
         Ok(())
     }
 
     fn finish_member(mut self) -> (u64, String, Option<u64>, Option<u64>, Option<BudgetKind>) {
+        self.flush_hashes();
         let sha256 = hex_sha256(&self.member_hasher.finalize_reset());
         (
             self.offset,
@@ -2193,5 +2221,61 @@ mod tests {
             msg.sanitized_text.as_deref(),
             Some("\0DATA_URI_REF:0\0 followed by prose")
         );
+    }
+
+    #[test]
+    fn chunked_sha256_matches_direct_digest_across_buffer_boundaries() {
+        let pad_a = "a".repeat(70 * 1024);
+        let pad_b = "b".repeat(80 * 1024);
+        let raw = format!(
+            "[\n  {{\"id\":\"rec-1\",\"body\":\"{pad_a}\"}},\n  {{\"id\":\"rec-2\",\"body\":\"{pad_b}\"}}\n]\n"
+        );
+        let raw_bytes = raw.as_bytes();
+        let expected_member_sha = hex_sha256(&Sha256::digest(raw_bytes));
+
+        struct SmallChunkReader<'a> {
+            data: &'a [u8],
+            chunk: usize,
+        }
+        impl Read for SmallChunkReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.data.is_empty() {
+                    return Ok(0);
+                }
+                let n = self.data.len().min(buf.len()).min(self.chunk);
+                buf[..n].copy_from_slice(&self.data[..n]);
+                self.data = &self.data[n..];
+                Ok(n)
+            }
+        }
+
+        for chunk in [1usize, 13, 4096, 65536] {
+            let reader = SmallChunkReader {
+                data: raw_bytes,
+                chunk,
+            };
+            let mut record_count = 0usize;
+            let (summary, _) = stream_json_member(
+                reader,
+                StreamLimits {
+                    max_record_bytes: None,
+                    scan_remaining: None,
+                    decoded_remaining: None,
+                },
+                |piece| {
+                    if let StreamPiece::Record { span, sha256, .. } = piece {
+                        record_count += 1;
+                        let slice = &raw_bytes[span.start as usize..span.end as usize];
+                        assert_eq!(sha256, hex_sha256(&Sha256::digest(slice)));
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert!(summary.complete);
+            assert_eq!(record_count, 2);
+            assert_eq!(summary.bytes, raw_bytes.len() as u64);
+            assert_eq!(summary.sha256, expected_member_sha);
+        }
     }
 }

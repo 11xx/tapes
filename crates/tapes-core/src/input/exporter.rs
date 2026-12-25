@@ -631,9 +631,7 @@ fn parse_timestamp_str(value: &str) -> Option<DateTime<Utc>> {
     }
     if let Ok(seconds) = trimmed.parse::<f64>() {
         if seconds.is_finite() && seconds > 0.0 {
-            let secs = seconds.trunc() as i64;
-            let nanos = (seconds.fract().abs() * 1_000_000_000.0).round() as u32;
-            return DateTime::from_timestamp(secs, nanos);
+            return super::unix_f64_to_datetime(seconds);
         }
     }
     None

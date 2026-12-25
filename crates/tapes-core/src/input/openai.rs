@@ -64,8 +64,13 @@ pub(super) fn normalize_mapping(value: &Value) -> anyhow::Result<Option<Normaliz
     let (graph, selected_path, artifacts) =
         normalize_mapping_graph(mapping, value["current_node"].as_str(), &mut notes);
     let mut turns = Vec::new();
+    let node_by_id: HashMap<&str, &ConversationNode> = graph
+        .nodes
+        .iter()
+        .map(|node| (node.id.as_str(), node))
+        .collect();
     for (index, node_id) in selected_path.iter().enumerate() {
-        let Some(node) = graph.nodes.iter().find(|node| node.id == *node_id) else {
+        let Some(node) = node_by_id.get(node_id.as_str()) else {
             continue;
         };
         let Some(mut turn) = node.message.clone() else {
@@ -101,16 +106,20 @@ fn normalize_mapping_graph(
     // `metadata.canvas` artifacts retain their document text.
     let canvas_bodies = replay_canvas_bodies(mapping, &selected_path);
 
-    let mut ids = mapping.keys().cloned().collect::<Vec<_>>();
-    ids.sort();
+    let mut ids = mapping.keys().map(String::as_str).collect::<Vec<_>>();
+    ids.sort_unstable();
     let mut retained_ids = selected_path.clone();
     retained_ids.truncate(MAX_GRAPH_NODES);
-    for id in &ids {
+    let mut retained_set: HashSet<&str> = retained_ids
+        .iter()
+        .filter_map(|id| mapping.get_key_value(id).map(|(k, _)| k.as_str()))
+        .collect();
+    for &id in &ids {
         if retained_ids.len() >= MAX_GRAPH_NODES {
             break;
         }
-        if !retained_ids.contains(id) {
-            retained_ids.push(id.clone());
+        if retained_set.insert(id) {
+            retained_ids.push(id.to_owned());
         }
     }
 
@@ -162,17 +171,17 @@ fn normalize_mapping_graph(
         .collect::<Vec<_>>();
 
     let mut edge_pairs = Vec::new();
-    for id in &ids {
+    for &id in &ids {
         let value = &mapping[id];
         if let Some(parent) = value.get("parent").and_then(Value::as_str) {
-            edge_pairs.push((parent.to_owned(), id.clone()));
+            edge_pairs.push((parent.to_owned(), id.to_owned()));
         }
         if let Some(children) = value.get("children").and_then(Value::as_array) {
             edge_pairs.extend(
                 children
                     .iter()
                     .filter_map(Value::as_str)
-                    .map(|child| (id.clone(), child.to_owned())),
+                    .map(|child| (id.to_owned(), child.to_owned())),
             );
         }
     }
@@ -423,10 +432,11 @@ fn mapping_message(
         .get("recipient")
         .and_then(Value::as_str)
         .map(str::to_owned);
-    let is_tool_call = is_openai_tool_call(&author_role, recipient.as_deref());
+    let is_tool_call = is_openai_tool_call(message, &author_role, recipient.as_deref());
     let is_tool_result = author_role == Role::Tool;
     let role = classify_role(message, author_role, is_tool_call);
-    let node_pointer = format!("/mapping/{node_id}/message");
+    let escaped_node_id = crate::intake::json_stream::escape_pointer_segment(node_id);
+    let node_pointer = format!("/mapping/{escaped_node_id}/message");
 
     let (mut parts, mut coverage, extracted_artifacts) = extract_message_content(
         message,
@@ -441,7 +451,7 @@ fn mapping_message(
         return None;
     }
 
-    let kind = classify_turn_kind(message, &role, is_tool_call);
+    let kind = classify_turn_kind(message, &role);
     let native_id = message.get("id").and_then(Value::as_str).map(str::to_owned);
     let model = extract_turn_model(message);
 
@@ -509,8 +519,15 @@ fn mapping_message(
     })
 }
 
-fn is_openai_tool_call(author_role: &Role, recipient: Option<&str>) -> bool {
-    *author_role == Role::Assistant && recipient.is_some_and(|r| !r.is_empty() && r != "all")
+fn is_openai_tool_call(message: &Value, author_role: &Role, recipient: Option<&str>) -> bool {
+    *author_role == Role::Assistant
+        && recipient.is_some_and(|r| !r.is_empty() && r != "all")
+        && !matches!(
+            content_type(message),
+            Some(
+                "thoughts" | "reasoning_recap" | "user_editable_context" | "model_editable_context"
+            )
+        )
 }
 
 fn classify_role(message: &Value, author_role: Role, is_tool_call: bool) -> Role {
@@ -522,8 +539,8 @@ fn classify_role(message: &Value, author_role: Role, is_tool_call: bool) -> Role
     }
 }
 
-fn classify_turn_kind(message: &Value, role: &Role, is_tool_call: bool) -> TurnKind {
-    if is_tool_call || *role == Role::Tool {
+fn classify_turn_kind(message: &Value, role: &Role) -> TurnKind {
+    if *role == Role::Tool {
         return TurnKind::Tool;
     }
     if *role == Role::Reasoning {
@@ -628,7 +645,7 @@ fn build_tool_event(
                 let parent_recip = parent.get("recipient").and_then(Value::as_str);
                 let parent_is_call = parent_role
                     .as_ref()
-                    .is_some_and(|r| is_openai_tool_call(r, parent_recip));
+                    .is_some_and(|r| is_openai_tool_call(parent, r, parent_recip));
                 if !parent_is_call {
                     return false;
                 }
@@ -1824,4 +1841,67 @@ fn append_search_result_groups(message: &Value, node_pointer: &str, parts: &mut 
         reference: Some(artifact),
         record_ref: None,
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn node_pointer_escapes_rfc6901_tilde_and_slash() {
+        let value = json!({
+            "conversation_id": "conv-escape",
+            "current_node": "a/b~c",
+            "mapping": {
+                "a/b~c": {
+                    "id": "a/b~c",
+                    "parent": null,
+                    "children": [],
+                    "message": {
+                        "id": "m1",
+                        "author": { "role": "user" },
+                        "content": { "content_type": "text", "parts": ["hello"] }
+                    }
+                }
+            }
+        });
+        let record = normalize_mapping(&value).unwrap().unwrap();
+        assert_eq!(record.turns.len(), 1);
+        assert_eq!(
+            record.turns[0]
+                .record_ref
+                .as_ref()
+                .and_then(|r| r.pointer.as_deref()),
+            Some("/mapping/a~1b~0c/message")
+        );
+    }
+
+    #[test]
+    fn thoughts_with_tool_recipient_keep_consistent_reasoning_role_and_kind() {
+        let value = json!({
+            "conversation_id": "conv-thoughts",
+            "current_node": "n1",
+            "mapping": {
+                "n1": {
+                    "id": "n1",
+                    "parent": null,
+                    "children": [],
+                    "message": {
+                        "id": "m1",
+                        "author": { "role": "assistant" },
+                        "recipient": "web.run",
+                        "content": {
+                            "content_type": "thoughts",
+                            "thoughts": [{ "summary": "plan", "content": "check docs" }]
+                        }
+                    }
+                }
+            }
+        });
+        let record = normalize_mapping(&value).unwrap().unwrap();
+        assert_eq!(record.turns.len(), 1);
+        assert_eq!(record.turns[0].role, Role::Reasoning);
+        assert_eq!(record.turns[0].kind, TurnKind::Reasoning);
+        assert!(record.turns[0].tool.is_none());
+    }
 }

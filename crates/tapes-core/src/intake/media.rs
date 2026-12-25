@@ -51,6 +51,12 @@ pub fn detect_media_from_bytes(prefix: &[u8]) -> (&'static str, &'static str) {
         if brand == b"M4A " || brand == b"M4B " {
             return ("audio", "audio/mp4");
         }
+        if matches!(brand, b"heic" | b"heix" | b"mif1" | b"msf1") {
+            return ("image", "image/heic");
+        }
+        if matches!(brand, b"avif" | b"avis") {
+            return ("image", "image/avif");
+        }
         return ("video", "video/mp4");
     }
     if prefix.starts_with(b"\x1a\x45\xdf\xa3") {
@@ -183,6 +189,28 @@ mod tests {
         assert_eq!(
             detect_media_from_bytes(&[0x00, 0x01, 0xfe, 0xff]),
             ("binary", "application/octet-stream")
+        );
+    }
+
+    #[test]
+    fn detects_isobmff_heic_avif_audio_and_mp4() {
+        for brand in [b"heic", b"heix", b"mif1", b"msf1"] {
+            let mut buf = b"\x00\x00\x00\x18ftyp".to_vec();
+            buf.extend_from_slice(brand);
+            assert_eq!(detect_media_from_bytes(&buf), ("image", "image/heic"));
+        }
+        for brand in [b"avif", b"avis"] {
+            let mut buf = b"\x00\x00\x00\x18ftyp".to_vec();
+            buf.extend_from_slice(brand);
+            assert_eq!(detect_media_from_bytes(&buf), ("image", "image/avif"));
+        }
+        assert_eq!(
+            detect_media_from_bytes(b"\x00\x00\x00\x18ftypM4A "),
+            ("audio", "audio/mp4")
+        );
+        assert_eq!(
+            detect_media_from_bytes(b"\x00\x00\x00\x18ftypisom"),
+            ("video", "video/mp4")
         );
     }
 }

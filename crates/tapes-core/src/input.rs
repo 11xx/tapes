@@ -14,8 +14,8 @@ use std::cell::Cell;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, Metadata};
-use std::hash::{Hash, Hasher};
 use std::io::{self, Read, Seek, SeekFrom};
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -508,11 +508,21 @@ fn load_dataset(options: &InputOptions) -> Result<InputDataset> {
     let mut scanned = 0;
     let mut scan_truncated = false;
     for path in &options.paths {
+        let symlink_meta = match fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                bail!("input path does not exist: {}", path.display());
+            }
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("inspect input path {}", path.display()));
+            }
+        };
+        if symlink_meta.file_type().is_symlink() {
+            bail!("supplied input path is a symlink: {}", path.display());
+        }
         if !path.exists() {
             bail!("input path does not exist: {}", path.display());
-        }
-        if fs::symlink_metadata(path)?.file_type().is_symlink() {
-            bail!("supplied input path is a symlink: {}", path.display());
         }
         if path.is_dir() {
             scan_directory(
@@ -2463,11 +2473,32 @@ fn role_from_str(role: Option<&str>) -> Option<Role> {
     }
 }
 
+pub(crate) fn unix_f64_to_datetime(number: f64) -> Option<DateTime<Utc>> {
+    if !number.is_finite() {
+        return None;
+    }
+    let abs = number.abs();
+    let seconds_f64 = if (1e11..1e14).contains(&abs) {
+        number / 1_000.0
+    } else {
+        number
+    };
+    let floored = seconds_f64.floor();
+    if !floored.is_finite() || floored < i64::MIN as f64 || floored >= i64::MAX as f64 {
+        return None;
+    }
+    let mut secs = floored as i64;
+    let mut nanos = ((seconds_f64 - floored) * 1_000_000_000.0).round() as u32;
+    if nanos >= 1_000_000_000 {
+        secs = secs.checked_add(1)?;
+        nanos = 0;
+    }
+    DateTime::from_timestamp(secs, nanos)
+}
+
 fn timestamp_value(value: &Value) -> Option<DateTime<Utc>> {
     if let Some(number) = value.as_f64() {
-        let seconds = number.trunc() as i64;
-        let nanos = ((number.fract().abs()) * 1_000_000_000.0).round() as u32;
-        return DateTime::from_timestamp(seconds, nanos);
+        return unix_f64_to_datetime(number);
     }
     value
         .as_str()
@@ -2729,7 +2760,7 @@ fn scan_directory(
             if is_json_name(&member.name) {
                 scan_file(
                     &member.path,
-                    None,
+                    Some(&member.name),
                     Some(path),
                     options,
                     mapping_hint,
@@ -3588,7 +3619,7 @@ fn read_member_bytes<R: Read>(
         return Ok(None);
     }
     let mut bytes = Vec::with_capacity(size as usize);
-    let mut buffer = [0; 64 * 1024];
+    let mut buffer = vec![0u8; 64 * 1024];
     while bytes.len() < size as usize {
         let remaining = size as usize - bytes.len();
         let read_size = remaining.min(buffer.len());
@@ -3614,6 +3645,17 @@ fn read_member_bytes<R: Read>(
         let read = reader.read(&mut end)?;
         if read > 0 {
             budget.charge_decoded(read as u64)?;
+            diagnostics.push(format!(
+                "{name}: member produced more bytes than its declared uncompressed size"
+            ));
+            gaps.push(crate::model::ReadGap {
+                span: ByteSpan {
+                    start: size,
+                    end: size.saturating_add(read as u64),
+                },
+                reason: "member-size-mismatch".to_owned(),
+            });
+            return Ok(None);
         }
     }
     Ok(Some(bytes))
@@ -4774,7 +4816,7 @@ fn read_zip_value<R: Read + Seek>(
 
 #[cfg(feature = "zip")]
 fn drain_zip_member<R: Read>(reader: &mut R, budget: &Budget) -> io::Result<()> {
-    let mut buffer = [0; 64 * 1024];
+    let mut buffer = vec![0u8; 64 * 1024];
     loop {
         let read = reader.read(&mut buffer)?;
         if read == 0 {
@@ -5443,6 +5485,7 @@ fn attach_associated_reports(
     }
 }
 
+#[cfg(unix)]
 fn metadata_revision(metadata: &Metadata) -> String {
     format!(
         "input-stat:{}:{}:{}:{}:{}:{}:{}",
@@ -5456,14 +5499,33 @@ fn metadata_revision(metadata: &Metadata) -> String {
     )
 }
 
-fn observation_revision(parts: &[String]) -> String {
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    parts.hash(&mut hasher);
+#[cfg(not(unix))]
+fn metadata_revision(metadata: &Metadata) -> String {
+    let modified = metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or((0u64, 0u32), |d| (d.as_secs(), d.subsec_nanos()));
     format!(
-        "input-observation-v1:{:016x}:{}",
-        hasher.finish(),
-        parts.len()
+        "input-stat:{}:{}:{}",
+        metadata.len(),
+        modified.0,
+        modified.1
     )
+}
+
+fn observation_revision(parts: &[String]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update((parts.len() as u64).to_le_bytes());
+    for part in parts {
+        hasher.update((part.len() as u64).to_le_bytes());
+        hasher.update(part.as_bytes());
+    }
+    let digest = hasher.finalize();
+    let prefix = u64::from_be_bytes([
+        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+    ]);
+    format!("input-observation-v1:{prefix:016x}:{}", parts.len())
 }
 
 fn parse_occurrence(value: &str) -> Result<(String, usize)> {
@@ -5588,6 +5650,106 @@ mod admission_tests {
                     .is_err());
                 }
             },
+        );
+    }
+
+    #[test]
+    fn unix_f64_to_datetime_handles_rounding_negative_and_millis() {
+        assert_eq!(
+            unix_f64_to_datetime(1.999_999_999_9),
+            DateTime::from_timestamp(2, 0)
+        );
+        assert_eq!(
+            unix_f64_to_datetime(-1.5),
+            DateTime::from_timestamp(-2, 500_000_000)
+        );
+        assert_eq!(
+            unix_f64_to_datetime(-0.25),
+            DateTime::from_timestamp(-1, 750_000_000)
+        );
+        assert_eq!(
+            unix_f64_to_datetime(-0.000_000_000_1),
+            DateTime::from_timestamp(0, 0)
+        );
+        assert_eq!(
+            unix_f64_to_datetime(1_765_000_015_500.0),
+            DateTime::from_timestamp(1_765_000_015, 500_000_000)
+        );
+        assert_eq!(unix_f64_to_datetime(f64::NAN), None);
+        assert_eq!(unix_f64_to_datetime(f64::INFINITY), None);
+        assert_eq!(unix_f64_to_datetime(1e30), None);
+    }
+
+    #[test]
+    fn observation_revision_is_deterministic_and_length_delimited() {
+        let a = observation_revision(&["ab".to_owned(), "c".to_owned()]);
+        let b = observation_revision(&["a".to_owned(), "bc".to_owned()]);
+        assert_eq!(a, observation_revision(&["ab".to_owned(), "c".to_owned()]));
+        assert!(a.starts_with("input-observation-v1:"));
+        assert!(a.ends_with(":2"));
+        assert_ne!(a, b);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_dataset_refuses_broken_symlink_as_symlink() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let broken = temp.path().join("broken.json");
+        std::os::unix::fs::symlink(temp.path().join("does-not-exist.json"), &broken).unwrap();
+        let options = InputOptions::new(vec![broken], InputFormat::Auto);
+        let err = load_dataset(&options)
+            .err()
+            .expect("expected symlink refusal");
+        assert!(
+            format!("{err:#}").contains("symlink"),
+            "expected symlink refusal, got: {err:#}"
+        );
+    }
+
+    #[test]
+    fn read_member_bytes_rejects_spoofed_size_when_verify_end_is_true() {
+        let payload = b"0123456789extra";
+        let options = InputOptions::new(vec![], InputFormat::Auto);
+        let budget = Budget::new(&options);
+        let mut diagnostics = Vec::new();
+        let mut gaps = Vec::new();
+        let mut cursor = io::Cursor::new(payload.as_slice());
+        let result = read_member_bytes(
+            &mut cursor,
+            "spoof.json",
+            10,
+            &options,
+            &budget,
+            &mut diagnostics,
+            &mut gaps,
+            options.record_bytes,
+            true,
+        )
+        .unwrap();
+        assert!(result.is_none());
+        assert!(gaps.iter().any(|g| g.reason == "member-size-mismatch"));
+    }
+
+    #[test]
+    fn scan_directory_non_manifest_populates_location_member() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let conv_path = temp.path().join("conversations.json");
+        fs::write(
+            &conv_path,
+            r#"[{"id":"conv-dir-1","title":"Dir Test","current_node":"n1","mapping":{"n1":{"id":"n1","parent":null,"children":[],"message":{"id":"n1","author":{"role":"user"},"content":{"content_type":"text","parts":["hi"]}}}}}]"#,
+        )
+        .unwrap();
+        let options = InputOptions::new(vec![temp.path().to_path_buf()], InputFormat::Openai);
+        let dataset = load_dataset(&options).unwrap();
+        assert_eq!(dataset.occurrences.len(), 1);
+        assert_eq!(
+            dataset.occurrences[0]
+                .session
+                .source
+                .location
+                .as_ref()
+                .and_then(|loc| loc.member.as_deref()),
+            Some("conversations.json")
         );
     }
 }

@@ -12,11 +12,11 @@ pub mod project;
 pub mod wire;
 
 use std::collections::{HashMap, HashSet};
-use std::fs;
-#[cfg(feature = "zip")]
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+#[cfg(feature = "zip")]
+use std::sync::{Arc, Mutex};
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::Value;
@@ -29,7 +29,7 @@ use crate::input::{
 };
 use crate::intake::json_stream::{
     hex_sha256, parse_single_json_bounded, rebase_node_spans, stream_json_member, BudgetKind,
-    JsonNode, SingleJsonOutcome, StreamLimits, StreamPiece,
+    JsonNode, SingleJsonOutcome, StreamLimits, StreamPiece, INLINE_RECORD_BUFFER_LIMIT,
 };
 use crate::intake::media::detect_media_from_bytes;
 use crate::intake::project::{
@@ -564,6 +564,7 @@ impl<'a, W: Write> IntakeRunner<'a, W> {
         };
         let mut span_source = FileSpanSource {
             path: path.to_path_buf(),
+            file: None,
         };
         let container_id_owned = container_id.to_owned();
         let member_owned = member.to_owned();
@@ -703,6 +704,153 @@ impl<'a, W: Write> IntakeRunner<'a, W> {
         forced_route: Option<(&'static str, &'static str)>,
         span_source: &mut dyn SpanSource,
     ) -> Result<()> {
+        if let Some(buf) = wrapper_inline {
+            let mut cursor = wrapper_span.start;
+            for item in items {
+                let Some(rel_span) = item.raw_span() else {
+                    continue;
+                };
+                let abs_start = wrapper_span.start + rel_span.start;
+                let abs_end = wrapper_span.start + rel_span.end;
+                if abs_start > cursor {
+                    let sep_span = ByteSpan {
+                        start: cursor,
+                        end: abs_start,
+                    };
+                    let s = (sep_span.start - wrapper_span.start) as usize;
+                    let e = (sep_span.end - wrapper_span.start) as usize;
+                    self.emit_separator_slice(sep_span, &buf[s..e], container_id, member)?;
+                }
+                let abs_span = ByteSpan {
+                    start: abs_start,
+                    end: abs_end,
+                };
+                let s = (abs_start - wrapper_span.start) as usize;
+                let e = (abs_end - wrapper_span.start) as usize;
+                let slice = &buf[s..e];
+                let sha256 = hex_sha256(&Sha256::digest(slice));
+                let mut rebased = item.clone();
+                rebase_node_spans(&mut rebased, rel_span.start);
+                self.emit_single_json_record(
+                    abs_span,
+                    Some(slice),
+                    &sha256,
+                    &rebased,
+                    container_id,
+                    member,
+                    forced_route,
+                    span_source,
+                )?;
+                cursor = abs_end;
+            }
+            if wrapper_span.end > cursor {
+                let tail_span = ByteSpan {
+                    start: cursor,
+                    end: wrapper_span.end,
+                };
+                let s = (tail_span.start - wrapper_span.start) as usize;
+                let e = (tail_span.end - wrapper_span.start) as usize;
+                self.emit_separator_slice(tail_span, &buf[s..e], container_id, member)?;
+            }
+            return Ok(());
+        }
+
+        let mut ordered_spans = Vec::with_capacity(items.len() * 2 + 1);
+        let mut cursor = wrapper_span.start;
+        let mut any_oversized = false;
+        for item in items {
+            let Some(rel_span) = item.raw_span() else {
+                continue;
+            };
+            let abs_start = wrapper_span.start + rel_span.start;
+            let abs_end = wrapper_span.start + rel_span.end;
+            if abs_start > cursor {
+                let sep_span = ByteSpan {
+                    start: cursor,
+                    end: abs_start,
+                };
+                if sep_span.end - sep_span.start > INLINE_RECORD_BUFFER_LIMIT as u64 {
+                    any_oversized = true;
+                }
+                ordered_spans.push(sep_span);
+            }
+            let abs_span = ByteSpan {
+                start: abs_start,
+                end: abs_end,
+            };
+            if abs_span.end - abs_span.start > INLINE_RECORD_BUFFER_LIMIT as u64 {
+                any_oversized = true;
+            }
+            ordered_spans.push(abs_span);
+            cursor = abs_end;
+        }
+        if wrapper_span.end > cursor {
+            let tail_span = ByteSpan {
+                start: cursor,
+                end: wrapper_span.end,
+            };
+            if tail_span.end - tail_span.start > INLINE_RECORD_BUFFER_LIMIT as u64 {
+                any_oversized = true;
+            }
+            ordered_spans.push(tail_span);
+        }
+
+        if !any_oversized {
+            // Every separator and conversation fits within INLINE_RECORD_BUFFER_LIMIT,
+            // so a single sequential pass reads, hashes, and emits each span without rewinding.
+            let mut cursor = wrapper_span.start;
+            for item in items {
+                let Some(rel_span) = item.raw_span() else {
+                    continue;
+                };
+                let abs_start = wrapper_span.start + rel_span.start;
+                let abs_end = wrapper_span.start + rel_span.end;
+                if abs_start > cursor {
+                    let sep_span = ByteSpan {
+                        start: cursor,
+                        end: abs_start,
+                    };
+                    let mut buf = Vec::with_capacity((sep_span.end - sep_span.start) as usize);
+                    span_source.copy_span(sep_span, &mut buf)?;
+                    self.emit_separator_slice(sep_span, &buf, container_id, member)?;
+                }
+                let abs_span = ByteSpan {
+                    start: abs_start,
+                    end: abs_end,
+                };
+                let mut buf = Vec::with_capacity((abs_span.end - abs_span.start) as usize);
+                span_source.copy_span(abs_span, &mut buf)?;
+                let sha256 = hex_sha256(&Sha256::digest(&buf));
+                let mut rebased = item.clone();
+                rebase_node_spans(&mut rebased, rel_span.start);
+                self.emit_single_json_record(
+                    abs_span,
+                    Some(&buf),
+                    &sha256,
+                    &rebased,
+                    container_id,
+                    member,
+                    forced_route,
+                    span_source,
+                )?;
+                cursor = abs_end;
+            }
+            if wrapper_span.end > cursor {
+                let tail_span = ByteSpan {
+                    start: cursor,
+                    end: wrapper_span.end,
+                };
+                let mut buf = Vec::with_capacity((tail_span.end - tail_span.start) as usize);
+                span_source.copy_span(tail_span, &mut buf)?;
+                self.emit_separator_slice(tail_span, &buf, container_id, member)?;
+            }
+            return Ok(());
+        }
+
+        // At least one span exceeds INLINE_RECORD_BUFFER_LIMIT: hash all spans in
+        // one sequential pass, then stream each span in a second sequential pass.
+        let digests = span_source.hash_spans_sequential(&ordered_spans)?;
+        let mut digest_idx = 0usize;
         let mut cursor = wrapper_span.start;
         for item in items {
             let Some(rel_span) = item.raw_span() else {
@@ -715,35 +863,22 @@ impl<'a, W: Write> IntakeRunner<'a, W> {
                     start: cursor,
                     end: abs_start,
                 };
-                self.emit_separator_span(
-                    sep_span,
-                    wrapper_span,
-                    wrapper_inline,
-                    container_id,
-                    member,
-                    span_source,
-                )?;
+                let sha256 = &digests[digest_idx];
+                digest_idx += 1;
+                self.emit_separator_from_span(sep_span, sha256, container_id, member, span_source)?;
             }
             let abs_span = ByteSpan {
                 start: abs_start,
                 end: abs_end,
             };
-            let item_inline = wrapper_inline.and_then(|buf| {
-                let s = (abs_start - wrapper_span.start) as usize;
-                let e = (abs_end - wrapper_span.start) as usize;
-                buf.get(s..e)
-            });
-            let sha256 = if let Some(slice) = item_inline {
-                hex_sha256(&Sha256::digest(slice))
-            } else {
-                span_source.hash_span(abs_span)?
-            };
+            let sha256 = &digests[digest_idx];
+            digest_idx += 1;
             let mut rebased = item.clone();
             rebase_node_spans(&mut rebased, rel_span.start);
             self.emit_single_json_record(
                 abs_span,
-                item_inline,
-                &sha256,
+                None,
+                sha256,
                 &rebased,
                 container_id,
                 member,
@@ -757,61 +892,58 @@ impl<'a, W: Write> IntakeRunner<'a, W> {
                 start: cursor,
                 end: wrapper_span.end,
             };
-            self.emit_separator_span(
-                tail_span,
-                wrapper_span,
-                wrapper_inline,
-                container_id,
-                member,
-                span_source,
-            )?;
+            let sha256 = &digests[digest_idx];
+            self.emit_separator_from_span(tail_span, sha256, container_id, member, span_source)?;
         }
         Ok(())
     }
 
-    fn emit_separator_span(
+    fn emit_separator_slice(
         &mut self,
         sep_span: ByteSpan,
-        wrapper_span: ByteSpan,
-        wrapper_inline: Option<&[u8]>,
+        slice: &[u8],
+        container_id: &str,
+        member: &str,
+    ) -> Result<()> {
+        let object_id = self.alloc_object_id();
+        let header = ObjectHeader {
+            kind: "object".to_owned(),
+            object_id,
+            container_id: container_id.to_owned(),
+            role: "shard-separator".to_owned(),
+            member: Some(member.to_owned()),
+            span: Some(sep_span),
+            bytes: slice.len() as u64,
+            sha256: hex_sha256(&Sha256::digest(slice)),
+            asset_kind: None,
+            media_type: None,
+        };
+        self.writer.write_object_slice(&header, slice)?;
+        Ok(())
+    }
+
+    fn emit_separator_from_span(
+        &mut self,
+        sep_span: ByteSpan,
+        sha256: &str,
         container_id: &str,
         member: &str,
         span_source: &mut dyn SpanSource,
     ) -> Result<()> {
         let object_id = self.alloc_object_id();
-        if let Some(buf) = wrapper_inline {
-            let s = (sep_span.start - wrapper_span.start) as usize;
-            let e = (sep_span.end - wrapper_span.start) as usize;
-            let slice = &buf[s..e];
-            let header = ObjectHeader {
-                kind: "object".to_owned(),
-                object_id,
-                container_id: container_id.to_owned(),
-                role: "shard-separator".to_owned(),
-                member: Some(member.to_owned()),
-                span: Some(sep_span),
-                bytes: slice.len() as u64,
-                sha256: hex_sha256(&Sha256::digest(slice)),
-                asset_kind: None,
-                media_type: None,
-            };
-            self.writer.write_object_slice(&header, slice)?;
-        } else {
-            let sha256 = span_source.hash_span(sep_span)?;
-            let header = ObjectHeader {
-                kind: "object".to_owned(),
-                object_id,
-                container_id: container_id.to_owned(),
-                role: "shard-separator".to_owned(),
-                member: Some(member.to_owned()),
-                span: Some(sep_span),
-                bytes: sep_span.end - sep_span.start,
-                sha256,
-                asset_kind: None,
-                media_type: None,
-            };
-            write_span_object(span_source, sep_span, &header, &mut self.writer)?;
-        }
+        let header = ObjectHeader {
+            kind: "object".to_owned(),
+            object_id,
+            container_id: container_id.to_owned(),
+            role: "shard-separator".to_owned(),
+            member: Some(member.to_owned()),
+            span: Some(sep_span),
+            bytes: sep_span.end - sep_span.start,
+            sha256: sha256.to_owned(),
+            asset_kind: None,
+            media_type: None,
+        };
+        write_span_object(span_source, sep_span, &header, &mut self.writer)?;
         Ok(())
     }
 
@@ -1786,7 +1918,9 @@ impl<'a, W: Write> IntakeRunner<'a, W> {
 
         let file = crate::backend::open_regular_file(path)
             .with_context(|| format!("open ZIP archive {}", path.display()))?;
-        let mut archive = ZipArchive::new(file).context("read ZIP central directory")?;
+        let shared = SharedZipFile::new(file)
+            .with_context(|| format!("inspect ZIP archive {}", path.display()))?;
+        let mut archive = ZipArchive::new(shared).context("read ZIP central directory")?;
 
         let mut zip_members = Vec::new();
         let mut seen_names = HashSet::new();
@@ -1955,7 +2089,7 @@ impl<'a, W: Write> IntakeRunner<'a, W> {
                 }
                 if let Some(m) = zip_members.iter().find(|m| m.name == *name) {
                     self.ingest_zip_json_member(
-                        path,
+                        &mut archive,
                         m,
                         &container_id,
                         Some(("openai-export", PROFILE_OPENAI_MAPPING_V1)),
@@ -1976,7 +2110,7 @@ impl<'a, W: Write> IntakeRunner<'a, W> {
                 }
                 if let Some(m) = zip_members.iter().find(|m| m.name == *name) {
                     let assoc = lookup_library_assoc(&associations, name);
-                    self.ingest_zip_asset_member(path, m, &container_id, assoc.as_ref())?;
+                    self.ingest_zip_asset_member(&mut archive, m, &container_id, assoc.as_ref())?;
                 } else {
                     self.collection_gaps.push(CollectionGap {
                         container_id: container_id.clone(),
@@ -2044,7 +2178,12 @@ impl<'a, W: Write> IntakeRunner<'a, W> {
                     continue;
                 }
                 if is_json_member(&m.name) {
-                    self.ingest_zip_json_member(path, m, &container_id, mapping_route_hint)?;
+                    self.ingest_zip_json_member(
+                        &mut archive,
+                        m,
+                        &container_id,
+                        mapping_route_hint,
+                    )?;
                 } else if m.name.ends_with(".dat") {
                     dat_members.push(m);
                 } else if matches!(
@@ -2131,7 +2270,7 @@ impl<'a, W: Write> IntakeRunner<'a, W> {
                     return Ok(());
                 }
                 let assoc = lookup_library_assoc(&associations, &m.name);
-                self.ingest_zip_asset_member(path, m, &container_id, assoc.as_ref())?;
+                self.ingest_zip_asset_member(&mut archive, m, &container_id, assoc.as_ref())?;
             }
         }
         Ok(())
@@ -2140,23 +2279,20 @@ impl<'a, W: Write> IntakeRunner<'a, W> {
     #[cfg(feature = "zip")]
     fn ingest_zip_json_member(
         &mut self,
-        archive_path: &Path,
+        archive: &mut ZipArchive<SharedZipFile>,
         member: &ZipMemberInfo,
         container_id: &str,
         forced_route: Option<(&'static str, &'static str)>,
     ) -> Result<()> {
-        let file = crate::backend::open_regular_file(archive_path)?;
-        let mut archive = ZipArchive::new(file)?;
+        let mut span_archive = archive.clone();
+        let fallback_archive = archive.clone();
         let entry = archive.by_index(member.index)?;
         let limits = StreamLimits {
             max_record_bytes: self.options.max_record_bytes,
             scan_remaining: None,
             decoded_remaining: self.decoded_remaining,
         };
-        let mut span_source = ZipSpanSource {
-            archive_path: archive_path.to_path_buf(),
-            member_index: member.index,
-        };
+        let mut span_source = ZipSpanSource::new(&mut span_archive, fallback_archive, member.index);
         let container_id_owned = container_id.to_owned();
         let member_name = member.name.clone();
         let mut wrapped_decomposed = false;
@@ -2190,15 +2326,13 @@ impl<'a, W: Write> IntakeRunner<'a, W> {
     #[cfg(feature = "zip")]
     fn ingest_zip_asset_member(
         &mut self,
-        archive_path: &Path,
+        archive: &mut ZipArchive<SharedZipFile>,
         member: &ZipMemberInfo,
         container_id: &str,
         assoc: Option<&LibraryFileAssoc>,
     ) -> Result<()> {
         // Compute exact SHA-256 and sniff media prefix in one bounded streaming pass.
         let (size, sha256, prefix) = {
-            let file = crate::backend::open_regular_file(archive_path)?;
-            let mut archive = ZipArchive::new(file)?;
             let mut entry = archive.by_index(member.index)?;
             match hash_and_sniff_bounded(
                 &mut entry,
@@ -2228,8 +2362,6 @@ impl<'a, W: Write> IntakeRunner<'a, W> {
         let (detected_kind, detected_media) = detect_media_from_bytes(&prefix);
 
         if detected_media == "application/json" && size <= MAX_REPORT_JSON_BYTES {
-            let file = crate::backend::open_regular_file(archive_path)?;
-            let mut archive = ZipArchive::new(file)?;
             let mut entry = archive.by_index(member.index)?;
             if let BoundedRead::Ok(bytes) = read_bounded_with_budgets(
                 &mut entry,
@@ -2317,8 +2449,6 @@ impl<'a, W: Write> IntakeRunner<'a, W> {
             asset_kind: Some(asset_kind.clone()),
             media_type: Some(detected_media.to_owned()),
         };
-        let file = crate::backend::open_regular_file(archive_path)?;
-        let mut archive = ZipArchive::new(file)?;
         let mut entry = archive.by_index(member.index)?;
         self.writer.write_object_reader(&header, &mut entry)?;
         self.member_digests.push(MemberDigest {
@@ -2380,6 +2510,10 @@ trait SpanSource {
         self.copy_span(span, &mut sink)?;
         Ok(hex_sha256(&sink.hasher.finalize()))
     }
+
+    fn hash_spans_sequential(&mut self, spans: &[ByteSpan]) -> Result<Vec<String>> {
+        spans.iter().map(|&span| self.hash_span(span)).collect()
+    }
 }
 
 fn write_span_object<W: Write>(
@@ -2408,39 +2542,198 @@ impl Write for HashWriter {
 
 struct FileSpanSource {
     path: PathBuf,
+    file: Option<File>,
 }
 
 impl SpanSource for FileSpanSource {
     fn copy_span(&mut self, span: ByteSpan, dst: &mut dyn Write) -> Result<()> {
-        let mut reopen = crate::backend::open_regular_file(&self.path)?;
-        reopen.seek(SeekFrom::Start(span.start))?;
-        let mut limited = reopen.take(span.end - span.start);
+        if self.file.is_none() {
+            self.file = Some(crate::backend::open_regular_file(&self.path)?);
+        }
+        let file = self.file.as_mut().expect("opened file span source");
+        file.seek(SeekFrom::Start(span.start))?;
+        let mut limited = file.take(span.end - span.start);
         copy_chunks(&mut limited, dst)?;
         Ok(())
     }
 }
 
 #[cfg(feature = "zip")]
-struct ZipSpanSource {
-    archive_path: PathBuf,
-    member_index: usize,
+struct SharedZipFileInner {
+    file: File,
+    actual_pos: u64,
+}
+
+/// Cloneable `Read + Seek` handle over a single open ZIP file so `ZipArchive`
+/// clones share the parsed central directory without reopening or re-parsing.
+#[cfg(feature = "zip")]
+#[derive(Clone)]
+struct SharedZipFile {
+    inner: Arc<Mutex<SharedZipFileInner>>,
+    pos: u64,
+    len: u64,
 }
 
 #[cfg(feature = "zip")]
-impl SpanSource for ZipSpanSource {
+impl SharedZipFile {
+    fn new(file: File) -> io::Result<Self> {
+        let len = file.metadata()?.len();
+        Ok(Self {
+            inner: Arc::new(Mutex::new(SharedZipFileInner {
+                file,
+                actual_pos: 0,
+            })),
+            pos: 0,
+            len,
+        })
+    }
+}
+
+#[cfg(feature = "zip")]
+impl Read for SharedZipFile {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| io::Error::other("ZIP file lock poisoned"))?;
+        if guard.actual_pos != self.pos {
+            guard.file.seek(SeekFrom::Start(self.pos))?;
+            guard.actual_pos = self.pos;
+        }
+        match guard.file.read(buf) {
+            Ok(n) => {
+                self.pos = self.pos.saturating_add(n as u64);
+                guard.actual_pos = self.pos;
+                Ok(n)
+            }
+            Err(err) => {
+                guard.actual_pos = u64::MAX;
+                Err(err)
+            }
+        }
+    }
+}
+
+#[cfg(feature = "zip")]
+impl Seek for SharedZipFile {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        let target = match pos {
+            SeekFrom::Start(offset) => i128::from(offset),
+            SeekFrom::End(delta) => i128::from(self.len) + i128::from(delta),
+            SeekFrom::Current(delta) => i128::from(self.pos) + i128::from(delta),
+        };
+        if target < 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid seek to a negative position",
+            ));
+        }
+        self.pos = u64::try_from(target).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "invalid seek past u64::MAX")
+        })?;
+        Ok(self.pos)
+    }
+}
+
+#[cfg(feature = "zip")]
+enum ZipCursor<'a> {
+    Closed,
+    Unopened(&'a mut ZipArchive<SharedZipFile>),
+    Open {
+        entry: Box<zip::read::ZipFile<'a>>,
+        pos: u64,
+    },
+}
+
+#[cfg(feature = "zip")]
+struct ZipSpanSource<'a> {
+    cursor: ZipCursor<'a>,
+    fallback_archive: ZipArchive<SharedZipFile>,
+    member_index: usize,
+    #[cfg(test)]
+    rewinds: usize,
+}
+
+#[cfg(feature = "zip")]
+impl<'a> ZipSpanSource<'a> {
+    fn new(
+        cursor_archive: &'a mut ZipArchive<SharedZipFile>,
+        fallback_archive: ZipArchive<SharedZipFile>,
+        member_index: usize,
+    ) -> Self {
+        Self {
+            cursor: ZipCursor::Unopened(cursor_archive),
+            fallback_archive,
+            member_index,
+            #[cfg(test)]
+            rewinds: 0,
+        }
+    }
+}
+
+#[cfg(feature = "zip")]
+impl SpanSource for ZipSpanSource<'_> {
     fn copy_span(&mut self, span: ByteSpan, dst: &mut dyn Write) -> Result<()> {
-        let reopen = crate::backend::open_regular_file(&self.archive_path)?;
-        let mut archive = ZipArchive::new(reopen)?;
-        let mut entry = archive.by_index(self.member_index)?;
+        if matches!(self.cursor, ZipCursor::Unopened(_)) {
+            if let ZipCursor::Unopened(archive) =
+                std::mem::replace(&mut self.cursor, ZipCursor::Closed)
+            {
+                let entry = ZipArchive::by_index(archive, self.member_index)?;
+                self.cursor = ZipCursor::Open {
+                    entry: Box::new(entry),
+                    pos: 0,
+                };
+            }
+        }
+        if let ZipCursor::Open { entry, pos } = &mut self.cursor {
+            if span.start >= *pos {
+                let delta = span.start - *pos;
+                if delta > 0 {
+                    skip_exact(entry.as_mut(), delta)?;
+                }
+                let mut limited = entry.as_mut().take(span.end - span.start);
+                copy_chunks(&mut limited, dst)?;
+                *pos = span.end;
+                return Ok(());
+            }
+        }
+        #[cfg(test)]
+        {
+            self.rewinds += 1;
+        }
+        let mut entry = self.fallback_archive.by_index(self.member_index)?;
         skip_exact(&mut entry, span.start)?;
         let mut limited = entry.take(span.end - span.start);
         copy_chunks(&mut limited, dst)?;
         Ok(())
     }
+
+    fn hash_spans_sequential(&mut self, spans: &[ByteSpan]) -> Result<Vec<String>> {
+        let monotonic = spans.windows(2).all(|w| w[1].start >= w[0].end);
+        if !monotonic {
+            return spans.iter().map(|&span| self.hash_span(span)).collect();
+        }
+        let mut entry = self.fallback_archive.by_index(self.member_index)?;
+        let mut pos = 0u64;
+        let mut out = Vec::with_capacity(spans.len());
+        for &span in spans {
+            if span.start > pos {
+                skip_exact(&mut entry, span.start - pos)?;
+            }
+            let mut sink = HashWriter {
+                hasher: Sha256::new(),
+            };
+            let mut limited = (&mut entry).take(span.end - span.start);
+            copy_chunks(&mut limited, &mut sink)?;
+            pos = span.end;
+            out.push(hex_sha256(&sink.hasher.finalize()));
+        }
+        Ok(out)
+    }
 }
 
 fn copy_chunks<R: Read>(reader: &mut R, dst: &mut dyn Write) -> io::Result<u64> {
-    let mut buf = [0u8; 256 * 1024];
+    let mut buf = vec![0u8; 256 * 1024];
     let mut total = 0u64;
     loop {
         let n = reader.read(&mut buf)?;
@@ -2576,7 +2869,7 @@ fn hash_and_sniff_bounded<R: Read>(
 ) -> Result<BoundedHash> {
     let mut hasher = Sha256::new();
     let mut prefix = Vec::with_capacity(sniff_limit.min(32 * 1024));
-    let mut buf = [0u8; 64 * 1024];
+    let mut buf = vec![0u8; 64 * 1024];
     let mut total = 0u64;
     loop {
         let exhausted = if *scan_remaining == Some(0) {
@@ -2633,7 +2926,7 @@ fn hash_and_sniff_bounded<R: Read>(
 
 #[cfg(feature = "zip")]
 fn skip_exact<R: Read>(reader: &mut R, mut to_skip: u64) -> io::Result<()> {
-    let mut buf = [0u8; 256 * 1024];
+    let mut buf = vec![0u8; 256 * 1024];
     while to_skip > 0 {
         let want = to_skip.min(buf.len() as u64) as usize;
         let n = reader.read(&mut buf[..want])?;
@@ -2670,7 +2963,11 @@ fn read_file_prefix(path: &Path, limit: usize) -> Result<Vec<u8>> {
 }
 
 #[cfg(feature = "zip")]
-fn read_zip_prefix(archive: &mut ZipArchive<File>, index: usize, limit: usize) -> Result<Vec<u8>> {
+fn read_zip_prefix<R: Read + Seek>(
+    archive: &mut ZipArchive<R>,
+    index: usize,
+    limit: usize,
+) -> Result<Vec<u8>> {
     let mut entry = archive.by_index(index)?;
     let mut buf = Vec::with_capacity(limit.min(32 * 1024));
     (&mut entry).take(limit as u64).read_to_end(&mut buf)?;
@@ -3125,5 +3422,52 @@ mod tests {
             .gaps
             .iter()
             .any(|g| g.reason == "record-bytes-bound"));
+    }
+
+    #[cfg(feature = "zip")]
+    #[test]
+    fn zip_span_source_reads_contiguous_spans_without_rewinding() {
+        let temp = TempDir::new().unwrap();
+        let zip_path = temp.path().join("spans.zip");
+        let payload = b"0123456789abcdefghijKLMNOPQRSTUVWXYZ";
+        {
+            let file = fs::File::create(&zip_path).unwrap();
+            let mut writer = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default();
+            writer.start_file("data.json", opts).unwrap();
+            writer.write_all(payload).unwrap();
+            writer.finish().unwrap();
+        }
+        let shared = SharedZipFile::new(fs::File::open(&zip_path).unwrap()).unwrap();
+        let mut cursor_archive = ZipArchive::new(shared).unwrap();
+        let fallback_archive = cursor_archive.clone();
+        let mut source = ZipSpanSource::new(&mut cursor_archive, fallback_archive, 0);
+
+        let spans = [
+            ByteSpan { start: 0, end: 10 },
+            ByteSpan { start: 10, end: 20 },
+            ByteSpan { start: 25, end: 36 },
+        ];
+        for span in spans {
+            let mut out = Vec::new();
+            source.copy_span(span, &mut out).unwrap();
+            assert_eq!(out, &payload[span.start as usize..span.end as usize]);
+        }
+        assert_eq!(source.rewinds, 0, "ascending spans must not rewind");
+
+        let seq_hashes = source.hash_spans_sequential(&spans).unwrap();
+        for (span, digest) in spans.iter().zip(seq_hashes.iter()) {
+            let expected = hex_sha256(&Sha256::digest(
+                &payload[span.start as usize..span.end as usize],
+            ));
+            assert_eq!(digest, &expected);
+        }
+
+        let mut rewound = Vec::new();
+        source
+            .copy_span(ByteSpan { start: 4, end: 12 }, &mut rewound)
+            .unwrap();
+        assert_eq!(rewound, &payload[4..12]);
+        assert_eq!(source.rewinds, 1);
     }
 }
