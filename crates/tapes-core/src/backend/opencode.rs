@@ -1916,13 +1916,28 @@ fn database_part_row() -> String {
                      WHEN length(json_extract(data, '$.state.content')) <= {MAX_DB_TOOL_CHARS} \
                      THEN json_extract(data, '$.state.content') \
                      ELSE substr(json_extract(data, '$.state.content'), 1, {MAX_DB_TOOL_CHARS}) \
+                 END, \
+                 'metadata', CASE \
+                     WHEN json_type(data, '$.state.metadata') = 'object' \
+                     THEN json_object( \
+                         'exit', json_extract(data, '$.state.metadata.exit'), \
+                         'filepath', substr(json_extract(data, '$.state.metadata.filepath'), 1, {MAX_DB_TOOL_CHARS}), \
+                         'diff', substr(json_extract(data, '$.state.metadata.diff'), 1, {MAX_DB_TOOL_CHARS}), \
+                         'filediff', CASE \
+                             WHEN json_extract(data, '$.state.metadata.filediff.file') IS NOT NULL \
+                             THEN json_object('file', substr(json_extract(data, '$.state.metadata.filediff.file'), 1, {MAX_DB_TOOL_CHARS})) \
+                         END) \
                  END), \
              'truncated', \
                  length(json_extract(data, '$.state.input')) > {MAX_DB_TOOL_CHARS} OR \
                  length(json_extract(data, '$.state.output')) > {MAX_DB_TOOL_CHARS} OR \
                  length(json_extract(data, '$.state.error')) > {MAX_DB_TOOL_CHARS} OR \
                  length(json_extract(data, '$.state.content')) > {MAX_DB_TOOL_CHARS}, \
-             'time', json_extract(data, '$.time')) \
+             'time', CASE \
+                 WHEN json_type(data, '$.time') = 'object' \
+                 THEN json_extract(data, '$.time') \
+                 ELSE json_extract(data, '$.state.time') \
+             END) \
              ELSE json_object('type', json_extract(data, '$.type')) END END) AS row"
     )
 }
@@ -2873,7 +2888,10 @@ fn parse_message(message: &Value) -> Vec<Turn> {
         .into_iter()
         .flatten()
         .filter_map(|part| {
-            let ts = epoch_millis(&part["time"]["created"]).or(message_ts);
+            let ts = epoch_millis(&part["time"]["created"])
+                .or_else(|| epoch_millis(&part["time"]["start"]))
+                .or_else(|| epoch_millis(&part["state"]["time"]["start"]))
+                .or(message_ts);
             let native_kind = part["type"].as_str()?;
             let (role, text, tool, parts, coverage) = match native_kind {
                 "text" => (
@@ -2970,6 +2988,7 @@ fn parse_message(message: &Value) -> Vec<Turn> {
 fn opencode_tool_event(part: &Value) -> ToolEvent {
     let state = &part["state"];
     let status = state["status"].as_str().map(str::to_owned);
+    let exit = state["metadata"]["exit"].as_i64();
     let output = if status.as_deref() == Some("error") {
         ["error", "output", "content"]
             .into_iter()
@@ -2987,6 +3006,13 @@ fn opencode_tool_event(part: &Value) -> ToolEvent {
     .into_iter()
     .find(|value| !value.is_null())
     .unwrap_or(&Value::Null);
+    let finished = matches!(status.as_deref(), Some("completed" | "error" | "failed"));
+    let succeeded = match (status.as_deref(), exit) {
+        (Some("error" | "failed"), _) => Some(false),
+        (_, Some(code)) => Some(code == 0),
+        (Some("completed"), None) => Some(true),
+        _ => None,
+    };
     ToolEvent {
         kind: EventKind::ToolCall,
         subtype: "tool".to_owned(),
@@ -3005,13 +3031,16 @@ fn opencode_tool_event(part: &Value) -> ToolEvent {
             part["name"].as_str().or_else(|| part["tool"].as_str()),
             &state["input"],
         ),
-        returned_read: Some(crate::event::returned_read(
-            returned,
-            status.as_deref().map(|status| status == "completed"),
-        )),
-        commit_scan: None,
-        edit_scan: None,
-        completed_ts: epoch_millis(&part["time"]["completed"]),
+        returned_read: Some(crate::event::returned_read(returned, succeeded)),
+        commit_scan: finished
+            .then(|| crate::commit_observations::opencode_scan(status.as_deref(), state, returned))
+            .flatten(),
+        edit_scan: finished
+            .then(|| crate::edit_observations::EditScan::opencode(status.as_deref(), state)),
+        completed_ts: epoch_millis(&part["time"]["completed"])
+            .or_else(|| epoch_millis(&part["time"]["end"]))
+            .or_else(|| epoch_millis(&state["time"]["completed"]))
+            .or_else(|| epoch_millis(&state["time"]["end"])),
         invocations: crate::event::invocations_from_tool(
             part["name"].as_str().or_else(|| part["tool"].as_str()),
             &state["input"],
@@ -3019,7 +3048,7 @@ fn opencode_tool_event(part: &Value) -> ToolEvent {
         ),
         artifact_references: crate::event::artifact_references(&state["input"]),
         artifact_consumptions: Vec::new(),
-        exit: None,
+        exit,
         self_contained: false,
     }
 }
@@ -3424,5 +3453,343 @@ mod tests {
         });
         assert_eq!(truncated.session.launch, None);
         assert_eq!(truncated.turns[0].origin, None);
+    }
+
+    #[test]
+    fn opencode_events_observe_commits_and_edits_and_reject_nonzero_exit() {
+        use crate::commit_observations::CommitFound;
+        use crate::edit_observations::{EditOp, EditShape};
+        use crate::git_reader::line_digest;
+
+        let query = database_part_row();
+        assert!(query.contains("$.state.metadata.exit"));
+        assert!(query.contains("$.state.metadata.filepath"));
+        assert!(query.contains("$.state.metadata.diff"));
+        assert!(query.contains("$.state.metadata.filediff.file"));
+        assert!(query.contains("$.state.time"));
+
+        let session = parse_database_session(&json!({
+            "id": "ses_obs_test",
+            "directory": "/work/repo"
+        }))
+        .unwrap();
+
+        let part_rows = vec![
+            json!({
+                "id": "prt_bash_ok",
+                "message_id": "msg_1",
+                "time_created": 1784663101000_i64,
+                "data": {
+                    "type": "tool",
+                    "tool": "bash",
+                    "callID": "call_bash_ok",
+                    "state": {
+                        "status": "completed",
+                        "input": {"command": "git commit -m 'feat: opencode obs'"},
+                        "output": "[main 9f8e7d6] feat: opencode obs\n",
+                        "metadata": {"exit": 0}
+                    },
+                    "time": {"start": 1784663101000_i64, "end": 1784663101500_i64}
+                }
+            }),
+            json!({
+                "id": "prt_bash_fail",
+                "message_id": "msg_1",
+                "time_created": 1784663102000_i64,
+                "data": {
+                    "type": "tool",
+                    "tool": "bash",
+                    "callID": "call_bash_fail",
+                    "state": {
+                        "status": "completed",
+                        "input": {"command": "git commit -m 'feat: rejected'"},
+                        "output": "pre-commit hook failed\n",
+                        "metadata": {"exit": 1}
+                    },
+                    "time": {"start": 1784663102000_i64, "end": 1784663102500_i64}
+                }
+            }),
+            json!({
+                "id": "prt_bash_sed_fail",
+                "message_id": "msg_1",
+                "time_created": 1784663103000_i64,
+                "data": {
+                    "type": "tool",
+                    "tool": "bash",
+                    "callID": "call_bash_sed_fail",
+                    "state": {
+                        "status": "completed",
+                        "input": {"command": "sed -i 's/a/b/' /work/repo/src/lib.rs"},
+                        "output": "sed: failed\n",
+                        "metadata": {"exit": 1}
+                    },
+                    "time": {"start": 1784663103000_i64, "end": 1784663103500_i64}
+                }
+            }),
+            json!({
+                "id": "prt_edit_camel",
+                "message_id": "msg_1",
+                "time_created": 1784663104000_i64,
+                "data": {
+                    "type": "tool",
+                    "tool": "edit",
+                    "callID": "call_edit_camel",
+                    "state": {
+                        "status": "completed",
+                        "input": {
+                            "filePath": "/work/repo/src/edit.rs",
+                            "oldString": "let before = 1;",
+                            "newString": "let after = 2;"
+                        },
+                        "output": "Edit applied successfully."
+                    },
+                    "time": {"start": 1784663104000_i64, "end": 1784663104500_i64}
+                }
+            }),
+            json!({
+                "id": "prt_write_fallback",
+                "message_id": "msg_1",
+                "time_created": 1784663105000_i64,
+                "data": {
+                    "type": "tool",
+                    "tool": "write",
+                    "callID": "call_write_fallback",
+                    "state": {
+                        "status": "completed",
+                        "input": {
+                            "content": "pub fn written_via_meta() {}\n"
+                        },
+                        "output": "Wrote file successfully.",
+                        "metadata": {"filepath": "/work/repo/src/written.rs"}
+                    },
+                    "time": {"start": 1784663105000_i64, "end": 1784663105500_i64}
+                }
+            }),
+            json!({
+                "id": "prt_edit_fallback",
+                "message_id": "msg_1",
+                "time_created": 1784663106000_i64,
+                "data": {
+                    "type": "tool",
+                    "tool": "edit",
+                    "callID": "call_edit_fallback",
+                    "state": {
+                        "status": "completed",
+                        "input": {
+                            "oldString": "fn old_meta() {}",
+                            "newString": "fn new_meta() {}"
+                        },
+                        "output": "Edit applied successfully.",
+                        "metadata": {"filepath": "/work/repo/src/meta_edit.rs"}
+                    },
+                    "time": {"start": 1784663106000_i64, "end": 1784663106500_i64}
+                }
+            }),
+        ];
+
+        let grouped = group_parts(part_rows);
+        let parts = grouped.by_message.get("msg_1").unwrap().clone();
+        let message_row = json!({
+            "id": "msg_1",
+            "time_created": 1784663101000_i64,
+            "data": {
+                "role": "assistant",
+                "time": {"created": 1784663101000_i64},
+                "modelID": "kimi-k3",
+                "variant": "high"
+            }
+        });
+        let message = database_message(&message_row, parts).unwrap().unwrap();
+        let transcript = parse_transcript(session, &[message], usize::MAX, Vec::new(), |_, _| {
+            Truncation::default()
+        });
+        let events = event::project(transcript, usize::MAX);
+        assert_eq!(events.pairs.complete, 6);
+        assert_eq!(events.pairs.incomplete, 0);
+
+        let commits: Vec<_> = events
+            .events
+            .iter()
+            .filter_map(|record| record.commits.as_ref())
+            .collect();
+        assert_eq!(commits.len(), 1);
+        assert!(!commits[0].created_unnamed);
+        assert_eq!(commits[0].observations.len(), 1);
+        assert_eq!(commits[0].observations[0].sha, "9f8e7d6");
+        assert!(commits[0].observations[0].created);
+        assert_eq!(commits[0].observations[0].branch.as_deref(), Some("main"));
+        assert_eq!(
+            commits[0].observations[0].subject.as_deref(),
+            Some("feat: opencode obs")
+        );
+        assert_eq!(commits[0].observations[0].found, CommitFound::SummaryLine);
+        assert!(commits[0].observations[0].at.is_some());
+
+        let failed_commit = events
+            .events
+            .iter()
+            .find(|record| {
+                record.event.kind == EventKind::ToolResult
+                    && record.event.call_id.as_deref() == Some("call_bash_fail")
+            })
+            .unwrap();
+        assert_eq!(failed_commit.event.exit, Some(1));
+        assert!(failed_commit.commits.is_none());
+
+        let failed_sed = events
+            .events
+            .iter()
+            .find(|record| {
+                record.event.kind == EventKind::ToolResult
+                    && record.event.call_id.as_deref() == Some("call_bash_sed_fail")
+            })
+            .unwrap();
+        assert_eq!(failed_sed.event.exit, Some(1));
+        assert!(failed_sed.edits.is_none());
+
+        let edits: Vec<_> = events
+            .events
+            .iter()
+            .filter_map(|record| record.edits.as_ref())
+            .collect();
+        assert_eq!(edits.len(), 3);
+
+        assert_eq!(edits[0].observations[0].path, "/work/repo/src/edit.rs");
+        assert_eq!(edits[0].observations[0].op, EditOp::Edit);
+        assert_eq!(edits[0].observations[0].source.tool, "edit");
+        assert_eq!(edits[0].observations[0].source.shape, EditShape::OldNew);
+        assert_eq!(
+            edits[0].observations[0].added,
+            line_digest("let after = 2;")
+                .into_iter()
+                .collect::<Vec<_>>()
+        );
+        assert!(edits[0].observations[0].at.is_some());
+
+        assert_eq!(edits[1].observations[0].path, "/work/repo/src/written.rs");
+        assert_eq!(edits[1].observations[0].op, EditOp::Write);
+        assert_eq!(edits[1].observations[0].source.tool, "write");
+        assert_eq!(edits[1].observations[0].source.shape, EditShape::Content);
+        assert_eq!(
+            edits[1].observations[0].added,
+            line_digest("pub fn written_via_meta() {}")
+                .into_iter()
+                .collect::<Vec<_>>()
+        );
+        assert!(edits[1].observations[0].at.is_some());
+
+        assert_eq!(edits[2].observations[0].path, "/work/repo/src/meta_edit.rs");
+        assert_eq!(edits[2].observations[0].op, EditOp::Edit);
+        assert_eq!(edits[2].observations[0].source.tool, "edit");
+        assert_eq!(edits[2].observations[0].source.shape, EditShape::OldNew);
+        assert_eq!(
+            edits[2].observations[0].added,
+            line_digest("fn new_meta() {}")
+                .into_iter()
+                .collect::<Vec<_>>()
+        );
+        assert!(edits[2].observations[0].at.is_some());
+    }
+
+    #[test]
+    fn database_part_row_projects_metadata_and_state_time_in_sqlite() {
+        if !Command::new("sqlite3")
+            .arg("--version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("opencode.db");
+        let setup = concat!(
+            "CREATE TABLE part (id TEXT, message_id TEXT, session_id TEXT, time_created INTEGER, data TEXT);\n",
+            "INSERT INTO part VALUES ('prt_1', 'msg_1', 'ses_1', 1784663101000, '{\"type\":\"tool\",\"tool\":\"bash\",\"callID\":\"call_1\",\"state\":{\"status\":\"completed\",\"input\":{\"command\":\"git commit -m x\"},\"output\":\"hook failed\",\"metadata\":{\"exit\":1},\"time\":{\"start\":1784663101000,\"end\":1784663101900}}}');\n",
+            "INSERT INTO part VALUES ('prt_2', 'msg_1', 'ses_1', 1784663102000, '{\"type\":\"tool\",\"tool\":\"write\",\"callID\":\"call_2\",\"state\":{\"status\":\"completed\",\"input\":{\"content\":\"fn ok() {}\\n\"},\"output\":\"ok\",\"metadata\":{\"filepath\":\"/work/repo/src/ok.rs\"},\"time\":{\"start\":1784663102000,\"end\":1784663102900}}}');\n",
+        );
+        let init = Command::new("sqlite3")
+            .args(["-init", "/dev/null", "-batch", "-bail"])
+            .arg(&db)
+            .arg(setup)
+            .output()
+            .unwrap();
+        assert!(
+            init.status.success(),
+            "{}",
+            String::from_utf8_lossy(&init.stderr)
+        );
+
+        let sql = format!(
+            "SELECT {} FROM part WHERE session_id = 'ses_1' ORDER BY time_created, id;",
+            database_part_row()
+        );
+        let out = Command::new("sqlite3")
+            .args([
+                "-init",
+                "/dev/null",
+                "-readonly",
+                "-batch",
+                "-list",
+                "-header",
+            ])
+            .arg(&db)
+            .arg(&sql)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let text = String::from_utf8(out.stdout).unwrap();
+        let rows = strict_database_rows(parse_database_rows_lossy(&text).unwrap()).unwrap();
+        let grouped = group_parts(rows);
+        let parts = grouped.by_message.get("msg_1").unwrap().clone();
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0]["state"]["metadata"]["exit"], 1);
+        assert_eq!(parts[0]["time"]["end"], 1784663101900_i64);
+        assert_eq!(
+            parts[1]["state"]["metadata"]["filepath"],
+            "/work/repo/src/ok.rs"
+        );
+        assert_eq!(parts[1]["time"]["end"], 1784663102900_i64);
+
+        let message_row = json!({
+            "id": "msg_1",
+            "time_created": 1784663101000_i64,
+            "data": {"role": "assistant", "time": {"created": 1784663101000_i64}}
+        });
+        let message = database_message(&message_row, parts).unwrap().unwrap();
+        let session = parse_database_session(&json!({"id": "ses_1"})).unwrap();
+        let transcript = parse_transcript(session, &[message], usize::MAX, Vec::new(), |_, _| {
+            Truncation::default()
+        });
+        let events = event::project(transcript, usize::MAX);
+        let failed = events
+            .events
+            .iter()
+            .find(|r| {
+                r.event.kind == EventKind::ToolResult
+                    && r.event.call_id.as_deref() == Some("call_1")
+            })
+            .unwrap();
+        assert_eq!(failed.event.exit, Some(1));
+        assert!(failed.commits.is_none());
+        assert!(failed.ts.is_some());
+
+        let wrote = events
+            .events
+            .iter()
+            .find(|r| {
+                r.event.kind == EventKind::ToolResult
+                    && r.event.call_id.as_deref() == Some("call_2")
+            })
+            .unwrap();
+        let edits = wrote.edits.as_ref().unwrap();
+        assert_eq!(edits.observations.len(), 1);
+        assert_eq!(edits.observations[0].path, "/work/repo/src/ok.rs");
+        assert!(edits.observations[0].at.is_some());
     }
 }

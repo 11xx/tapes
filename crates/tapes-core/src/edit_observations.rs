@@ -508,9 +508,8 @@ impl EditScan {
 
     /// An Antigravity tool result: reads any exit code header before falling
     /// back to the step's status (`DONE` / `ERROR`).
-    #[allow(dead_code)]
     pub(crate) fn antigravity(status: Option<&str>, text: &str) -> Self {
-        let stated = text.lines().take(6).find_map(|line| {
+        let stated = text.lines().take(8).find_map(|line| {
             line.strip_prefix("Command exited with code ")
                 .or_else(|| line.strip_prefix("Exit code: "))
                 .or_else(|| line.strip_prefix("Process exited with code "))
@@ -526,8 +525,8 @@ impl EditScan {
     }
 
     /// An OpenCode tool result from its state object (`status`, optional
-    /// `metadata.exit`, and optional `metadata.diff` / `metadata.filediff`).
-    #[allow(dead_code)]
+    /// `metadata.exit`, optional `metadata.filepath`, and optional
+    /// `metadata.diff` / `metadata.filediff`).
     pub(crate) fn opencode(status: Option<&str>, state: &Value) -> Self {
         let exit = state["metadata"]["exit"].as_i64();
         let outcome = match (status, exit) {
@@ -549,6 +548,11 @@ impl EditScan {
             let path = state["metadata"]["filediff"]["file"]
                 .as_str()
                 .filter(|path| !path.is_empty())
+                .or_else(|| {
+                    state["metadata"]["filepath"]
+                        .as_str()
+                        .filter(|path| !path.is_empty())
+                })
                 .or_else(|| (plus_paths.len() == 1).then_some(plus_paths[0]));
             if let Some(path) = path {
                 scan.drafts.extend(FileDraft::new(
@@ -557,6 +561,65 @@ impl EditScan {
                     EditShape::UnifiedDiff,
                     Lines::unified(diff),
                 ));
+            }
+        } else if let Some(path) = state["metadata"]["filepath"]
+            .as_str()
+            .filter(|path| !path.is_empty())
+        {
+            let parsed_input;
+            let input = match &state["input"] {
+                Value::Object(_) => Some(&state["input"]),
+                Value::String(raw) => {
+                    parsed_input = serde_json::from_str::<Value>(raw).ok();
+                    parsed_input.as_ref().filter(|v| v.is_object())
+                }
+                _ => None,
+            };
+            if let Some(input) = input {
+                if let Some(edits) = input["edits"].as_array() {
+                    let lines = sum(edits.iter().map(|edit| {
+                        let old = edit["oldText"]
+                            .as_str()
+                            .or_else(|| edit["oldString"].as_str())
+                            .or_else(|| edit["old_string"].as_str())
+                            .unwrap_or_default();
+                        let new = edit["newText"]
+                            .as_str()
+                            .or_else(|| edit["newString"].as_str())
+                            .or_else(|| edit["new_string"].as_str())
+                            .unwrap_or_default();
+                        Lines::old_new(old, new)
+                    }));
+                    scan.drafts.extend(FileDraft::new(
+                        path,
+                        EditOp::Edit,
+                        EditShape::OldNew,
+                        lines,
+                    ));
+                } else if let Some((old, new)) = input["oldString"]
+                    .as_str()
+                    .zip(input["newString"].as_str())
+                    .or_else(|| input["oldText"].as_str().zip(input["newText"].as_str()))
+                    .or_else(|| {
+                        input["old_string"]
+                            .as_str()
+                            .zip(input["new_string"].as_str())
+                    })
+                {
+                    scan.drafts.extend(FileDraft::new(
+                        path,
+                        EditOp::Edit,
+                        EditShape::OldNew,
+                        Lines::old_new(old, new),
+                    ));
+                } else if let Some(content) = input["content"].as_str() {
+                    scan.drafts.extend(FileDraft::new(
+                        path,
+                        EditOp::Write,
+                        EditShape::Content,
+                        Lines::content(content),
+                    ));
+                }
             }
         }
         scan

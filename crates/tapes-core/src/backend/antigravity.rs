@@ -1612,9 +1612,14 @@ fn read_turns(record: &Value) -> Vec<Turn> {
                 TurnKind::Reasoning,
                 "thinking",
             ));
+            let base_step = record["step_index"].as_u64();
             if let Some(calls) = record["tool_calls"].as_array() {
                 for (index, call) in calls.iter().enumerate() {
                     if let Some(name) = call["name"].as_str().filter(|name| !name.is_empty()) {
+                        let call_id = base_step
+                            .and_then(|step| step.checked_add(1))
+                            .and_then(|step| step.checked_add(index as u64))
+                            .map(|target| format!("step-{target}"));
                         let mut turn = turn(record, Role::Tool, TurnKind::Tool, call.to_string());
                         turn.parts.push(tool_part(
                             call,
@@ -1622,13 +1627,10 @@ fn read_turns(record: &Value) -> Vec<Turn> {
                             "tool-call",
                         ));
                         turn.coverage = Some(tool_coverage());
-                        turn.tool = Some(tool_event(
-                            EventKind::ToolCall,
-                            "PLANNER_RESPONSE",
-                            Some(name.to_owned()),
-                            None,
+                        turn.tool = Some(antigravity_call_event(
+                            name.to_owned(),
+                            call_id,
                             Bounded::retaining_value(&call["args"]),
-                            None,
                         ));
                         turns.push(turn);
                     }
@@ -1642,14 +1644,17 @@ fn read_turns(record: &Value) -> Vec<Turn> {
                     .parts
                     .push(tool_part(&record["content"], "content", "tool-result"));
                 result.coverage = Some(tool_coverage());
-                // A generic step's payload carries no call ID or tool name.
-                result.tool = Some(tool_event(
-                    EventKind::ToolResult,
-                    "GENERIC",
-                    None,
-                    record["status"].as_str().map(str::to_owned),
-                    None,
-                    Some(Bounded::from_text(text)),
+                // Antigravity generic result steps follow their planner's
+                // tool_calls in consecutive step_index order without carrying
+                // a separate call ID or tool name.
+                let call_id = record["step_index"]
+                    .as_u64()
+                    .map(|step| format!("step-{step}"));
+                result.tool = Some(antigravity_result_event(
+                    call_id,
+                    record["status"].as_str(),
+                    record["exit_code"].as_i64(),
+                    text,
                 ));
                 turns.push(result);
             }
@@ -1722,27 +1727,59 @@ fn is_antigravity_uuid_v4(id: &str) -> bool {
         })
 }
 
-fn tool_event(
-    kind: EventKind,
-    subtype: &str,
-    name: Option<String>,
-    status: Option<String>,
+fn antigravity_call_event(
+    name: String,
+    call_id: Option<String>,
     arguments: Option<Bounded>,
-    output: Option<Bounded>,
 ) -> ToolEvent {
     ToolEvent {
         exit: None,
-        kind,
-        subtype: subtype.to_owned(),
-        name,
-        call_id: None,
-        status,
+        kind: EventKind::ToolCall,
+        subtype: "PLANNER_RESPONSE".to_owned(),
+        name: Some(name),
+        call_id,
+        status: None,
         arguments,
-        output,
+        output: None,
         read: None,
         returned_read: None,
         commit_scan: None,
         edit_scan: None,
+        completed_ts: None,
+        invocations: Vec::new(),
+        artifact_references: Vec::new(),
+        artifact_consumptions: Vec::new(),
+        self_contained: false,
+    }
+}
+
+fn antigravity_result_event(
+    call_id: Option<String>,
+    status: Option<&str>,
+    exit: Option<i64>,
+    text: &str,
+) -> ToolEvent {
+    let finished = !matches!(status, Some("RUNNING" | "PENDING"));
+    let effective_status = if exit.is_some_and(|code| code != 0) {
+        Some("ERROR")
+    } else {
+        status
+    };
+    ToolEvent {
+        exit,
+        kind: EventKind::ToolResult,
+        subtype: "GENERIC".to_owned(),
+        name: None,
+        call_id,
+        status: status.map(str::to_owned),
+        arguments: None,
+        output: Some(Bounded::from_text(text)),
+        read: None,
+        returned_read: None,
+        commit_scan: finished
+            .then(|| crate::commit_observations::antigravity_scan(effective_status, text)),
+        edit_scan: finished
+            .then(|| crate::edit_observations::EditScan::antigravity(effective_status, text)),
         completed_ts: None,
         invocations: Vec::new(),
         artifact_references: Vec::new(),
@@ -2074,5 +2111,258 @@ mod tests {
         let tx_page = backend.history_page(&session, None, 4096).unwrap();
         assert_eq!(tx_page.turns.len(), 2);
         assert_eq!(tx_page.models.len(), 1);
+    }
+
+    #[test]
+    fn antigravity_events_observe_commits_and_edits_and_reject_failed_commands() {
+        use crate::commit_observations::CommitFound;
+        use crate::edit_observations::{EditOp, EditShape};
+        use crate::git_reader::line_digest;
+
+        let dir = tempfile::tempdir().unwrap();
+        let profile = "b".repeat(64);
+        let acp_root = dir
+            .path()
+            .join("userdata/providers/antigravity")
+            .join(&profile)
+            .join("antigravity-acp");
+        let conv = acp_root.join("conversations");
+        let id = "a0000000-0000-4000-8000-000000000009";
+        let logs = acp_root.join(format!("brain/{id}/.system_generated/logs"));
+        std::fs::create_dir_all(&conv).unwrap();
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::write(conv.join(format!("{id}.db")), b"stat-only").unwrap();
+        let tx = logs.join("transcript_full.jsonl");
+
+        let lines = [
+            json!({
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "created_at": "2026-01-01T10:00:00Z",
+                "content": "Update files and commit."
+            }),
+            json!({
+                "step_index": 1,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-01-01T10:00:01Z",
+                "model": "gemini-4-neon-high",
+                "tool_calls": [
+                    {
+                        "name": "edit_file",
+                        "args": {
+                            "Path": "/work/repo/src/lib.rs",
+                            "Target": "let old = 1;",
+                            "Replacement": "let new = 2;"
+                        }
+                    },
+                    {
+                        "name": "write_file",
+                        "args": {
+                            "Path": "/work/repo/src/fresh.rs",
+                            "Content": "pub fn created() {}\n"
+                        }
+                    },
+                    {
+                        "name": "run_command",
+                        "args": {
+                            "CommandLine": "git commit -m 'feat: antigravity obs'",
+                            "Cwd": "/work/repo"
+                        }
+                    }
+                ]
+            }),
+            json!({
+                "step_index": 2,
+                "source": "MODEL",
+                "type": "GENERIC",
+                "status": "DONE",
+                "created_at": "2026-01-01T10:00:02Z",
+                "content": "Created At: 2026-01-01T10:00:02Z\nCompleted At: 2026-01-01T10:00:02Z\nEdited /work/repo/src/lib.rs"
+            }),
+            json!({
+                "step_index": 3,
+                "source": "MODEL",
+                "type": "GENERIC",
+                "status": "DONE",
+                "created_at": "2026-01-01T10:00:03Z",
+                "content": "Created At: 2026-01-01T10:00:03Z\nCompleted At: 2026-01-01T10:00:03Z\nWrote /work/repo/src/fresh.rs"
+            }),
+            json!({
+                "step_index": 4,
+                "source": "MODEL",
+                "type": "GENERIC",
+                "status": "DONE",
+                "exit_code": 0,
+                "created_at": "2026-01-01T10:00:04Z",
+                "content": "Created At: 2026-01-01T10:00:04Z\nCompleted At: 2026-01-01T10:00:04Z\nCommand exited with code 0.\n\nCommand output:\n[main 1a2b3c4] feat: antigravity obs\n"
+            }),
+            json!({
+                "step_index": 5,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-01-01T10:00:05Z",
+                "model": "gemini-4-neon-high",
+                "tool_calls": [
+                    {
+                        "name": "run_command",
+                        "args": {
+                            "CommandLine": "git commit -m 'feat: failed'",
+                            "Cwd": "/work/repo"
+                        }
+                    },
+                    {
+                        "name": "run_command",
+                        "args": {
+                            "CommandLine": "sed -i 's/a/b/' /work/repo/src/lib.rs",
+                            "Cwd": "/work/repo"
+                        }
+                    },
+                    {
+                        "name": "edit_file",
+                        "args": {
+                            "Path": "/work/repo/src/missing.rs",
+                            "Target": "old",
+                            "Replacement": "new"
+                        }
+                    }
+                ]
+            }),
+            json!({
+                "step_index": 6,
+                "source": "MODEL",
+                "type": "GENERIC",
+                "status": "DONE",
+                "created_at": "2026-01-01T10:00:06Z",
+                "content": "Created At: 2026-01-01T10:00:06Z\nCompleted At: 2026-01-01T10:00:06Z\nCommand exited with code 1.\n\nCommand output:\npre-commit hook rejected\n"
+            }),
+            json!({
+                "step_index": 7,
+                "source": "MODEL",
+                "type": "GENERIC",
+                "status": "DONE",
+                "exit_code": 1,
+                "created_at": "2026-01-01T10:00:07Z",
+                "content": "Created At: 2026-01-01T10:00:07Z\nCompleted At: 2026-01-01T10:00:07Z\nCommand exited with code 1.\n\nCommand output:\nsed: can't read\n"
+            }),
+            json!({
+                "step_index": 8,
+                "source": "MODEL",
+                "type": "GENERIC",
+                "status": "ERROR",
+                "error": "file does not exist",
+                "created_at": "2026-01-01T10:00:08Z",
+                "content": "Created At: 2026-01-01T10:00:08Z\nCompleted At: 2026-01-01T10:00:08Z\nEncountered error in step execution: file does not exist"
+            }),
+        ];
+        let body = lines
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        std::fs::write(&tx, body).unwrap();
+
+        let backend = AntigravityBackend::from_store(
+            NativeStore::antigravity_account(dir.path(), &profile),
+            DEFAULT_READ_BYTES,
+        );
+        let session = Session {
+            id: id.to_owned(),
+            source: backend.source(&tx, &conv.join(format!("{id}.db"))),
+            metadata: None,
+            model: None,
+            model_observation: None,
+            model_selections: Vec::new(),
+            launch: None,
+            title: None,
+            derived_title: None,
+            derived_title_truncated: None,
+            directory: None,
+            started_at: None,
+            last_activity_at: None,
+            live: None,
+            cost: None,
+            tokens: None,
+            accounting: None,
+            start_uncertain: false,
+            occurrence: None,
+            usage_detail: None,
+            list_price_estimate: None,
+            t3: None,
+        };
+
+        let events = backend.events(&session, usize::MAX).unwrap();
+        assert_eq!(events.pairs.complete, 6);
+        assert_eq!(events.pairs.incomplete, 0);
+
+        let commits: Vec<_> = events
+            .events
+            .iter()
+            .filter_map(|record| record.commits.as_ref())
+            .collect();
+        assert_eq!(commits.len(), 1);
+        assert!(!commits[0].created_unnamed);
+        assert_eq!(commits[0].observations.len(), 1);
+        assert_eq!(commits[0].observations[0].sha, "1a2b3c4");
+        assert!(commits[0].observations[0].created);
+        assert_eq!(commits[0].observations[0].branch.as_deref(), Some("main"));
+        assert_eq!(
+            commits[0].observations[0].subject.as_deref(),
+            Some("feat: antigravity obs")
+        );
+        assert_eq!(commits[0].observations[0].found, CommitFound::SummaryLine);
+        assert!(commits[0].observations[0].at.is_some());
+
+        let edits: Vec<_> = events
+            .events
+            .iter()
+            .filter_map(|record| record.edits.as_ref())
+            .collect();
+        assert_eq!(edits.len(), 2);
+        assert_eq!(edits[0].observations.len(), 1);
+        assert_eq!(edits[0].observations[0].path, "/work/repo/src/lib.rs");
+        assert_eq!(edits[0].observations[0].op, EditOp::Edit);
+        assert_eq!(edits[0].observations[0].source.tool, "edit_file");
+        assert_eq!(edits[0].observations[0].source.shape, EditShape::OldNew);
+        assert_eq!(
+            edits[0].observations[0].added,
+            line_digest("let new = 2;").into_iter().collect::<Vec<_>>()
+        );
+        assert_eq!(
+            edits[0].observations[0].removed,
+            line_digest("let old = 1;").into_iter().collect::<Vec<_>>()
+        );
+        assert!(edits[0].observations[0].at.is_some());
+
+        assert_eq!(edits[1].observations.len(), 1);
+        assert_eq!(edits[1].observations[0].path, "/work/repo/src/fresh.rs");
+        assert_eq!(edits[1].observations[0].op, EditOp::Write);
+        assert_eq!(edits[1].observations[0].source.tool, "write_file");
+        assert_eq!(edits[1].observations[0].source.shape, EditShape::Content);
+        assert_eq!(
+            edits[1].observations[0].added,
+            line_digest("pub fn created() {}")
+                .into_iter()
+                .collect::<Vec<_>>()
+        );
+        assert!(edits[1].observations[0].at.is_some());
+
+        // The failed sed -i command carries its structured exit_code and is
+        // not reported as an unrecognized shell edit.
+        let failed_sed = events
+            .events
+            .iter()
+            .find(|record| {
+                record.event.kind == EventKind::ToolResult
+                    && record.event.call_id.as_deref() == Some("step-7")
+            })
+            .unwrap();
+        assert_eq!(failed_sed.event.exit, Some(1));
+        assert!(failed_sed.edits.is_none());
     }
 }

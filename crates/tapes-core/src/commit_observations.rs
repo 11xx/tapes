@@ -476,7 +476,6 @@ pub(crate) fn scan_result(value: &Value, outcome: Outcome) -> Option<ResultScan>
 
 /// The commit scan of an Antigravity tool result, reading any exit code
 /// header before falling back to the step's status (`DONE` / `ERROR`).
-#[allow(dead_code)]
 pub(crate) fn antigravity_scan(status: Option<&str>, text: &str) -> ResultScan {
     let stated = text.lines().take(8).find_map(|line| {
         line.strip_prefix("Command exited with code ")
@@ -495,7 +494,6 @@ pub(crate) fn antigravity_scan(status: Option<&str>, text: &str) -> ResultScan {
 
 /// The commit scan of an OpenCode tool result from its state object
 /// (`status`, `metadata.exit`) and returned value.
-#[allow(dead_code)]
 pub(crate) fn opencode_scan(
     status: Option<&str>,
     state: &Value,
