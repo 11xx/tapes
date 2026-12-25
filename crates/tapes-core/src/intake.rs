@@ -28,8 +28,8 @@ use crate::input::{
     detect_container_mapping_format, exporter, is_chatgpt_exporter_json_filename, InputFormat,
 };
 use crate::intake::json_stream::{
-    hex_sha256, parse_single_json, rebase_node_spans, stream_json_member, JsonNode, StreamLimits,
-    StreamPiece,
+    hex_sha256, parse_single_json_bounded, rebase_node_spans, stream_json_member, BudgetKind,
+    JsonNode, SingleJsonOutcome, StreamLimits, StreamPiece,
 };
 use crate::intake::media::detect_media_from_bytes;
 use crate::intake::project::{
@@ -49,6 +49,8 @@ use crate::model::ByteSpan;
 
 const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_REPORT_JSON_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_EXPORTER_DOCUMENT_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_INITIAL_READ_CAPACITY: usize = 64 * 1024;
 const MEDIA_SNIFF_BYTES: usize = 8 * 1024;
 
 /// Configuration for one `tapes intake` stream.
@@ -132,7 +134,9 @@ pub fn run<W: Write>(options: &IntakeOptions, writer: W) -> Result<()> {
         project: ProjectContext::new(),
         next_container_seq: 1,
         next_object_seq: 1,
+        scan_remaining: options.scan_bytes,
         decoded_remaining: options.decoded_bytes,
+        budget_halted: None,
         member_digests: Vec::new(),
         collection_gaps: Vec::new(),
     };
@@ -159,6 +163,9 @@ pub fn run<W: Write>(options: &IntakeOptions, writer: W) -> Result<()> {
     runner.writer.write_json_line(&open)?;
 
     for path in &options.paths {
+        if runner.is_budget_halted() {
+            break;
+        }
         let meta = fs::symlink_metadata(path)?;
         if meta.file_type().is_dir() {
             runner.ingest_directory(path)?;
@@ -191,12 +198,35 @@ struct IntakeRunner<'a, W: Write> {
     project: ProjectContext,
     next_container_seq: u64,
     next_object_seq: u64,
+    scan_remaining: Option<u64>,
     decoded_remaining: Option<u64>,
+    budget_halted: Option<BudgetKind>,
     member_digests: Vec<MemberDigest>,
     collection_gaps: Vec<CollectionGap>,
 }
 
 impl<'a, W: Write> IntakeRunner<'a, W> {
+    fn is_budget_halted(&self) -> bool {
+        self.budget_halted.is_some()
+    }
+
+    fn record_budget_gap(
+        &mut self,
+        container_id: &str,
+        member: Option<String>,
+        span: Option<ByteSpan>,
+        kind: BudgetKind,
+    ) {
+        self.budget_halted = Some(kind);
+        self.collection_gaps.push(CollectionGap {
+            container_id: container_id.to_owned(),
+            member,
+            span,
+            reason: kind.gap_reason().to_owned(),
+            detail: Some(kind.detail().to_owned()),
+        });
+    }
+
     fn alloc_container_id(&mut self) -> String {
         let id = format!("ctr-{}", self.next_container_seq);
         self.next_container_seq += 1;
@@ -224,7 +254,6 @@ impl<'a, W: Write> IntakeRunner<'a, W> {
     }
 
     fn ingest_plain_file(&mut self, path: &Path) -> Result<()> {
-        let (file_bytes, file_sha256) = hash_file_once(path)?;
         let container_id = self.alloc_container_id();
         let supplied_name = path.display().to_string();
         let member_name = path
@@ -235,8 +264,61 @@ impl<'a, W: Write> IntakeRunner<'a, W> {
 
         let is_md = exporter::is_markdown_name(&member_name);
         let is_html = exporter::is_html_name(&member_name);
+        let mut raw_file = crate::backend::open_regular_file(path)
+            .with_context(|| format!("open {}", path.display()))?;
+        let meta_len = raw_file.metadata()?.len();
+        let sniff_limit = if is_html { 32 * 1024 } else { 0 };
+        let (file_bytes, file_sha256, prefix) = match hash_and_sniff_bounded(
+            &mut raw_file,
+            &mut self.scan_remaining,
+            &mut None,
+            sniff_limit,
+        )? {
+            BoundedHash::Ok {
+                bytes,
+                sha256,
+                prefix,
+            } => (bytes, sha256, prefix),
+            BoundedHash::BudgetExhausted { kind, bytes_read } => {
+                let (role, disposition_hint) = if is_md || is_html {
+                    ("conversation-document", "record")
+                } else {
+                    ("conversation-shard", "decomposed")
+                };
+                let container = ContainerEvent {
+                    kind: "container".to_owned(),
+                    container_id: container_id.clone(),
+                    supplied_name,
+                    container_kind: "file".to_owned(),
+                    bytes: Some(meta_len),
+                    sha256: None,
+                    members: vec![ContainerMember {
+                        name: member_name.clone(),
+                        bytes: meta_len,
+                        compressed_bytes: None,
+                        crc32: None,
+                        role: role.to_owned(),
+                        disposition_hint: disposition_hint.to_owned(),
+                        mixed_conversations: false,
+                        reason: None,
+                    }],
+                };
+                self.writer.write_json_line(&container)?;
+                self.writer.counts.containers += 1;
+                self.record_budget_gap(
+                    &container_id,
+                    Some(member_name),
+                    Some(ByteSpan {
+                        start: 0,
+                        end: bytes_read,
+                    }),
+                    kind,
+                );
+                return Ok(());
+            }
+        };
+
         let (role, disposition_hint, mixed_conversations, reason) = if is_html {
-            let prefix = read_file_prefix(path, 32 * 1024)?;
             if is_mixed_account_html(&member_name, &prefix) {
                 (
                     "mixed-account-html",
@@ -284,7 +366,7 @@ impl<'a, W: Write> IntakeRunner<'a, W> {
                 InputFormat::Auto | InputFormat::ChatgptExporter
             )
         {
-            self.ingest_exporter_document_file(path, &container_id, &member_name, is_html)?;
+            self.ingest_exporter_document_file(path, &container_id, &member_name, is_html, false)?;
             return Ok(());
         }
 
@@ -293,7 +375,7 @@ impl<'a, W: Write> IntakeRunner<'a, W> {
         } else {
             None
         };
-        self.ingest_json_file(path, &container_id, &member_name, mapping_route_hint)?;
+        self.ingest_json_file(path, &container_id, &member_name, mapping_route_hint, false)?;
         Ok(())
     }
 
@@ -303,6 +385,7 @@ impl<'a, W: Write> IntakeRunner<'a, W> {
         container_id: &str,
         member: &str,
         is_html: bool,
+        charge_scan: bool,
     ) -> Result<()> {
         let meta = fs::metadata(path)?;
         if let Some(limit) = self.options.max_record_bytes {
@@ -320,10 +403,57 @@ impl<'a, W: Write> IntakeRunner<'a, W> {
                 return Ok(());
             }
         }
-        let mut bytes = Vec::new();
+        let hard_limit = self
+            .options
+            .max_record_bytes
+            .unwrap_or(MAX_EXPORTER_DOCUMENT_BYTES)
+            .min(MAX_EXPORTER_DOCUMENT_BYTES);
         let mut file = crate::backend::open_regular_file(path)?;
-        file.read_to_end(&mut bytes)?;
-        self.ingest_exporter_document_bytes(&bytes, container_id, member, is_html)
+        let mut scan_budget = if charge_scan {
+            self.scan_remaining
+        } else {
+            None
+        };
+        let read_res = read_bounded_with_budgets(
+            &mut file,
+            Some(hard_limit),
+            &mut scan_budget,
+            &mut self.decoded_remaining,
+            usize::try_from(meta.len()).unwrap_or(0),
+        )?;
+        if charge_scan {
+            self.scan_remaining = scan_budget;
+        }
+        match read_res {
+            BoundedRead::Ok(bytes) => {
+                self.ingest_exporter_document_bytes(&bytes, container_id, member, is_html)
+            }
+            BoundedRead::HardLimitExceeded(read_len) => {
+                self.collection_gaps.push(CollectionGap {
+                    container_id: container_id.to_owned(),
+                    member: Some(member.to_owned()),
+                    span: Some(ByteSpan {
+                        start: 0,
+                        end: read_len,
+                    }),
+                    reason: "record-bytes-bound".to_owned(),
+                    detail: Some(format!("{member} exceeds record size limit")),
+                });
+                Ok(())
+            }
+            BoundedRead::BudgetExhausted { kind, bytes_read } => {
+                self.record_budget_gap(
+                    container_id,
+                    Some(member.to_owned()),
+                    Some(ByteSpan {
+                        start: 0,
+                        end: bytes_read,
+                    }),
+                    kind,
+                );
+                Ok(())
+            }
+        }
     }
 
     fn ingest_exporter_document_bytes(
@@ -419,11 +549,17 @@ impl<'a, W: Write> IntakeRunner<'a, W> {
         container_id: &str,
         member: &str,
         forced_route: Option<(&'static str, &'static str)>,
+        charge_scan: bool,
     ) -> Result<()> {
         let file = crate::backend::open_regular_file(path)
             .with_context(|| format!("open {}", path.display()))?;
         let limits = StreamLimits {
             max_record_bytes: self.options.max_record_bytes,
+            scan_remaining: if charge_scan {
+                self.scan_remaining
+            } else {
+                None
+            },
             decoded_remaining: self.decoded_remaining,
         };
         let mut span_source = FileSpanSource {
@@ -443,7 +579,13 @@ impl<'a, W: Write> IntakeRunner<'a, W> {
             wrapped_decomposed |= did_decompose;
             Ok(())
         })?;
+        if charge_scan {
+            self.scan_remaining = summary.scan_remaining;
+        }
         self.decoded_remaining = remaining;
+        if let Some(kind) = summary.budget_exhausted {
+            self.budget_halted = Some(kind);
+        }
         self.member_digests.push(MemberDigest {
             container_id: container_id.to_owned(),
             member: member.to_owned(),
@@ -496,6 +638,10 @@ impl<'a, W: Write> IntakeRunner<'a, W> {
                         span.start, span.end
                     )),
                 });
+                Ok(false)
+            }
+            StreamPiece::BudgetExhausted { span, kind } => {
+                self.record_budget_gap(container_id, Some(member.to_owned()), Some(span), kind);
                 Ok(false)
             }
             StreamPiece::ParseError { span, detail } => {
@@ -764,11 +910,32 @@ impl<'a, W: Write> IntakeRunner<'a, W> {
             .find(|m| m.name == "export_manifest.json")
             .cloned();
 
+        let mut manifest_budget_hit: Option<(BudgetKind, u64)> = None;
         let manifest_selection = if let Some(ref m) = manifest_member {
-            let bytes = read_bounded_file(&m.path, MAX_MANIFEST_BYTES)?;
-            let val: Value = serde_json::from_slice(&bytes)
-                .context("parse export_manifest.json in directory")?;
-            Some(parse_manifest_selection(&val)?)
+            let mut file = crate::backend::open_regular_file(&m.path)?;
+            match read_bounded_with_budgets(
+                &mut file,
+                Some(MAX_MANIFEST_BYTES),
+                &mut self.scan_remaining,
+                &mut self.decoded_remaining,
+                usize::try_from(m.size).unwrap_or(0),
+            )? {
+                BoundedRead::Ok(bytes) => {
+                    let val: Value = serde_json::from_slice(&bytes)
+                        .context("parse export_manifest.json in directory")?;
+                    Some(parse_manifest_selection(&val)?)
+                }
+                BoundedRead::HardLimitExceeded(_) => {
+                    bail!(
+                        "{} exceeds bounded read limit of {MAX_MANIFEST_BYTES} bytes",
+                        m.path.display()
+                    );
+                }
+                BoundedRead::BudgetExhausted { kind, bytes_read } => {
+                    manifest_budget_hit = Some((kind, bytes_read));
+                    None
+                }
+            }
         } else {
             None
         };
@@ -803,13 +970,66 @@ impl<'a, W: Write> IntakeRunner<'a, W> {
         self.writer.write_json_line(&container)?;
         self.writer.counts.containers += 1;
 
+        if let Some((kind, bytes_read)) = manifest_budget_hit {
+            self.record_budget_gap(
+                &container_id,
+                Some("export_manifest.json".to_owned()),
+                Some(ByteSpan {
+                    start: 0,
+                    end: bytes_read,
+                }),
+                kind,
+            );
+            return Ok(());
+        }
+
         if let Some(selection) = manifest_selection {
             let mut associations = HashMap::new();
             for name in &selection.library_metadata_members {
+                if self.is_budget_halted() {
+                    return Ok(());
+                }
                 if let Some(member) = members.iter().find(|m| m.name == *name) {
-                    if let Ok(bytes) = read_bounded_file(&member.path, MAX_MANIFEST_BYTES) {
-                        if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
-                            associations.extend(parse_library_assocs(&val));
+                    if let Ok(mut file) = crate::backend::open_regular_file(&member.path) {
+                        match read_bounded_with_budgets(
+                            &mut file,
+                            Some(MAX_MANIFEST_BYTES),
+                            &mut self.scan_remaining,
+                            &mut self.decoded_remaining,
+                            usize::try_from(member.size).unwrap_or(0),
+                        )? {
+                            BoundedRead::Ok(bytes) => {
+                                if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
+                                    associations.extend(parse_library_assocs(&val));
+                                }
+                            }
+                            BoundedRead::HardLimitExceeded(read_len) => {
+                                self.collection_gaps.push(CollectionGap {
+                                    container_id: container_id.clone(),
+                                    member: Some(member.name.clone()),
+                                    span: Some(ByteSpan {
+                                        start: 0,
+                                        end: read_len,
+                                    }),
+                                    reason: "record-bytes-bound".to_owned(),
+                                    detail: Some(
+                                        "library metadata member exceeds manifest size limit"
+                                            .to_owned(),
+                                    ),
+                                });
+                            }
+                            BoundedRead::BudgetExhausted { kind, bytes_read } => {
+                                self.record_budget_gap(
+                                    &container_id,
+                                    Some(member.name.clone()),
+                                    Some(ByteSpan {
+                                        start: 0,
+                                        end: bytes_read,
+                                    }),
+                                    kind,
+                                );
+                                return Ok(());
+                            }
                         }
                     }
                 } else {
@@ -823,12 +1043,16 @@ impl<'a, W: Write> IntakeRunner<'a, W> {
                 }
             }
             for name in &selection.conversation_members {
+                if self.is_budget_halted() {
+                    return Ok(());
+                }
                 if let Some(member) = members.iter().find(|m| m.name == *name) {
                     self.ingest_json_file(
                         &member.path,
                         &container_id,
                         &member.name,
                         Some(("openai-export", PROFILE_OPENAI_MAPPING_V1)),
+                        true,
                     )?;
                 } else {
                     self.collection_gaps.push(CollectionGap {
@@ -841,6 +1065,9 @@ impl<'a, W: Write> IntakeRunner<'a, W> {
                 }
             }
             for name in &selection.library_content_members {
+                if self.is_budget_halted() {
+                    return Ok(());
+                }
                 if let Some(member) = members.iter().find(|m| m.name == *name) {
                     let assoc = lookup_library_assoc(&associations, name);
                     self.ingest_directory_asset_member(member, &container_id, assoc.as_ref())?;
@@ -861,13 +1088,52 @@ impl<'a, W: Write> IntakeRunner<'a, W> {
             let mut dat_members = Vec::new();
             let mut associations = HashMap::new();
             if let Some(lib) = members.iter().find(|m| m.name == "library_files.json") {
-                if let Ok(bytes) = read_bounded_file(&lib.path, MAX_MANIFEST_BYTES) {
-                    if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
-                        associations.extend(parse_library_assocs(&val));
+                if let Ok(mut file) = crate::backend::open_regular_file(&lib.path) {
+                    match read_bounded_with_budgets(
+                        &mut file,
+                        Some(MAX_MANIFEST_BYTES),
+                        &mut self.scan_remaining,
+                        &mut self.decoded_remaining,
+                        usize::try_from(lib.size).unwrap_or(0),
+                    )? {
+                        BoundedRead::Ok(bytes) => {
+                            if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
+                                associations.extend(parse_library_assocs(&val));
+                            }
+                        }
+                        BoundedRead::HardLimitExceeded(read_len) => {
+                            self.collection_gaps.push(CollectionGap {
+                                container_id: container_id.clone(),
+                                member: Some(lib.name.clone()),
+                                span: Some(ByteSpan {
+                                    start: 0,
+                                    end: read_len,
+                                }),
+                                reason: "record-bytes-bound".to_owned(),
+                                detail: Some(
+                                    "library_files.json exceeds manifest size limit".to_owned(),
+                                ),
+                            });
+                        }
+                        BoundedRead::BudgetExhausted { kind, bytes_read } => {
+                            self.record_budget_gap(
+                                &container_id,
+                                Some(lib.name.clone()),
+                                Some(ByteSpan {
+                                    start: 0,
+                                    end: bytes_read,
+                                }),
+                                kind,
+                            );
+                            return Ok(());
+                        }
                     }
                 }
             }
             for member in &members {
+                if self.is_budget_halted() {
+                    return Ok(());
+                }
                 if is_account_metadata_member(&member.name) {
                     continue;
                 }
@@ -877,6 +1143,7 @@ impl<'a, W: Write> IntakeRunner<'a, W> {
                         &container_id,
                         &member.name,
                         mapping_route_hint,
+                        true,
                     )?;
                 } else if member.name.ends_with(".dat") {
                     dat_members.push(member);
@@ -898,10 +1165,14 @@ impl<'a, W: Write> IntakeRunner<'a, W> {
                         &container_id,
                         &member.name,
                         is_html,
+                        true,
                     )?;
                 }
             }
             for member in dat_members {
+                if self.is_budget_halted() {
+                    return Ok(());
+                }
                 let assoc = lookup_library_assoc(&associations, &member.name);
                 self.ingest_directory_asset_member(member, &container_id, assoc.as_ref())?;
             }
@@ -915,58 +1186,90 @@ impl<'a, W: Write> IntakeRunner<'a, W> {
         container_id: &str,
         assoc: Option<&LibraryFileAssoc>,
     ) -> Result<()> {
-        let (size, sha256) = hash_file_once(&member.path)?;
-        let prefix = read_file_prefix(&member.path, MEDIA_SNIFF_BYTES)?;
+        let mut raw_file = crate::backend::open_regular_file(&member.path)
+            .with_context(|| format!("open {}", member.path.display()))?;
+        let (size, sha256, prefix) = match hash_and_sniff_bounded(
+            &mut raw_file,
+            &mut self.scan_remaining,
+            &mut self.decoded_remaining,
+            MEDIA_SNIFF_BYTES,
+        )? {
+            BoundedHash::Ok {
+                bytes,
+                sha256,
+                prefix,
+            } => (bytes, sha256, prefix),
+            BoundedHash::BudgetExhausted { kind, bytes_read } => {
+                self.record_budget_gap(
+                    container_id,
+                    Some(member.name.clone()),
+                    Some(ByteSpan {
+                        start: 0,
+                        end: bytes_read,
+                    }),
+                    kind,
+                );
+                return Ok(());
+            }
+        };
         let (detected_kind, detected_media) = detect_media_from_bytes(&prefix);
 
         // Check if this `.dat` member is an OpenAI deep research report JSON.
         if detected_media == "application/json" && size <= MAX_REPORT_JSON_BYTES {
-            let bytes = read_bounded_file(&member.path, MAX_REPORT_JSON_BYTES)?;
-            if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
-                if val
-                    .as_object()
-                    .and_then(|o| o.get("widget_state"))
-                    .is_some_and(Value::is_object)
-                {
-                    let object_id = self.alloc_object_id();
-                    let header = ObjectHeader {
-                        kind: "object".to_owned(),
-                        object_id: object_id.clone(),
-                        container_id: container_id.to_owned(),
-                        role: "report".to_owned(),
-                        member: Some(member.name.clone()),
-                        span: Some(ByteSpan {
-                            start: 0,
-                            end: size,
-                        }),
-                        bytes: size,
-                        sha256: sha256.clone(),
-                        asset_kind: Some("deep-research-report".to_owned()),
-                        media_type: Some("application/json".to_owned()),
-                    };
-                    self.writer.write_object_slice(&header, &bytes)?;
-                    self.member_digests.push(MemberDigest {
-                        container_id: container_id.to_owned(),
-                        member: member.name.clone(),
-                        bytes: size,
-                        sha256: sha256.clone(),
-                        decomposed: false,
-                        complete: true,
-                    });
-                    if let Some(asset) = build_deep_research_report_asset(
-                        &val,
-                        &member.name,
-                        container_id,
-                        &object_id,
-                        &sha256,
-                        size,
-                        assoc,
-                        &mut self.project,
-                    ) {
-                        self.writer.write_json_line(&asset)?;
-                        self.writer.counts.assets += 1;
+            let mut report_file = crate::backend::open_regular_file(&member.path)?;
+            if let BoundedRead::Ok(bytes) = read_bounded_with_budgets(
+                &mut report_file,
+                Some(MAX_REPORT_JSON_BYTES),
+                &mut None,
+                &mut None,
+                usize::try_from(size).unwrap_or(0),
+            )? {
+                if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
+                    if val
+                        .as_object()
+                        .and_then(|o| o.get("widget_state"))
+                        .is_some_and(Value::is_object)
+                    {
+                        let object_id = self.alloc_object_id();
+                        let header = ObjectHeader {
+                            kind: "object".to_owned(),
+                            object_id: object_id.clone(),
+                            container_id: container_id.to_owned(),
+                            role: "report".to_owned(),
+                            member: Some(member.name.clone()),
+                            span: Some(ByteSpan {
+                                start: 0,
+                                end: size,
+                            }),
+                            bytes: size,
+                            sha256: sha256.clone(),
+                            asset_kind: Some("deep-research-report".to_owned()),
+                            media_type: Some("application/json".to_owned()),
+                        };
+                        self.writer.write_object_slice(&header, &bytes)?;
+                        self.member_digests.push(MemberDigest {
+                            container_id: container_id.to_owned(),
+                            member: member.name.clone(),
+                            bytes: size,
+                            sha256: sha256.clone(),
+                            decomposed: false,
+                            complete: true,
+                        });
+                        if let Some(asset) = build_deep_research_report_asset(
+                            &val,
+                            &member.name,
+                            container_id,
+                            &object_id,
+                            &sha256,
+                            size,
+                            assoc,
+                            &mut self.project,
+                        ) {
+                            self.writer.write_json_line(&asset)?;
+                            self.writer.counts.assets += 1;
+                        }
+                        return Ok(());
                     }
-                    return Ok(());
                 }
             }
         }
@@ -1127,6 +1430,9 @@ impl<'a, W: Write> IntakeRunner<'a, W> {
         self.writer.counts.containers += 1;
 
         for dir in session_dirs {
+            if self.is_budget_halted() {
+                break;
+            }
             let meta_path = dir.join("meta.json");
             let meta_member = rel_member_name(root, &meta_path);
             let meta_file = match crate::backend::open_regular_file(&meta_path) {
@@ -1158,9 +1464,65 @@ impl<'a, W: Write> IntakeRunner<'a, W> {
                     continue;
                 }
             }
-            let (meta_node, meta_bytes_len, meta_sha) = match parse_single_json(meta_file) {
-                Ok(parsed) => parsed,
-                Err(err) => {
+            let (meta_node, meta_bytes_len, meta_sha) = match parse_single_json_bounded(
+                meta_file,
+                StreamLimits {
+                    max_record_bytes: self.options.max_record_bytes,
+                    scan_remaining: self.scan_remaining,
+                    decoded_remaining: self.decoded_remaining,
+                },
+            ) {
+                SingleJsonOutcome::Parsed(s) => {
+                    self.scan_remaining = s.scan_remaining;
+                    self.decoded_remaining = s.decoded_remaining;
+                    (s.node, s.bytes, s.sha256)
+                }
+                SingleJsonOutcome::Oversized {
+                    bytes,
+                    scan_remaining,
+                    decoded_remaining,
+                } => {
+                    self.scan_remaining = scan_remaining;
+                    self.decoded_remaining = decoded_remaining;
+                    self.collection_gaps.push(CollectionGap {
+                        container_id: container_id.clone(),
+                        member: Some(meta_member),
+                        span: Some(ByteSpan {
+                            start: 0,
+                            end: bytes,
+                        }),
+                        reason: "record-bytes-bound".to_owned(),
+                        detail: None,
+                    });
+                    continue;
+                }
+                SingleJsonOutcome::BudgetExhausted {
+                    bytes,
+                    kind,
+                    scan_remaining,
+                    decoded_remaining,
+                } => {
+                    self.scan_remaining = scan_remaining;
+                    self.decoded_remaining = decoded_remaining;
+                    self.record_budget_gap(
+                        &container_id,
+                        Some(meta_member),
+                        Some(ByteSpan {
+                            start: 0,
+                            end: bytes,
+                        }),
+                        kind,
+                    );
+                    break;
+                }
+                SingleJsonOutcome::Malformed {
+                    detail,
+                    scan_remaining,
+                    decoded_remaining,
+                    ..
+                } => {
+                    self.scan_remaining = scan_remaining;
+                    self.decoded_remaining = decoded_remaining;
                     self.collection_gaps.push(CollectionGap {
                         container_id: container_id.clone(),
                         member: Some(meta_member),
@@ -1169,7 +1531,7 @@ impl<'a, W: Write> IntakeRunner<'a, W> {
                             end: meta_size,
                         }),
                         reason: "malformed-cos-meta".to_owned(),
-                        detail: Some(format!("{err:#}")),
+                        detail: Some(detail),
                     });
                     continue;
                 }
@@ -1215,6 +1577,9 @@ impl<'a, W: Write> IntakeRunner<'a, W> {
                 }
                 files.sort();
                 for msg_path in files {
+                    if self.is_budget_halted() {
+                        break;
+                    }
                     let msg_member = rel_member_name(root, &msg_path);
                     let msg_file = match crate::backend::open_regular_file(&msg_path) {
                         Ok(f) => f,
@@ -1245,9 +1610,68 @@ impl<'a, W: Write> IntakeRunner<'a, W> {
                             continue;
                         }
                     }
-                    let (msg_node, msg_len, msg_sha) = match parse_single_json(msg_file) {
-                        Ok(parsed) => parsed,
-                        Err(err) => {
+                    let (msg_node, msg_len, msg_sha) = match parse_single_json_bounded(
+                        msg_file,
+                        StreamLimits {
+                            max_record_bytes: self.options.max_record_bytes,
+                            scan_remaining: self.scan_remaining,
+                            decoded_remaining: self.decoded_remaining,
+                        },
+                    ) {
+                        SingleJsonOutcome::Parsed(s) => {
+                            self.scan_remaining = s.scan_remaining;
+                            self.decoded_remaining = s.decoded_remaining;
+                            (s.node, s.bytes, s.sha256)
+                        }
+                        SingleJsonOutcome::Oversized {
+                            bytes,
+                            scan_remaining,
+                            decoded_remaining,
+                        } => {
+                            self.scan_remaining = scan_remaining;
+                            self.decoded_remaining = decoded_remaining;
+                            scoped_gaps.push(ScopedGap {
+                                object_id: None,
+                                pointer: None,
+                                span: Some(ByteSpan {
+                                    start: 0,
+                                    end: bytes,
+                                }),
+                                reason: "record-bytes-bound".to_owned(),
+                                detail: Some(msg_member),
+                            });
+                            continue;
+                        }
+                        SingleJsonOutcome::BudgetExhausted {
+                            bytes,
+                            kind,
+                            scan_remaining,
+                            decoded_remaining,
+                        } => {
+                            self.scan_remaining = scan_remaining;
+                            self.decoded_remaining = decoded_remaining;
+                            let span = Some(ByteSpan {
+                                start: 0,
+                                end: bytes,
+                            });
+                            scoped_gaps.push(ScopedGap {
+                                object_id: None,
+                                pointer: None,
+                                span,
+                                reason: kind.gap_reason().to_owned(),
+                                detail: Some(format!("{msg_member}: {}", kind.detail())),
+                            });
+                            self.record_budget_gap(&container_id, Some(msg_member), span, kind);
+                            break;
+                        }
+                        SingleJsonOutcome::Malformed {
+                            detail,
+                            scan_remaining,
+                            decoded_remaining,
+                            ..
+                        } => {
+                            self.scan_remaining = scan_remaining;
+                            self.decoded_remaining = decoded_remaining;
                             scoped_gaps.push(ScopedGap {
                                 object_id: None,
                                 pointer: None,
@@ -1256,7 +1680,7 @@ impl<'a, W: Write> IntakeRunner<'a, W> {
                                     end: msg_size,
                                 }),
                                 reason: "malformed-cos-message".to_owned(),
-                                detail: Some(format!("{msg_member}: {err:#}")),
+                                detail: Some(format!("{msg_member}: {detail}")),
                             });
                             continue;
                         }
@@ -1327,9 +1751,38 @@ impl<'a, W: Write> IntakeRunner<'a, W> {
 
     #[cfg(feature = "zip")]
     fn ingest_zip(&mut self, path: &Path) -> Result<()> {
-        // Hash the ZIP container exactly ONCE in a single streaming pass.
-        let (zip_bytes, zip_sha256) = hash_file_once(path)?;
         let container_id = self.alloc_container_id();
+        // Hash the ZIP container exactly ONCE in a single streaming pass bounded by `--scan-bytes`.
+        let mut raw_zip = crate::backend::open_regular_file(path)
+            .with_context(|| format!("open ZIP archive {}", path.display()))?;
+        let raw_len = raw_zip.metadata()?.len();
+        let (zip_bytes, zip_sha256) =
+            match hash_and_sniff_bounded(&mut raw_zip, &mut self.scan_remaining, &mut None, 0)? {
+                BoundedHash::Ok { bytes, sha256, .. } => (bytes, sha256),
+                BoundedHash::BudgetExhausted { kind, bytes_read } => {
+                    let container = ContainerEvent {
+                        kind: "container".to_owned(),
+                        container_id: container_id.clone(),
+                        supplied_name: path.display().to_string(),
+                        container_kind: "zip".to_owned(),
+                        bytes: Some(raw_len),
+                        sha256: None,
+                        members: Vec::new(),
+                    };
+                    self.writer.write_json_line(&container)?;
+                    self.writer.counts.containers += 1;
+                    self.record_budget_gap(
+                        &container_id,
+                        None,
+                        Some(ByteSpan {
+                            start: 0,
+                            end: bytes_read,
+                        }),
+                        kind,
+                    );
+                    return Ok(());
+                }
+            };
 
         let file = crate::backend::open_regular_file(path)
             .with_context(|| format!("open ZIP archive {}", path.display()))?;
@@ -1361,30 +1814,44 @@ impl<'a, W: Write> IntakeRunner<'a, W> {
         }
         zip_members.sort_by(|a, b| a.name.cmp(&b.name));
 
+        let mut manifest_budget_hit: Option<(BudgetKind, u64)> = None;
         let manifest_selection = if let Some(m) = zip_members
             .iter()
             .find(|m| m.name == "export_manifest.json")
         {
             let mut entry = archive.by_index(m.index)?;
-            let mut bytes = Vec::new();
-            (&mut entry)
-                .take(MAX_MANIFEST_BYTES + 1)
-                .read_to_end(&mut bytes)?;
-            if bytes.len() as u64 > MAX_MANIFEST_BYTES {
-                bail!("export_manifest.json exceeds manifest size limit");
+            match read_bounded_with_budgets(
+                &mut entry,
+                Some(MAX_MANIFEST_BYTES),
+                &mut None,
+                &mut self.decoded_remaining,
+                usize::try_from(m.size).unwrap_or(0),
+            )? {
+                BoundedRead::Ok(bytes) => {
+                    let val: Value = serde_json::from_slice(&bytes)
+                        .context("parse export_manifest.json in ZIP")?;
+                    Some(parse_manifest_selection(&val)?)
+                }
+                BoundedRead::HardLimitExceeded(_) => {
+                    bail!("export_manifest.json exceeds manifest size limit");
+                }
+                BoundedRead::BudgetExhausted { kind, bytes_read } => {
+                    manifest_budget_hit = Some((kind, bytes_read));
+                    None
+                }
             }
-            let val: Value =
-                serde_json::from_slice(&bytes).context("parse export_manifest.json in ZIP")?;
-            Some(parse_manifest_selection(&val)?)
         } else {
             None
         };
 
         let mut inventory = Vec::with_capacity(zip_members.len());
+        let prefix_cap = self
+            .decoded_remaining
+            .map_or(32 * 1024, |rem| rem.min(32 * 1024) as usize);
         for m in &zip_members {
             let (role, disposition_hint, mixed_conversations, reason) =
                 classify_member(&m.name, manifest_selection.as_ref(), || {
-                    read_zip_prefix(&mut archive, m.index, 32 * 1024).unwrap_or_default()
+                    read_zip_prefix(&mut archive, m.index, prefix_cap).unwrap_or_default()
                 });
             inventory.push(ContainerMember {
                 name: m.name.clone(),
@@ -1410,19 +1877,65 @@ impl<'a, W: Write> IntakeRunner<'a, W> {
         self.writer.write_json_line(&container)?;
         self.writer.counts.containers += 1;
 
+        if let Some((kind, bytes_read)) = manifest_budget_hit {
+            self.record_budget_gap(
+                &container_id,
+                Some("export_manifest.json".to_owned()),
+                Some(ByteSpan {
+                    start: 0,
+                    end: bytes_read,
+                }),
+                kind,
+            );
+            return Ok(());
+        }
+
         if let Some(selection) = manifest_selection {
             let mut associations = HashMap::new();
             for name in &selection.library_metadata_members {
+                if self.is_budget_halted() {
+                    return Ok(());
+                }
                 if let Some(m) = zip_members.iter().find(|m| m.name == *name) {
                     if let Ok(mut entry) = archive.by_index(m.index) {
-                        let mut bytes = Vec::new();
-                        if (&mut entry)
-                            .take(MAX_MANIFEST_BYTES + 1)
-                            .read_to_end(&mut bytes)
-                            .is_ok()
-                        {
-                            if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
-                                associations.extend(parse_library_assocs(&val));
+                        match read_bounded_with_budgets(
+                            &mut entry,
+                            Some(MAX_MANIFEST_BYTES),
+                            &mut None,
+                            &mut self.decoded_remaining,
+                            usize::try_from(m.size).unwrap_or(0),
+                        )? {
+                            BoundedRead::Ok(bytes) => {
+                                if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
+                                    associations.extend(parse_library_assocs(&val));
+                                }
+                            }
+                            BoundedRead::HardLimitExceeded(read_len) => {
+                                self.collection_gaps.push(CollectionGap {
+                                    container_id: container_id.clone(),
+                                    member: Some(m.name.clone()),
+                                    span: Some(ByteSpan {
+                                        start: 0,
+                                        end: read_len,
+                                    }),
+                                    reason: "record-bytes-bound".to_owned(),
+                                    detail: Some(
+                                        "library metadata member exceeds manifest size limit"
+                                            .to_owned(),
+                                    ),
+                                });
+                            }
+                            BoundedRead::BudgetExhausted { kind, bytes_read } => {
+                                self.record_budget_gap(
+                                    &container_id,
+                                    Some(m.name.clone()),
+                                    Some(ByteSpan {
+                                        start: 0,
+                                        end: bytes_read,
+                                    }),
+                                    kind,
+                                );
+                                return Ok(());
                             }
                         }
                     }
@@ -1437,6 +1950,9 @@ impl<'a, W: Write> IntakeRunner<'a, W> {
                 }
             }
             for name in &selection.conversation_members {
+                if self.is_budget_halted() {
+                    return Ok(());
+                }
                 if let Some(m) = zip_members.iter().find(|m| m.name == *name) {
                     self.ingest_zip_json_member(
                         path,
@@ -1455,6 +1971,9 @@ impl<'a, W: Write> IntakeRunner<'a, W> {
                 }
             }
             for name in &selection.library_content_members {
+                if self.is_budget_halted() {
+                    return Ok(());
+                }
                 if let Some(m) = zip_members.iter().find(|m| m.name == *name) {
                     let assoc = lookup_library_assoc(&associations, name);
                     self.ingest_zip_asset_member(path, m, &container_id, assoc.as_ref())?;
@@ -1475,20 +1994,52 @@ impl<'a, W: Write> IntakeRunner<'a, W> {
             let mut associations = HashMap::new();
             if let Some(lib) = zip_members.iter().find(|m| m.name == "library_files.json") {
                 if let Ok(mut entry) = archive.by_index(lib.index) {
-                    let mut bytes = Vec::new();
-                    if (&mut entry)
-                        .take(MAX_MANIFEST_BYTES + 1)
-                        .read_to_end(&mut bytes)
-                        .is_ok()
-                    {
-                        if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
-                            associations.extend(parse_library_assocs(&val));
+                    match read_bounded_with_budgets(
+                        &mut entry,
+                        Some(MAX_MANIFEST_BYTES),
+                        &mut None,
+                        &mut self.decoded_remaining,
+                        usize::try_from(lib.size).unwrap_or(0),
+                    )? {
+                        BoundedRead::Ok(bytes) => {
+                            if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
+                                associations.extend(parse_library_assocs(&val));
+                            }
+                        }
+                        BoundedRead::HardLimitExceeded(read_len) => {
+                            self.collection_gaps.push(CollectionGap {
+                                container_id: container_id.clone(),
+                                member: Some(lib.name.clone()),
+                                span: Some(ByteSpan {
+                                    start: 0,
+                                    end: read_len,
+                                }),
+                                reason: "record-bytes-bound".to_owned(),
+                                detail: Some(
+                                    "library_files.json exceeds manifest size limit".to_owned(),
+                                ),
+                            });
+                        }
+                        BoundedRead::BudgetExhausted { kind, bytes_read } => {
+                            self.record_budget_gap(
+                                &container_id,
+                                Some(lib.name.clone()),
+                                Some(ByteSpan {
+                                    start: 0,
+                                    end: bytes_read,
+                                }),
+                                kind,
+                            );
+                            return Ok(());
                         }
                     }
                 }
             }
             let mut dat_members = Vec::new();
             for m in &zip_members {
+                if self.is_budget_halted() {
+                    return Ok(());
+                }
                 if is_account_metadata_member(&m.name) {
                     continue;
                 }
@@ -1504,7 +2055,10 @@ impl<'a, W: Write> IntakeRunner<'a, W> {
                 {
                     let is_html = exporter::is_html_name(&m.name);
                     if is_html {
-                        let prefix = read_zip_prefix(&mut archive, m.index, 32 * 1024)?;
+                        let html_prefix_cap = self
+                            .decoded_remaining
+                            .map_or(32 * 1024, |rem| rem.min(32 * 1024) as usize);
+                        let prefix = read_zip_prefix(&mut archive, m.index, html_prefix_cap)?;
                         if is_mixed_account_html(&m.name, &prefix) {
                             continue;
                         }
@@ -1524,13 +2078,58 @@ impl<'a, W: Write> IntakeRunner<'a, W> {
                             continue;
                         }
                     }
+                    let hard_limit = self
+                        .options
+                        .max_record_bytes
+                        .unwrap_or(MAX_EXPORTER_DOCUMENT_BYTES)
+                        .min(MAX_EXPORTER_DOCUMENT_BYTES);
                     let mut entry = archive.by_index(m.index)?;
-                    let mut bytes = Vec::with_capacity(usize::try_from(m.size).unwrap_or(0));
-                    entry.read_to_end(&mut bytes)?;
-                    self.ingest_exporter_document_bytes(&bytes, &container_id, &m.name, is_html)?;
+                    match read_bounded_with_budgets(
+                        &mut entry,
+                        Some(hard_limit),
+                        &mut None,
+                        &mut self.decoded_remaining,
+                        usize::try_from(m.size).unwrap_or(0),
+                    )? {
+                        BoundedRead::Ok(bytes) => {
+                            self.ingest_exporter_document_bytes(
+                                &bytes,
+                                &container_id,
+                                &m.name,
+                                is_html,
+                            )?;
+                        }
+                        BoundedRead::HardLimitExceeded(read_len) => {
+                            self.collection_gaps.push(CollectionGap {
+                                container_id: container_id.clone(),
+                                member: Some(m.name.clone()),
+                                span: Some(ByteSpan {
+                                    start: 0,
+                                    end: read_len,
+                                }),
+                                reason: "record-bytes-bound".to_owned(),
+                                detail: Some(format!("{} exceeds record size limit", m.name)),
+                            });
+                        }
+                        BoundedRead::BudgetExhausted { kind, bytes_read } => {
+                            self.record_budget_gap(
+                                &container_id,
+                                Some(m.name.clone()),
+                                Some(ByteSpan {
+                                    start: 0,
+                                    end: bytes_read,
+                                }),
+                                kind,
+                            );
+                            return Ok(());
+                        }
+                    }
                 }
             }
             for m in dat_members {
+                if self.is_budget_halted() {
+                    return Ok(());
+                }
                 let assoc = lookup_library_assoc(&associations, &m.name);
                 self.ingest_zip_asset_member(path, m, &container_id, assoc.as_ref())?;
             }
@@ -1551,6 +2150,7 @@ impl<'a, W: Write> IntakeRunner<'a, W> {
         let entry = archive.by_index(member.index)?;
         let limits = StreamLimits {
             max_record_bytes: self.options.max_record_bytes,
+            scan_remaining: None,
             decoded_remaining: self.decoded_remaining,
         };
         let mut span_source = ZipSpanSource {
@@ -1573,6 +2173,9 @@ impl<'a, W: Write> IntakeRunner<'a, W> {
             Ok(())
         })?;
         self.decoded_remaining = remaining;
+        if let Some(kind) = summary.budget_exhausted {
+            self.budget_halted = Some(kind);
+        }
         self.member_digests.push(MemberDigest {
             container_id: container_id.to_owned(),
             member: member.name.clone(),
@@ -1592,12 +2195,35 @@ impl<'a, W: Write> IntakeRunner<'a, W> {
         container_id: &str,
         assoc: Option<&LibraryFileAssoc>,
     ) -> Result<()> {
-        // Compute exact SHA-256 and sniff media prefix in one streaming pass.
+        // Compute exact SHA-256 and sniff media prefix in one bounded streaming pass.
         let (size, sha256, prefix) = {
             let file = crate::backend::open_regular_file(archive_path)?;
             let mut archive = ZipArchive::new(file)?;
             let mut entry = archive.by_index(member.index)?;
-            hash_and_sniff_reader(&mut entry)?
+            match hash_and_sniff_bounded(
+                &mut entry,
+                &mut None,
+                &mut self.decoded_remaining,
+                MEDIA_SNIFF_BYTES,
+            )? {
+                BoundedHash::Ok {
+                    bytes,
+                    sha256,
+                    prefix,
+                } => (bytes, sha256, prefix),
+                BoundedHash::BudgetExhausted { kind, bytes_read } => {
+                    self.record_budget_gap(
+                        container_id,
+                        Some(member.name.clone()),
+                        Some(ByteSpan {
+                            start: 0,
+                            end: bytes_read,
+                        }),
+                        kind,
+                    );
+                    return Ok(());
+                }
+            }
         };
         let (detected_kind, detected_media) = detect_media_from_bytes(&prefix);
 
@@ -1605,53 +2231,59 @@ impl<'a, W: Write> IntakeRunner<'a, W> {
             let file = crate::backend::open_regular_file(archive_path)?;
             let mut archive = ZipArchive::new(file)?;
             let mut entry = archive.by_index(member.index)?;
-            let mut bytes = Vec::with_capacity(usize::try_from(size).unwrap_or(0));
-            entry.read_to_end(&mut bytes)?;
-            if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
-                if val
-                    .as_object()
-                    .and_then(|o| o.get("widget_state"))
-                    .is_some_and(Value::is_object)
-                {
-                    let object_id = self.alloc_object_id();
-                    let header = ObjectHeader {
-                        kind: "object".to_owned(),
-                        object_id: object_id.clone(),
-                        container_id: container_id.to_owned(),
-                        role: "report".to_owned(),
-                        member: Some(member.name.clone()),
-                        span: Some(ByteSpan {
-                            start: 0,
-                            end: size,
-                        }),
-                        bytes: size,
-                        sha256: sha256.clone(),
-                        asset_kind: Some("deep-research-report".to_owned()),
-                        media_type: Some("application/json".to_owned()),
-                    };
-                    self.writer.write_object_slice(&header, &bytes)?;
-                    self.member_digests.push(MemberDigest {
-                        container_id: container_id.to_owned(),
-                        member: member.name.clone(),
-                        bytes: size,
-                        sha256: sha256.clone(),
-                        decomposed: false,
-                        complete: true,
-                    });
-                    if let Some(asset) = build_deep_research_report_asset(
-                        &val,
-                        &member.name,
-                        container_id,
-                        &object_id,
-                        &sha256,
-                        size,
-                        assoc,
-                        &mut self.project,
-                    ) {
-                        self.writer.write_json_line(&asset)?;
-                        self.writer.counts.assets += 1;
+            if let BoundedRead::Ok(bytes) = read_bounded_with_budgets(
+                &mut entry,
+                Some(MAX_REPORT_JSON_BYTES),
+                &mut None,
+                &mut None,
+                usize::try_from(size).unwrap_or(0),
+            )? {
+                if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
+                    if val
+                        .as_object()
+                        .and_then(|o| o.get("widget_state"))
+                        .is_some_and(Value::is_object)
+                    {
+                        let object_id = self.alloc_object_id();
+                        let header = ObjectHeader {
+                            kind: "object".to_owned(),
+                            object_id: object_id.clone(),
+                            container_id: container_id.to_owned(),
+                            role: "report".to_owned(),
+                            member: Some(member.name.clone()),
+                            span: Some(ByteSpan {
+                                start: 0,
+                                end: size,
+                            }),
+                            bytes: size,
+                            sha256: sha256.clone(),
+                            asset_kind: Some("deep-research-report".to_owned()),
+                            media_type: Some("application/json".to_owned()),
+                        };
+                        self.writer.write_object_slice(&header, &bytes)?;
+                        self.member_digests.push(MemberDigest {
+                            container_id: container_id.to_owned(),
+                            member: member.name.clone(),
+                            bytes: size,
+                            sha256: sha256.clone(),
+                            decomposed: false,
+                            complete: true,
+                        });
+                        if let Some(asset) = build_deep_research_report_asset(
+                            &val,
+                            &member.name,
+                            container_id,
+                            &object_id,
+                            &sha256,
+                            size,
+                            assoc,
+                            &mut self.project,
+                        ) {
+                            self.writer.write_json_line(&asset)?;
+                            self.writer.counts.assets += 1;
+                        }
+                        return Ok(());
                     }
-                    return Ok(());
                 }
             }
         }
@@ -1865,42 +2497,138 @@ fn mapping_route_from_format(format: Option<InputFormat>) -> Option<(&'static st
     }
 }
 
-fn hash_file_once(path: &Path) -> Result<(u64, String)> {
-    let mut file = crate::backend::open_regular_file(path)
-        .with_context(|| format!("open {}", path.display()))?;
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 256 * 1024];
-    let mut total = 0u64;
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-        total += n as u64;
-    }
-    Ok((total, hex_sha256(&hasher.finalize())))
+enum BoundedRead {
+    Ok(Vec<u8>),
+    HardLimitExceeded(u64),
+    BudgetExhausted { kind: BudgetKind, bytes_read: u64 },
 }
 
-#[cfg(feature = "zip")]
-fn hash_and_sniff_reader<R: Read>(reader: &mut R) -> Result<(u64, String, Vec<u8>)> {
+fn read_bounded_with_budgets<R: Read>(
+    reader: &mut R,
+    hard_limit: Option<u64>,
+    scan_remaining: &mut Option<u64>,
+    decoded_remaining: &mut Option<u64>,
+    hint_capacity: usize,
+) -> Result<BoundedRead> {
+    let old_scan = *scan_remaining;
+    let old_decoded = *decoded_remaining;
+    let mut limit = hard_limit.unwrap_or(u64::MAX);
+    if let Some(rem) = old_scan {
+        limit = limit.min(rem);
+    }
+    if let Some(rem) = old_decoded {
+        limit = limit.min(rem);
+    }
+    let cap = usize::try_from(limit)
+        .unwrap_or(MAX_INITIAL_READ_CAPACITY)
+        .min(hint_capacity)
+        .min(MAX_INITIAL_READ_CAPACITY);
+    let mut bytes = Vec::with_capacity(cap);
+    reader
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    let read_len = bytes.len() as u64;
+    if let Some(rem) = scan_remaining {
+        *rem = rem.saturating_sub(read_len);
+    }
+    if let Some(rem) = decoded_remaining {
+        *rem = rem.saturating_sub(read_len);
+    }
+    if limit < u64::MAX && read_len > limit {
+        if let Some(rem) = old_scan {
+            if read_len > rem {
+                return Ok(BoundedRead::BudgetExhausted {
+                    kind: BudgetKind::Scan,
+                    bytes_read: rem,
+                });
+            }
+        }
+        if let Some(rem) = old_decoded {
+            if read_len > rem {
+                return Ok(BoundedRead::BudgetExhausted {
+                    kind: BudgetKind::Decoded,
+                    bytes_read: rem,
+                });
+            }
+        }
+        return Ok(BoundedRead::HardLimitExceeded(read_len));
+    }
+    Ok(BoundedRead::Ok(bytes))
+}
+
+enum BoundedHash {
+    Ok {
+        bytes: u64,
+        sha256: String,
+        prefix: Vec<u8>,
+    },
+    BudgetExhausted {
+        kind: BudgetKind,
+        bytes_read: u64,
+    },
+}
+
+fn hash_and_sniff_bounded<R: Read>(
+    reader: &mut R,
+    scan_remaining: &mut Option<u64>,
+    decoded_remaining: &mut Option<u64>,
+    sniff_limit: usize,
+) -> Result<BoundedHash> {
     let mut hasher = Sha256::new();
-    let mut prefix = Vec::with_capacity(MEDIA_SNIFF_BYTES);
-    let mut buf = [0u8; 256 * 1024];
+    let mut prefix = Vec::with_capacity(sniff_limit.min(32 * 1024));
+    let mut buf = [0u8; 64 * 1024];
     let mut total = 0u64;
     loop {
-        let n = reader.read(&mut buf)?;
+        let exhausted = if *scan_remaining == Some(0) {
+            Some(BudgetKind::Scan)
+        } else if *decoded_remaining == Some(0) {
+            Some(BudgetKind::Decoded)
+        } else {
+            None
+        };
+        if let Some(kind) = exhausted {
+            let mut probe = [0u8; 1];
+            let n = reader.read(&mut probe)?;
+            if n == 0 {
+                return Ok(BoundedHash::Ok {
+                    bytes: total,
+                    sha256: hex_sha256(&hasher.finalize()),
+                    prefix,
+                });
+            }
+            return Ok(BoundedHash::BudgetExhausted {
+                kind,
+                bytes_read: total,
+            });
+        }
+        let mut max_read = buf.len();
+        if let Some(rem) = *scan_remaining {
+            max_read = max_read.min(rem.min(usize::MAX as u64) as usize);
+        }
+        if let Some(rem) = *decoded_remaining {
+            max_read = max_read.min(rem.min(usize::MAX as u64) as usize);
+        }
+        let n = reader.read(&mut buf[..max_read])?;
         if n == 0 {
-            break;
+            return Ok(BoundedHash::Ok {
+                bytes: total,
+                sha256: hex_sha256(&hasher.finalize()),
+                prefix,
+            });
         }
         hasher.update(&buf[..n]);
-        if prefix.len() < MEDIA_SNIFF_BYTES {
-            let take = (MEDIA_SNIFF_BYTES - prefix.len()).min(n);
+        if prefix.len() < sniff_limit {
+            let take = (sniff_limit - prefix.len()).min(n);
             prefix.extend_from_slice(&buf[..take]);
         }
         total += n as u64;
+        if let Some(rem) = scan_remaining {
+            *rem = rem.saturating_sub(n as u64);
+        }
+        if let Some(rem) = decoded_remaining {
+            *rem = rem.saturating_sub(n as u64);
+        }
     }
-    Ok((total, hex_sha256(&hasher.finalize()), prefix))
 }
 
 #[cfg(feature = "zip")]
@@ -1946,19 +2674,6 @@ fn read_zip_prefix(archive: &mut ZipArchive<File>, index: usize, limit: usize) -
     let mut entry = archive.by_index(index)?;
     let mut buf = Vec::with_capacity(limit.min(32 * 1024));
     (&mut entry).take(limit as u64).read_to_end(&mut buf)?;
-    Ok(buf)
-}
-
-fn read_bounded_file(path: &Path, limit: u64) -> Result<Vec<u8>> {
-    let file = crate::backend::open_regular_file(path)?;
-    let mut buf = Vec::new();
-    file.take(limit + 1).read_to_end(&mut buf)?;
-    if buf.len() as u64 > limit {
-        bail!(
-            "{} exceeds bounded read limit of {limit} bytes",
-            path.display()
-        );
-    }
     Ok(buf)
 }
 
@@ -2271,4 +2986,144 @@ fn lookup_library_assoc(
         .or_else(|| associations.get(base))
         .or_else(|| base.strip_suffix(".dat").and_then(|s| associations.get(s)))
         .cloned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    fn parse_close_event(stream: &[u8]) -> CloseEvent {
+        let mut cursor = 0usize;
+        let mut close = None;
+        while cursor < stream.len() {
+            let nl = stream[cursor..]
+                .iter()
+                .position(|&b| b == b'\n')
+                .expect("newline-terminated header");
+            let line = &stream[cursor..cursor + nl];
+            cursor += nl + 1;
+            let value: Value = serde_json::from_slice(line).expect("valid JSON event");
+            match value["kind"].as_str().unwrap_or("") {
+                "object" => {
+                    let len = value["bytes"].as_u64().expect("object bytes") as usize;
+                    cursor += len + 1;
+                }
+                "close" => {
+                    close = Some(serde_json::from_value::<CloseEvent>(value).unwrap());
+                }
+                _ => {}
+            }
+        }
+        close.expect("stream must end with close event")
+    }
+
+    #[test]
+    fn scan_bytes_halts_plain_file_with_budget_gap() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("conversations.json");
+        let body = format!("[{{\"id\":\"c1\",\"pad\":\"{}\"}}]", "x".repeat(256));
+        fs::write(&path, body).unwrap();
+
+        let mut opts = IntakeOptions::new(vec![path], InputFormat::Openai);
+        opts.scan_bytes = Some(32);
+        let mut out = Vec::new();
+        run(&opts, &mut out).unwrap();
+
+        let close = parse_close_event(&out);
+        assert_eq!(close.gaps.len(), 1);
+        assert_eq!(close.gaps[0].reason, "scan-bytes-bound");
+    }
+
+    #[test]
+    fn decoded_bytes_halts_json_exporter_and_cos_with_budget_gap() {
+        let temp = TempDir::new().unwrap();
+
+        let json_path = temp.path().join("shard.json");
+        let json_body = format!("[{{\"id\":\"c1\",\"pad\":\"{}\"}}]", "a".repeat(256));
+        fs::write(&json_path, json_body).unwrap();
+        let mut json_opts = IntakeOptions::new(vec![json_path], InputFormat::Openai);
+        json_opts.decoded_bytes = Some(20);
+        let mut json_out = Vec::new();
+        run(&json_opts, &mut json_out).unwrap();
+        let json_close = parse_close_event(&json_out);
+        assert!(json_close
+            .gaps
+            .iter()
+            .any(|g| g.reason == "decoded-bytes-bound"));
+        assert!(!json_close
+            .gaps
+            .iter()
+            .any(|g| g.reason == "malformed-record"));
+
+        let md_path = temp.path().join("chat.md");
+        fs::write(&md_path, "# Title\n".repeat(64)).unwrap();
+        let mut md_opts = IntakeOptions::new(vec![md_path], InputFormat::ChatgptExporter);
+        md_opts.decoded_bytes = Some(16);
+        let mut md_out = Vec::new();
+        run(&md_opts, &mut md_out).unwrap();
+        let md_close = parse_close_event(&md_out);
+        assert_eq!(md_close.gaps.len(), 1);
+        assert_eq!(md_close.gaps[0].reason, "decoded-bytes-bound");
+
+        let cos_dir = temp.path().join("cos-session");
+        fs::create_dir_all(cos_dir.join("messages")).unwrap();
+        fs::write(
+            cos_dir.join("meta.json"),
+            format!(
+                "{{\"conversationId\":\"conv-1\",\"title\":\"{}\"}}",
+                "t".repeat(128)
+            ),
+        )
+        .unwrap();
+        let mut cos_opts = IntakeOptions::new(vec![cos_dir], InputFormat::Cos);
+        cos_opts.decoded_bytes = Some(24);
+        let mut cos_out = Vec::new();
+        run(&cos_opts, &mut cos_out).unwrap();
+        let cos_close = parse_close_event(&cos_out);
+        assert!(cos_close
+            .gaps
+            .iter()
+            .any(|g| g.reason == "decoded-bytes-bound"));
+        assert!(!cos_close
+            .gaps
+            .iter()
+            .any(|g| g.reason == "malformed-cos-meta"));
+    }
+
+    #[cfg(feature = "zip")]
+    #[test]
+    fn zip_exporter_document_enforces_decoded_bytes_and_record_bound() {
+        let temp = TempDir::new().unwrap();
+        let zip_path = temp.path().join("exporter.zip");
+        {
+            let file = fs::File::create(&zip_path).unwrap();
+            let mut writer = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default();
+            writer.start_file("chat.md", opts).unwrap();
+            writer.write_all(&[b'a'; 4096]).unwrap();
+            writer.finish().unwrap();
+        }
+
+        let mut decoded_opts =
+            IntakeOptions::new(vec![zip_path.clone()], InputFormat::ChatgptExporter);
+        decoded_opts.decoded_bytes = Some(128);
+        let mut decoded_out = Vec::new();
+        run(&decoded_opts, &mut decoded_out).unwrap();
+        let decoded_close = parse_close_event(&decoded_out);
+        assert!(decoded_close
+            .gaps
+            .iter()
+            .any(|g| g.reason == "decoded-bytes-bound"));
+
+        let mut record_opts = IntakeOptions::new(vec![zip_path], InputFormat::ChatgptExporter);
+        record_opts.max_record_bytes = Some(128);
+        let mut record_out = Vec::new();
+        run(&record_opts, &mut record_out).unwrap();
+        let record_close = parse_close_event(&record_out);
+        assert!(record_close
+            .gaps
+            .iter()
+            .any(|g| g.reason == "record-bytes-bound"));
+    }
 }

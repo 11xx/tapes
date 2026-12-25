@@ -1382,15 +1382,16 @@ fn push_cos_svg_artifact(
     }
 }
 
-fn truncate_utf8(input: &str, max_bytes: usize) -> &str {
-    if input.len() <= max_bytes {
-        return input;
-    }
-    let mut end = max_bytes;
+fn floor_char_boundary(input: &str, max_bytes: usize) -> usize {
+    let mut end = max_bytes.min(input.len());
     while end > 0 && !input.is_char_boundary(end) {
         end -= 1;
     }
-    &input[..end]
+    end
+}
+
+fn truncate_utf8(input: &str, max_bytes: usize) -> &str {
+    &input[..floor_char_boundary(input, max_bytes)]
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1533,10 +1534,14 @@ fn extract_rendered_html_visuals(
         let next_marker = lower[window_start..]
             .find("data-d-component=\"image\"")
             .map_or(html.len(), |offset| window_start + offset);
-        let window_end = next_marker.min(window_start.saturating_add(4_096));
+        let window_end =
+            floor_char_boundary(&lower, next_marker.min(window_start.saturating_add(4_096)));
         cursor = window_start;
         let mut img_cur = window_start;
-        while let Some(img_rel) = lower[img_cur..window_end].find("<img") {
+        while img_cur < window_end {
+            let Some(img_rel) = lower[img_cur..window_end].find("<img") else {
+                break;
+            };
             let img_start = img_cur + img_rel;
             let Some(img_end) = find_html_tag_end(html, img_start) else {
                 break;
@@ -1706,10 +1711,19 @@ fn strip_html_tags(input: &str) -> String {
 }
 
 fn nearby_html_caption(html: &str, lower: &str, after_pos: usize) -> Option<String> {
-    let window_end = html.len().min(after_pos.saturating_add(512));
+    if after_pos >= lower.len() || !lower.is_char_boundary(after_pos) {
+        return None;
+    }
+    let window_end = floor_char_boundary(lower, after_pos.saturating_add(512));
+    if window_end <= after_pos {
+        return None;
+    }
     let rel = lower[after_pos..window_end].find("data-d-component=\"caption\"")?;
     let cap_pos = after_pos + rel;
     let open_end = find_html_tag_end(html, cap_pos)?;
+    if open_end + 1 >= window_end {
+        return None;
+    }
     let close_rel = lower[open_end + 1..window_end].find("</")?;
     let text = strip_html_tags(&html[open_end + 1..open_end + 1 + close_rel]);
     let trimmed = text.trim();
@@ -1719,7 +1733,8 @@ fn nearby_html_caption(html: &str, lower: &str, after_pos: usize) -> Option<Stri
 fn decode_svg_data_uri(uri: &str) -> Option<String> {
     let trimmed = uri.trim();
     if trimmed.len() < "data:image/svg+xml,".len()
-        || !trimmed[.."data:image/svg+xml".len()].eq_ignore_ascii_case("data:image/svg+xml")
+        || !trimmed.as_bytes()[.."data:image/svg+xml".len()]
+            .eq_ignore_ascii_case(b"data:image/svg+xml")
     {
         return None;
     }
@@ -2102,4 +2117,77 @@ pub(super) fn refuses_non_regular_file(
         cos_file(path, budget, options, &mut observations),
         Err(CosFileError::Refused(_))
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rendered_html_image_window_snaps_multibyte_utf8_boundary() {
+        let img_tag = "><img src=\"https://example.test/pic.png\" alt=\"Chart\">";
+        let pad = "a".repeat(4_095 - img_tag.len());
+        let html = format!("<div data-d-component=\"image\"{img_tag}{pad}\u{00E9}tail</div>");
+        let mut text = String::new();
+        let mut seen_svg_exact = HashSet::new();
+        let mut seen_svg_text_sigs = Vec::new();
+        let mut parts = Vec::new();
+        let mut artifacts = Vec::new();
+        let mut used_encoded_widget = false;
+
+        extract_rendered_html_visuals(
+            &html,
+            "/messages/m1.json",
+            false,
+            &mut text,
+            &mut seen_svg_exact,
+            &mut seen_svg_text_sigs,
+            &mut parts,
+            &mut artifacts,
+            &mut used_encoded_widget,
+        );
+
+        assert_eq!(parts.len(), 1);
+        match &parts[0] {
+            ContentPart::MediaReference { reference, .. } => {
+                assert_eq!(
+                    reference.uri.as_deref(),
+                    Some("https://example.test/pic.png")
+                );
+                assert_eq!(reference.action.as_deref(), Some("Chart"));
+            }
+            other => panic!("expected MediaReference part, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn nearby_html_caption_snaps_multibyte_utf8_boundary() {
+        let pad = "a".repeat(511);
+        let html = format!("<svg></svg>{pad}\u{00E9}tail");
+        let lower = html.to_ascii_lowercase();
+        assert_eq!(
+            nearby_html_caption(&html, &lower, "<svg></svg>".len()),
+            None
+        );
+
+        let caption = "<div data-d-component=\"caption\">Figure 1</div>";
+        let caption_pad = "a".repeat(511 - caption.len());
+        let with_caption = format!("<svg></svg>{caption}{caption_pad}\u{00E9}tail");
+        let with_caption_lower = with_caption.to_ascii_lowercase();
+        assert_eq!(
+            nearby_html_caption(&with_caption, &with_caption_lower, "<svg></svg>".len()).as_deref(),
+            Some("Figure 1")
+        );
+
+        let unclosed_in_window = format!(
+            "<svg></svg>{}<div data-d-component=\"caption\" title=\"{}\">Late</div>",
+            "x".repeat(480),
+            "y".repeat(60)
+        );
+        let unclosed_lower = unclosed_in_window.to_ascii_lowercase();
+        assert_eq!(
+            nearby_html_caption(&unclosed_in_window, &unclosed_lower, "<svg></svg>".len()),
+            None
+        );
+    }
 }

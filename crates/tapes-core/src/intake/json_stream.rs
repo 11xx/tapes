@@ -24,6 +24,9 @@ pub const MAX_PARSE_DEPTH: usize = 256;
 /// before falling back to a caller-supplied seek/re-read stream.
 pub const INLINE_RECORD_BUFFER_LIMIT: usize = 4 * 1024 * 1024;
 
+/// Maximum bytes buffered in memory for a single inter-record separator piece.
+pub const MAX_SEPARATOR_BYTES: usize = 1024 * 1024;
+
 /// Maximum prefix length (in UTF-8 bytes) retained for a lifted string.
 const LIFTED_PREFIX_BYTES: usize = 256;
 
@@ -251,6 +254,29 @@ pub fn rebase_node_spans(node: &mut JsonNode, delta: u64) {
     }
 }
 
+/// Byte budget that halted streaming before EOF.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BudgetKind {
+    Scan,
+    Decoded,
+}
+
+impl BudgetKind {
+    pub fn gap_reason(self) -> &'static str {
+        match self {
+            Self::Scan => "scan-bytes-bound",
+            Self::Decoded => "decoded-bytes-bound",
+        }
+    }
+
+    pub fn detail(self) -> &'static str {
+        match self {
+            Self::Scan => "input scan-bytes budget exhausted",
+            Self::Decoded => "input decoded-bytes budget exhausted",
+        }
+    }
+}
+
 /// One piece yielded when streaming a JSON file or shard.
 pub enum StreamPiece {
     /// Verbatim inter-record bytes (`[`, `,`, `]`, whitespace, wrapper prefix/suffix).
@@ -271,23 +297,60 @@ pub enum StreamPiece {
     },
     /// A record skipped because it exceeded `--max-record-bytes`.
     SkippedOversized { span: ByteSpan, reason: String },
+    /// Streaming halted cleanly because `--scan-bytes` or `--decoded-bytes` ran out.
+    BudgetExhausted { span: ByteSpan, kind: BudgetKind },
     /// A record that could not be parsed cleanly.
     ParseError { span: ByteSpan, detail: String },
 }
 
-/// Summary returned after streaming a JSON member to EOF.
+/// Summary returned after streaming a JSON member to EOF (or budget halt).
 pub struct StreamMemberSummary {
     pub bytes: u64,
     pub sha256: String,
     pub decomposed: bool,
     pub complete: bool,
+    pub budget_exhausted: Option<BudgetKind>,
+    pub scan_remaining: Option<u64>,
+    pub decoded_remaining: Option<u64>,
 }
 
 /// Budget limits for streaming intake.
 #[derive(Clone, Copy, Debug)]
 pub struct StreamLimits {
     pub max_record_bytes: Option<u64>,
+    pub scan_remaining: Option<u64>,
     pub decoded_remaining: Option<u64>,
+}
+
+/// Parsed result for one standalone JSON value with updated remaining budgets.
+pub struct SingleJsonSummary {
+    pub node: JsonNode,
+    pub bytes: u64,
+    pub sha256: String,
+    pub scan_remaining: Option<u64>,
+    pub decoded_remaining: Option<u64>,
+}
+
+/// Outcome of parsing one standalone JSON file/member under intake bounds.
+pub enum SingleJsonOutcome {
+    Parsed(SingleJsonSummary),
+    Oversized {
+        bytes: u64,
+        scan_remaining: Option<u64>,
+        decoded_remaining: Option<u64>,
+    },
+    BudgetExhausted {
+        bytes: u64,
+        kind: BudgetKind,
+        scan_remaining: Option<u64>,
+        decoded_remaining: Option<u64>,
+    },
+    Malformed {
+        bytes: u64,
+        detail: String,
+        scan_remaining: Option<u64>,
+        decoded_remaining: Option<u64>,
+    },
 }
 
 /// Low-level buffered reader tracking absolute offset, full-member SHA-256,
@@ -308,12 +371,13 @@ struct TrackedReader<R: Read> {
     separator_active: bool,
     separator_start: u64,
     separator_bytes: Vec<u8>,
+    scan_remaining: Option<u64>,
     decoded_remaining: Option<u64>,
-    budget_exhausted: bool,
+    budget_exhausted: Option<BudgetKind>,
 }
 
 impl<R: Read> TrackedReader<R> {
-    fn new(inner: R, decoded_remaining: Option<u64>) -> Self {
+    fn new(inner: R, scan_remaining: Option<u64>, decoded_remaining: Option<u64>) -> Self {
         Self {
             inner,
             buf: vec![0u8; 64 * 1024],
@@ -330,8 +394,9 @@ impl<R: Read> TrackedReader<R> {
             separator_active: false,
             separator_start: 0,
             separator_bytes: Vec::new(),
+            scan_remaining,
             decoded_remaining,
-            budget_exhausted: false,
+            budget_exhausted: None,
         }
     }
 
@@ -346,6 +411,11 @@ impl<R: Read> TrackedReader<R> {
     fn start_separator(&mut self) {
         self.separator_active = true;
         self.separator_start = self.offset;
+        self.separator_bytes.clear();
+    }
+
+    fn cancel_separator(&mut self) {
+        self.separator_active = false;
         self.separator_bytes.clear();
     }
 
@@ -387,17 +457,38 @@ impl<R: Read> TrackedReader<R> {
             return Ok(Some(b));
         }
         if self.pos == self.len {
-            let max_read = match self.decoded_remaining {
-                Some(0) => {
-                    self.budget_exhausted = true;
-                    return Err(io::Error::other("decoded-byte budget exhausted"));
-                }
-                Some(rem) => self.buf.len().min(rem.min(usize::MAX as u64) as usize),
-                None => self.buf.len(),
+            if let Some(kind) = self.budget_exhausted {
+                return Err(io::Error::other(kind.detail()));
+            }
+            let exhausted = if self.scan_remaining == Some(0) {
+                Some(BudgetKind::Scan)
+            } else if self.decoded_remaining == Some(0) {
+                Some(BudgetKind::Decoded)
+            } else {
+                None
             };
+            if let Some(kind) = exhausted {
+                let mut probe = [0u8; 1];
+                let n = self.inner.read(&mut probe)?;
+                if n == 0 {
+                    return Ok(None);
+                }
+                self.budget_exhausted = Some(kind);
+                return Err(io::Error::other(kind.detail()));
+            }
+            let mut max_read = self.buf.len();
+            if let Some(rem) = self.scan_remaining {
+                max_read = max_read.min(rem.min(usize::MAX as u64) as usize);
+            }
+            if let Some(rem) = self.decoded_remaining {
+                max_read = max_read.min(rem.min(usize::MAX as u64) as usize);
+            }
             let n = self.inner.read(&mut self.buf[..max_read])?;
             if n == 0 {
                 return Ok(None);
+            }
+            if let Some(rem) = &mut self.scan_remaining {
+                *rem = rem.saturating_sub(n as u64);
             }
             if let Some(rem) = &mut self.decoded_remaining {
                 *rem = rem.saturating_sub(n as u64);
@@ -436,7 +527,7 @@ impl<R: Read> TrackedReader<R> {
                 }
             }
         }
-        if self.separator_active {
+        if self.separator_active && self.separator_bytes.len() < MAX_SEPARATOR_BYTES {
             self.separator_bytes.push(b);
         }
         Ok(Some(b))
@@ -453,17 +544,90 @@ impl<R: Read> TrackedReader<R> {
         }
     }
 
-    /// Consume the remaining bytes of the stream into `member_hasher` (and
-    /// separator buffer if active) until EOF.
+    /// Consume the remaining bytes of the stream into `member_hasher` until EOF
+    /// without buffering them into `separator_bytes`.
     fn drain_to_eof(&mut self) -> io::Result<()> {
+        self.cancel_separator();
         while self.consume_byte()?.is_some() {}
         Ok(())
     }
 
-    fn finish_member(mut self) -> (u64, String, Option<u64>) {
+    fn finish_member(mut self) -> (u64, String, Option<u64>, Option<u64>, Option<BudgetKind>) {
         let sha256 = hex_sha256(&self.member_hasher.finalize_reset());
-        (self.offset, sha256, self.decoded_remaining)
+        (
+            self.offset,
+            sha256,
+            self.scan_remaining,
+            self.decoded_remaining,
+            self.budget_exhausted,
+        )
     }
+}
+
+fn flush_separator_if_full<R: Read, F>(r: &mut TrackedReader<R>, on_piece: &mut F) -> Result<()>
+where
+    F: FnMut(StreamPiece) -> Result<()>,
+{
+    if r.separator_active && r.separator_bytes.len() >= MAX_SEPARATOR_BYTES {
+        if let Some((span, bytes, sha256)) = r.finish_separator() {
+            on_piece(StreamPiece::Separator {
+                span,
+                bytes,
+                sha256,
+            })?;
+        }
+        r.start_separator();
+    }
+    Ok(())
+}
+
+fn skip_whitespace_chunked<R: Read, F>(
+    r: &mut TrackedReader<R>,
+    on_piece: &mut F,
+) -> Result<Option<u8>>
+where
+    F: FnMut(StreamPiece) -> Result<()>,
+{
+    loop {
+        match r.peek_byte()? {
+            Some(b) if b.is_ascii_whitespace() => {
+                flush_separator_if_full(r, on_piece)?;
+                let _ = r.consume_byte()?;
+            }
+            other => return Ok(other),
+        }
+    }
+}
+
+fn finish_top_level_array_close<R: Read, F>(
+    r: &mut TrackedReader<R>,
+    on_piece: &mut F,
+    complete: &mut bool,
+) -> Result<()>
+where
+    F: FnMut(StreamPiece) -> Result<()>,
+{
+    flush_separator_if_full(r, on_piece)?;
+    let _ = r.consume_byte()?; // ']'
+    if let Some(trailing) = skip_whitespace_chunked(r, on_piece)? {
+        *complete = false;
+        let err_pos = r.current_offset();
+        let _ = r.drain_to_eof();
+        on_piece(StreamPiece::ParseError {
+            span: ByteSpan {
+                start: err_pos,
+                end: r.current_offset(),
+            },
+            detail: format!("unexpected trailing byte 0x{trailing:02x} after top-level JSON array"),
+        })?;
+    } else if let Some((span, bytes, sha256)) = r.finish_separator() {
+        on_piece(StreamPiece::Separator {
+            span,
+            bytes,
+            sha256,
+        })?;
+    }
+    Ok(())
 }
 
 /// Stream a JSON file or archive member (top-level array, single object,
@@ -477,9 +641,68 @@ pub fn stream_json_member<R: Read, F>(
 where
     F: FnMut(StreamPiece) -> Result<()>,
 {
-    let mut r = TrackedReader::new(reader, limits.decoded_remaining);
+    let mut r = TrackedReader::new(reader, limits.scan_remaining, limits.decoded_remaining);
+    let mut decomposed = false;
+    let mut complete = true;
+    let mut budget_emitted = false;
+
+    let body_res = stream_json_member_body(
+        &mut r,
+        limits,
+        &mut on_piece,
+        &mut decomposed,
+        &mut complete,
+        &mut budget_emitted,
+    );
+    if let Err(err) = body_res {
+        if let Some(kind) = r.budget_exhausted {
+            if !budget_emitted {
+                complete = false;
+                r.cancel_separator();
+                let pos = r.current_offset();
+                on_piece(StreamPiece::BudgetExhausted {
+                    span: ByteSpan {
+                        start: pos,
+                        end: pos,
+                    },
+                    kind,
+                })?;
+            } else {
+                return Err(err);
+            }
+        } else {
+            return Err(err);
+        }
+    }
+
+    let (total_bytes, sha256, scan_rem, decoded_rem, budget_exhausted) = r.finish_member();
+    Ok((
+        StreamMemberSummary {
+            bytes: total_bytes,
+            sha256,
+            decomposed,
+            complete,
+            budget_exhausted,
+            scan_remaining: scan_rem,
+            decoded_remaining: decoded_rem,
+        },
+        decoded_rem,
+    ))
+}
+
+fn stream_json_member_body<R: Read, F>(
+    r: &mut TrackedReader<R>,
+    limits: StreamLimits,
+    on_piece: &mut F,
+    decomposed: &mut bool,
+    complete: &mut bool,
+    budget_emitted: &mut bool,
+) -> Result<()>
+where
+    F: FnMut(StreamPiece) -> Result<()>,
+{
     r.start_separator();
-    let Some(first) = r.skip_whitespace()? else {
+    let Some(first) = skip_whitespace_chunked(r, on_piece)? else {
         if let Some((span, bytes, sha256)) = r.finish_separator() {
             on_piece(StreamPiece::Separator {
                 span,
@@ -487,27 +710,16 @@ where
                 sha256,
             })?;
         }
-        let (total_bytes, sha256, rem) = r.finish_member();
-        return Ok((
-            StreamMemberSummary {
-                bytes: total_bytes,
-                sha256,
-                decomposed: false,
-                complete: true,
-            },
-            rem,
-        ));
+        return Ok(());
     };
-
-    let mut decomposed = false;
-    let mut complete = true;
 
     match first {
         b'[' => {
-            decomposed = true;
+            *decomposed = true;
+            flush_separator_if_full(r, on_piece)?;
             let _ = r.consume_byte()?; // '['
             loop {
-                let Some(next) = r.skip_whitespace()? else {
+                let Some(next) = skip_whitespace_chunked(r, on_piece)? else {
                     if let Some((span, bytes, sha256)) = r.finish_separator() {
                         on_piece(StreamPiece::Separator {
                             span,
@@ -515,7 +727,7 @@ where
                             sha256,
                         })?;
                     }
-                    complete = false;
+                    *complete = false;
                     on_piece(StreamPiece::ParseError {
                         span: ByteSpan {
                             start: r.current_offset(),
@@ -526,15 +738,7 @@ where
                     break;
                 };
                 if next == b']' {
-                    let _ = r.consume_byte()?;
-                    r.drain_to_eof()?;
-                    if let Some((span, bytes, sha256)) = r.finish_separator() {
-                        on_piece(StreamPiece::Separator {
-                            span,
-                            bytes,
-                            sha256,
-                        })?;
-                    }
+                    finish_top_level_array_close(r, on_piece, complete)?;
                     break;
                 }
                 if let Some((span, bytes, sha256)) = r.finish_separator() {
@@ -544,14 +748,17 @@ where
                         sha256,
                     })?;
                 }
-                let ok = parse_one_stream_record(&mut r, limits.max_record_bytes, &mut on_piece)?;
+                let ok =
+                    parse_one_stream_record(r, limits.max_record_bytes, on_piece, budget_emitted)?;
                 if !ok {
-                    complete = false;
-                    let _ = r.drain_to_eof();
+                    *complete = false;
+                    if r.budget_exhausted.is_none() {
+                        let _ = r.drain_to_eof();
+                    }
                     break;
                 }
                 r.start_separator();
-                let Some(sep) = r.skip_whitespace()? else {
+                let Some(sep) = skip_whitespace_chunked(r, on_piece)? else {
                     if let Some((span, bytes, sha256)) = r.finish_separator() {
                         on_piece(StreamPiece::Separator {
                             span,
@@ -559,7 +766,7 @@ where
                             sha256,
                         })?;
                     }
-                    complete = false;
+                    *complete = false;
                     on_piece(StreamPiece::ParseError {
                         span: ByteSpan {
                             start: r.current_offset(),
@@ -570,23 +777,15 @@ where
                     break;
                 };
                 if sep == b',' {
+                    flush_separator_if_full(r, on_piece)?;
                     let _ = r.consume_byte()?;
                 } else if sep == b']' {
-                    let _ = r.consume_byte()?;
-                    r.drain_to_eof()?;
-                    if let Some((span, bytes, sha256)) = r.finish_separator() {
-                        on_piece(StreamPiece::Separator {
-                            span,
-                            bytes,
-                            sha256,
-                        })?;
-                    }
+                    finish_top_level_array_close(r, on_piece, complete)?;
                     break;
                 } else {
-                    complete = false;
+                    *complete = false;
                     let err_pos = r.current_offset();
                     let _ = r.drain_to_eof();
-                    let _ = r.finish_separator();
                     on_piece(StreamPiece::ParseError {
                         span: ByteSpan {
                             start: err_pos,
@@ -600,7 +799,7 @@ where
         }
         b'{' => {
             if let Some((span, bytes, sha256)) = r.finish_separator() {
-                decomposed = true;
+                *decomposed = true;
                 on_piece(StreamPiece::Separator {
                     span,
                     bytes,
@@ -608,16 +807,19 @@ where
                 })?;
             }
             loop {
-                let ok = parse_one_stream_record(&mut r, limits.max_record_bytes, &mut on_piece)?;
+                let ok =
+                    parse_one_stream_record(r, limits.max_record_bytes, on_piece, budget_emitted)?;
                 if !ok {
-                    complete = false;
-                    let _ = r.drain_to_eof();
+                    *complete = false;
+                    if r.budget_exhausted.is_none() {
+                        let _ = r.drain_to_eof();
+                    }
                     break;
                 }
                 r.start_separator();
-                let Some(next) = r.skip_whitespace()? else {
+                let Some(next) = skip_whitespace_chunked(r, on_piece)? else {
                     if let Some((span, bytes, sha256)) = r.finish_separator() {
-                        decomposed = true;
+                        *decomposed = true;
                         on_piece(StreamPiece::Separator {
                             span,
                             bytes,
@@ -627,7 +829,7 @@ where
                     break;
                 };
                 if next == b'{' {
-                    decomposed = true;
+                    *decomposed = true;
                     if let Some((span, bytes, sha256)) = r.finish_separator() {
                         on_piece(StreamPiece::Separator {
                             span,
@@ -636,10 +838,9 @@ where
                         })?;
                     }
                 } else {
-                    complete = false;
+                    *complete = false;
                     let err_pos = r.current_offset();
                     let _ = r.drain_to_eof();
-                    let _ = r.finish_separator();
                     on_piece(StreamPiece::ParseError {
                         span: ByteSpan {
                             start: err_pos,
@@ -652,10 +853,9 @@ where
             }
         }
         other => {
-            complete = false;
+            *complete = false;
             let err_pos = r.current_offset();
             let _ = r.drain_to_eof();
-            let _ = r.finish_separator();
             on_piece(StreamPiece::ParseError {
                 span: ByteSpan {
                     start: err_pos,
@@ -665,37 +865,135 @@ where
             })?;
         }
     }
+    Ok(())
+}
 
-    let (total_bytes, sha256, rem) = r.finish_member();
-    Ok((
-        StreamMemberSummary {
-            bytes: total_bytes,
-            sha256,
-            decomposed,
-            complete,
+/// Parse one standalone JSON value (object/array/scalar) from a reader under
+/// explicit record, scan, and decoded byte bounds.
+pub fn parse_single_json_bounded<R: Read>(reader: R, limits: StreamLimits) -> SingleJsonOutcome {
+    let mut r = TrackedReader::new(reader, limits.scan_remaining, limits.decoded_remaining);
+    match r.skip_whitespace() {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            let (bytes, _, scan_remaining, decoded_remaining, _) = r.finish_member();
+            return SingleJsonOutcome::Malformed {
+                bytes,
+                detail: "empty JSON input".to_owned(),
+                scan_remaining,
+                decoded_remaining,
+            };
+        }
+        Err(err) => {
+            let (bytes, _, scan_remaining, decoded_remaining, exhausted) = r.finish_member();
+            if let Some(kind) = exhausted {
+                return SingleJsonOutcome::BudgetExhausted {
+                    bytes,
+                    kind,
+                    scan_remaining,
+                    decoded_remaining,
+                };
+            }
+            return SingleJsonOutcome::Malformed {
+                bytes,
+                detail: format!("{err:#}"),
+                scan_remaining,
+                decoded_remaining,
+            };
+        }
+    }
+    r.start_record();
+    let parsed = parse_value(&mut r, 0, limits.max_record_bytes);
+    let _ = r.finish_record();
+    match parsed {
+        Ok(node) => match r.skip_whitespace() {
+            Ok(None) => {
+                let (bytes, sha256, scan_remaining, decoded_remaining, _) = r.finish_member();
+                SingleJsonOutcome::Parsed(SingleJsonSummary {
+                    node,
+                    bytes,
+                    sha256,
+                    scan_remaining,
+                    decoded_remaining,
+                })
+            }
+            Ok(Some(trailing)) => {
+                let (bytes, _, scan_remaining, decoded_remaining, _) = r.finish_member();
+                SingleJsonOutcome::Malformed {
+                    bytes,
+                    detail: format!("unexpected trailing byte 0x{trailing:02x} after JSON value"),
+                    scan_remaining,
+                    decoded_remaining,
+                }
+            }
+            Err(err) => {
+                let (bytes, _, scan_remaining, decoded_remaining, exhausted) = r.finish_member();
+                if let Some(kind) = exhausted {
+                    SingleJsonOutcome::BudgetExhausted {
+                        bytes,
+                        kind,
+                        scan_remaining,
+                        decoded_remaining,
+                    }
+                } else {
+                    SingleJsonOutcome::Malformed {
+                        bytes,
+                        detail: format!("{err:#}"),
+                        scan_remaining,
+                        decoded_remaining,
+                    }
+                }
+            }
         },
-        rem,
-    ))
+        Err(err) => {
+            let is_oversized = err.downcast_ref::<RecordAbort>().is_some();
+            let (bytes, _, scan_remaining, decoded_remaining, exhausted) = r.finish_member();
+            if let Some(kind) = exhausted {
+                SingleJsonOutcome::BudgetExhausted {
+                    bytes,
+                    kind,
+                    scan_remaining,
+                    decoded_remaining,
+                }
+            } else if is_oversized {
+                SingleJsonOutcome::Oversized {
+                    bytes,
+                    scan_remaining,
+                    decoded_remaining,
+                }
+            } else {
+                SingleJsonOutcome::Malformed {
+                    bytes,
+                    detail: format!("{err:#}"),
+                    scan_remaining,
+                    decoded_remaining,
+                }
+            }
+        }
+    }
 }
 
 /// Parse one standalone JSON value (object/array/scalar) from a reader with
 /// byte-span tracking and string lifting.
 pub fn parse_single_json<R: Read>(reader: R) -> Result<(JsonNode, u64, String)> {
-    let mut r = TrackedReader::new(reader, None);
-    let Some(_) = r.skip_whitespace()? else {
-        bail!("empty JSON input");
-    };
-    r.start_record();
-    let node = parse_value(&mut r, 0, None)?;
-    let _ = r.finish_record();
-    r.drain_to_eof()?;
-    let (bytes, sha256, _) = r.finish_member();
-    Ok((node, bytes, sha256))
+    match parse_single_json_bounded(
+        reader,
+        StreamLimits {
+            max_record_bytes: None,
+            scan_remaining: None,
+            decoded_remaining: None,
+        },
+    ) {
+        SingleJsonOutcome::Parsed(s) => Ok((s.node, s.bytes, s.sha256)),
+        SingleJsonOutcome::Oversized { .. } => bail!("JSON value exceeded record limit"),
+        SingleJsonOutcome::BudgetExhausted { kind, .. } => bail!("{}", kind.detail()),
+        SingleJsonOutcome::Malformed { detail, .. } => bail!("{detail}"),
+    }
 }
 
 enum ParseOutcome {
     Parsed(JsonNode),
     Oversized,
+    BudgetExhausted(BudgetKind),
     Malformed(String),
 }
 
@@ -703,6 +1001,7 @@ fn parse_one_stream_record<R: Read, F>(
     r: &mut TrackedReader<R>,
     max_record_bytes: Option<u64>,
     on_piece: &mut F,
+    budget_emitted: &mut bool,
 ) -> Result<bool>
 where
     F: FnMut(StreamPiece) -> Result<()>,
@@ -711,11 +1010,21 @@ where
     let outcome = match parse_value(r, 0, max_record_bytes) {
         Ok(node) => ParseOutcome::Parsed(node),
         Err(err) => {
-            if let Some(RecordAbort::Oversized(state)) = err.downcast_ref::<RecordAbort>() {
+            if let Some(kind) = r.budget_exhausted {
+                ParseOutcome::BudgetExhausted(kind)
+            } else if let Some(RecordAbort::Oversized(state)) = err.downcast_ref::<RecordAbort>() {
                 // Skip remaining bytes of the oversized JSON value so sibling
                 // records in the same shard can still be read cleanly.
-                skip_rest_of_value(r, *state)?;
-                ParseOutcome::Oversized
+                match skip_rest_of_value(r, *state) {
+                    Ok(()) => ParseOutcome::Oversized,
+                    Err(skip_err) => {
+                        if let Some(kind) = r.budget_exhausted {
+                            ParseOutcome::BudgetExhausted(kind)
+                        } else {
+                            return Err(skip_err);
+                        }
+                    }
+                }
             } else {
                 ParseOutcome::Malformed(format!("{err:#}"))
             }
@@ -738,6 +1047,11 @@ where
                 reason: "record-bytes-bound".to_owned(),
             })?;
             Ok(true)
+        }
+        ParseOutcome::BudgetExhausted(kind) => {
+            *budget_emitted = true;
+            on_piece(StreamPiece::BudgetExhausted { span, kind })?;
+            Ok(false)
         }
         ParseOutcome::Malformed(detail) => {
             on_piece(StreamPiece::ParseError { span, detail })?;
@@ -1084,6 +1398,7 @@ impl StreamingBase64Hasher {
 struct StreamingPercentHasher {
     state: u8, // 0 = normal, 1 = saw '%', 2 = saw '%X'
     hi: u8,
+    hi_byte: u8,
     hasher: Sha256,
     decoded_bytes: u64,
 }
@@ -1093,6 +1408,7 @@ impl StreamingPercentHasher {
         Self {
             state: 0,
             hi: 0,
+            hi_byte: 0,
             hasher: Sha256::new(),
             decoded_bytes: 0,
         }
@@ -1111,7 +1427,12 @@ impl StreamingPercentHasher {
             1 => {
                 if let Some(nibble) = hex_nibble(b) {
                     self.hi = nibble;
+                    self.hi_byte = b;
                     self.state = 2;
+                } else if b == b'%' {
+                    self.hasher.update(*b"%");
+                    self.decoded_bytes += 1;
+                    self.state = 1;
                 } else {
                     self.hasher.update([b'%', b]);
                     self.decoded_bytes += 2;
@@ -1123,19 +1444,31 @@ impl StreamingPercentHasher {
                     let byte = (self.hi << 4) | lo;
                     self.hasher.update([byte]);
                     self.decoded_bytes += 1;
-                } else {
-                    self.hasher.update([b'%', b]);
+                    self.state = 0;
+                } else if b == b'%' {
+                    self.hasher.update([b'%', self.hi_byte]);
                     self.decoded_bytes += 2;
+                    self.state = 1;
+                } else {
+                    self.hasher.update([b'%', self.hi_byte, b]);
+                    self.decoded_bytes += 3;
+                    self.state = 0;
                 }
-                self.state = 0;
             }
         }
     }
 
     fn finish(mut self) -> (String, u64) {
-        if self.state == 1 {
-            self.hasher.update(*b"%");
-            self.decoded_bytes += 1;
+        match self.state {
+            1 => {
+                self.hasher.update(*b"%");
+                self.decoded_bytes += 1;
+            }
+            2 => {
+                self.hasher.update([b'%', self.hi_byte]);
+                self.decoded_bytes += 2;
+            }
+            _ => {}
         }
         (hex_sha256(&self.hasher.finalize()), self.decoded_bytes)
     }
@@ -1155,27 +1488,24 @@ enum ActiveDataUri {
         media_type: String,
         uri_raw_start: u64,
         payload_raw_start: u64,
-        is_whole_string: bool,
+        starts_at_zero: bool,
         decoder: StreamingBase64Hasher,
     },
     UrlEncoded {
         media_type: String,
         uri_raw_start: u64,
         payload_raw_start: u64,
-        is_whole_string: bool,
+        starts_at_zero: bool,
         decoder: StreamingPercentHasher,
     },
 }
 
 impl ActiveDataUri {
-    fn is_whole_string(&self) -> bool {
+    fn starts_at_zero(&self) -> bool {
         match self {
-            Self::Base64 {
-                is_whole_string, ..
+            Self::Base64 { starts_at_zero, .. } | Self::UrlEncoded { starts_at_zero, .. } => {
+                *starts_at_zero
             }
-            | Self::UrlEncoded {
-                is_whole_string, ..
-            } => *is_whole_string,
         }
     }
 
@@ -1188,14 +1518,14 @@ impl ActiveDataUri {
         }
     }
 
-    fn finish(self, payload_raw_end: u64) -> LiftedDataUri {
+    fn finish(self, payload_raw_end: u64, is_whole_string: bool) -> LiftedDataUri {
         match self {
             Self::Base64 {
                 media_type,
                 uri_raw_start,
                 payload_raw_start,
-                is_whole_string,
                 decoder,
+                ..
             } => {
                 let (decoded_sha256, decoded_bytes) = decoder.finish();
                 LiftedDataUri {
@@ -1218,8 +1548,8 @@ impl ActiveDataUri {
                 media_type,
                 uri_raw_start,
                 payload_raw_start,
-                is_whole_string,
                 decoder,
+                ..
             } => {
                 let (decoded_sha256, decoded_bytes) = decoder.finish();
                 LiftedDataUri {
@@ -1300,8 +1630,8 @@ fn parse_string<R: Read>(
             if let Some(uri) = active_uri.take() {
                 let payload_end = char_raw_start;
                 let idx = data_uris.len();
-                let is_whole = uri.is_whole_string();
-                data_uris.push(uri.finish(payload_end));
+                let is_whole = uri.starts_at_zero();
+                data_uris.push(uri.finish(payload_end, is_whole));
                 if !is_whole && !exceeded_size_limit {
                     buf.push_str(&format!("\0DATA_URI_REF:{idx}\0"));
                 }
@@ -1356,19 +1686,19 @@ fn parse_string<R: Read>(
         }
 
         // If we are inside an active `data:` URI payload, check for delimiter
-        // (for embedded URIs) or stream directly into the URI hasher.
+        // (including URIs starting at offset 0 followed by whitespace/prose)
+        // or stream directly into the URI hasher.
         if let Some(uri) = &mut active_uri {
-            let terminates = !uri.is_whole_string()
-                && (decoded_char.is_whitespace()
-                    || matches!(decoded_char, ')' | ']' | '"' | '\'' | '<' | '>'));
+            let terminates = decoded_char.is_whitespace()
+                || matches!(decoded_char, ')' | ']' | '"' | '\'' | '<' | '>');
             if terminates {
-                let finished = active_uri.take().unwrap().finish(char_raw_start);
+                let finished = active_uri.take().unwrap().finish(char_raw_start, false);
                 let idx = data_uris.len();
                 data_uris.push(finished);
                 if !exceeded_size_limit {
                     buf.push_str(&format!("\0DATA_URI_REF:{idx}\0"));
                 }
-                // Fall through to process `decoded_char` in Normal mode!
+                // Fall through to process `decoded_char` in normal mode.
             } else {
                 uri.push_str(encoded);
                 continue;
@@ -1391,7 +1721,7 @@ fn parse_string<R: Read>(
         window.push_back((decoded_char, char_raw_start, char_decoded_offset));
 
         if decoded_char == ',' {
-            if let Some((media_type, is_base64, uri_raw_start, header_char_len, is_whole_string)) =
+            if let Some((media_type, is_base64, uri_raw_start, header_char_len, starts_at_zero)) =
                 detect_data_uri_header(&window)
             {
                 // Strip the `data:<header>,` text we just pushed into `buf` for
@@ -1411,7 +1741,7 @@ fn parse_string<R: Read>(
                         media_type,
                         uri_raw_start,
                         payload_raw_start: char_raw_end,
-                        is_whole_string,
+                        starts_at_zero,
                         decoder: StreamingBase64Hasher::new(),
                     }
                 } else {
@@ -1419,7 +1749,7 @@ fn parse_string<R: Read>(
                         media_type,
                         uri_raw_start,
                         payload_raw_start: char_raw_end,
-                        is_whole_string,
+                        starts_at_zero,
                         decoder: StreamingPercentHasher::new(),
                     }
                 });
@@ -1461,11 +1791,12 @@ fn detect_data_uri_header(
     {
         return None;
     }
-    let boundary_ok = idx == 0
-        || matches!(
-            chars[idx - 1].0,
-            '(' | '[' | '"' | '\'' | '<' | '=' | ' ' | '\n' | '\r' | '\t'
-        );
+    let boundary_ok = chars[idx].2 == 0
+        || (idx > 0
+            && matches!(
+                chars[idx - 1].0,
+                '(' | '[' | '"' | '\'' | '<' | '=' | ' ' | '\n' | '\r' | '\t'
+            ));
     if !boundary_ok {
         return None;
     }
@@ -1473,7 +1804,7 @@ fn detect_data_uri_header(
         .iter()
         .map(|(c, _, _)| *c)
         .collect();
-    let is_whole_string = chars[idx].2 == 0;
+    let starts_at_zero = chars[idx].2 == 0;
     // Validate media type and parameters: must have `;base64` or a `type/subtype`
     // media type so prose like "data: foo, bar" is never mistaken for a data URI.
     let mut parts = header.split(';');
@@ -1514,7 +1845,7 @@ fn detect_data_uri_header(
         is_base64,
         chars[idx].1,
         chars.len() - idx,
-        is_whole_string,
+        starts_at_zero,
     ))
 }
 
@@ -1602,6 +1933,7 @@ mod tests {
             &raw[..],
             StreamLimits {
                 max_record_bytes: None,
+                scan_remaining: None,
                 decoded_remaining: None,
             },
             |piece| {
@@ -1707,5 +2039,159 @@ mod tests {
         assert_eq!(body.decoded_chars, LIFT_STRING_BYTES + 123);
         assert_eq!(body.decoded_sha256, expected_sha);
         assert_eq!(body.prefix.len(), LIFTED_PREFIX_BYTES);
+    }
+
+    #[test]
+    fn rejects_non_whitespace_trailing_bytes_after_top_level_array() {
+        for raw in [&b"[{\"id\":\"c1\"}] trailing"[..], &b"[] trailing"[..]] {
+            let mut parse_errors = Vec::new();
+            let (summary, _) = stream_json_member(
+                raw,
+                StreamLimits {
+                    max_record_bytes: None,
+                    scan_remaining: None,
+                    decoded_remaining: None,
+                },
+                |piece| {
+                    if let StreamPiece::ParseError { detail, .. } = piece {
+                        parse_errors.push(detail);
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert!(!summary.complete);
+            assert_eq!(parse_errors.len(), 1);
+            assert!(parse_errors[0].contains("unexpected trailing byte"));
+        }
+    }
+
+    #[test]
+    fn classifies_decoded_budget_exhaustion_as_budget_not_malformed() {
+        let raw = b"[{\"id\":\"c1\",\"text\":\"hello world\"}]";
+        let mut parse_errors = 0usize;
+        let mut budget_hits = Vec::new();
+        let (summary, rem) = stream_json_member(
+            &raw[..],
+            StreamLimits {
+                max_record_bytes: None,
+                scan_remaining: None,
+                decoded_remaining: Some(12),
+            },
+            |piece| {
+                match piece {
+                    StreamPiece::ParseError { .. } => parse_errors += 1,
+                    StreamPiece::BudgetExhausted { kind, .. } => budget_hits.push(kind),
+                    _ => {}
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(!summary.complete);
+        assert_eq!(summary.budget_exhausted, Some(BudgetKind::Decoded));
+        assert_eq!(rem, Some(0));
+        assert_eq!(parse_errors, 0);
+        assert_eq!(budget_hits, vec![BudgetKind::Decoded]);
+
+        let (exact_summary, exact_rem) = stream_json_member(
+            &raw[..],
+            StreamLimits {
+                max_record_bytes: None,
+                scan_remaining: None,
+                decoded_remaining: Some(raw.len() as u64),
+            },
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert!(exact_summary.complete);
+        assert_eq!(exact_summary.budget_exhausted, None);
+        assert_eq!(exact_rem, Some(0));
+    }
+
+    #[test]
+    fn chunks_oversized_whitespace_separator_without_unbounded_buffer() {
+        let mut raw = Vec::with_capacity(MAX_SEPARATOR_BYTES + 64);
+        raw.push(b'[');
+        raw.resize(1 + MAX_SEPARATOR_BYTES + 16, b' ');
+        raw.extend_from_slice(br#"{"id":"c1"}]"#);
+
+        let mut rebuilt = Vec::new();
+        let mut sep_chunks = 0usize;
+        let (summary, _) = stream_json_member(
+            &raw[..],
+            StreamLimits {
+                max_record_bytes: None,
+                scan_remaining: None,
+                decoded_remaining: None,
+            },
+            |piece| {
+                match piece {
+                    StreamPiece::Separator { span, bytes, .. } => {
+                        sep_chunks += 1;
+                        assert!(bytes.len() <= MAX_SEPARATOR_BYTES);
+                        assert_eq!(rebuilt.len() as u64, span.start);
+                        rebuilt.extend_from_slice(&bytes);
+                        assert_eq!(rebuilt.len() as u64, span.end);
+                    }
+                    StreamPiece::Record {
+                        span, inline_bytes, ..
+                    } => {
+                        let bytes = inline_bytes.unwrap();
+                        assert_eq!(rebuilt.len() as u64, span.start);
+                        rebuilt.extend_from_slice(&bytes);
+                        assert_eq!(rebuilt.len() as u64, span.end);
+                    }
+                    other => panic!(
+                        "unexpected piece: {}",
+                        matches!(other, StreamPiece::ParseError { .. })
+                    ),
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(summary.complete);
+        assert!(sep_chunks >= 3);
+        assert_eq!(rebuilt, raw);
+    }
+
+    #[test]
+    fn streaming_percent_hasher_preserves_hi_and_flushes_trailing_partial() {
+        let cases: &[(&[u8], &[u8])] = &[
+            (b"%A", b"%A"),
+            (b"%aZ", b"%aZ"),
+            (b"%A%20", b"%A "),
+            (b"%%20", b"% "),
+            (b"hello%", b"hello%"),
+        ];
+        for (input, expected) in cases {
+            let mut h = StreamingPercentHasher::new();
+            for &b in *input {
+                h.push_byte(b);
+            }
+            let (sha, len) = h.finish();
+            assert_eq!(len, expected.len() as u64);
+            assert_eq!(sha, hex_sha256(&Sha256::digest(expected)));
+        }
+    }
+
+    #[test]
+    fn data_uri_at_offset_zero_followed_by_prose_terminates_cleanly() {
+        let png_bytes = b"\x89PNG\r\n\x1a\nfake-png-payload";
+        let b64 = base64::engine::general_purpose::STANDARD.encode(png_bytes);
+        let expected_sha = hex_sha256(&Sha256::digest(png_bytes));
+        let json = format!("{{\"msg\":\"data:image/png;base64,{b64} followed by prose\"}}");
+        let (node, _, _) = parse_single_json(json.as_bytes()).unwrap();
+        let JsonNode::LiftedString(msg) = node.get("msg").unwrap() else {
+            panic!("expected lifted string");
+        };
+        assert_eq!(msg.data_uris.len(), 1);
+        assert!(!msg.data_uris[0].is_whole_string);
+        assert_eq!(msg.data_uris[0].decoded_sha256, expected_sha);
+        assert_eq!(
+            msg.sanitized_text.as_deref(),
+            Some("\0DATA_URI_REF:0\0 followed by prose")
+        );
     }
 }

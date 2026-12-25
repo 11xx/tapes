@@ -16,6 +16,8 @@ use crate::model::{BoundedText, RecordRef};
 
 const MAX_EACH_ITEMS: usize = 128;
 const MAX_EACH_DEPTH: usize = 8;
+const MAX_EACH_TOTAL_ITERATIONS: usize = 4_096;
+const MAX_ARITH_DEPTH: usize = 64;
 const MAX_EXPANDED_BYTES: usize = 512 * 1024;
 const MAX_EXTRACTED_PARTS: usize = 64;
 const MAX_TAG_ITERATIONS: usize = 8_192;
@@ -435,7 +437,8 @@ fn project_dil_segment(
 
     // 2. Expand bounded `{#each ...}` loops.
     if working.contains("{#each ") {
-        working = expand_each_blocks(&working, &env, 0);
+        let mut remaining_iterations = MAX_EACH_TOTAL_ITERATIONS;
+        working = expand_each_blocks(&working, &env, 0, &mut remaining_iterations);
     }
 
     // 3. Evaluate remaining simple bound variable expressions in prose (e.g., `{selected}`).
@@ -600,9 +603,10 @@ fn quote_unquoted_js_keys(input: &str) -> String {
         let b = bytes[i];
         if in_string {
             if escaped {
-                out.push(b as char);
+                let ch = input[i..].chars().next().unwrap();
+                out.push(ch);
                 escaped = false;
-                i += 1;
+                i += ch.len_utf8();
                 continue;
             }
             if b == b'\\' {
@@ -715,13 +719,21 @@ fn find_matching_brace(input: &str, open_pos: usize) -> Option<usize> {
     None
 }
 
-fn expand_each_blocks(input: &str, env: &DilEnv, depth: usize) -> String {
-    if depth >= MAX_EACH_DEPTH || !input.contains("{#each ") {
+fn expand_each_blocks(
+    input: &str,
+    env: &DilEnv,
+    depth: usize,
+    remaining_iterations: &mut usize,
+) -> String {
+    if depth >= MAX_EACH_DEPTH || *remaining_iterations == 0 || !input.contains("{#each ") {
         return input.to_owned();
     }
     let mut out = String::with_capacity(input.len());
     let mut cursor = 0usize;
     while let Some(rel) = input[cursor..].find("{#each ") {
+        if *remaining_iterations == 0 {
+            break;
+        }
         let start = cursor + rel;
         out.push_str(&input[cursor..start]);
         let Some(header_end) = find_matching_brace(input, start) else {
@@ -734,7 +746,7 @@ fn expand_each_blocks(input: &str, env: &DilEnv, depth: usize) -> String {
             return out;
         };
         let body = &input[header_end + 1..body_end];
-        let expanded = expand_one_each(header, body, env, depth);
+        let expanded = expand_one_each(header, body, env, depth, remaining_iterations);
         if out.len().saturating_add(expanded.len()) > MAX_EXPANDED_BYTES {
             out.push_str(&input[start..close_end]);
         } else {
@@ -770,7 +782,13 @@ fn find_matching_each_end(input: &str, from: usize) -> Option<(usize, usize)> {
     None
 }
 
-fn expand_one_each(header: &str, body: &str, env: &DilEnv, depth: usize) -> String {
+fn expand_one_each(
+    header: &str,
+    body: &str,
+    env: &DilEnv,
+    depth: usize,
+    remaining_iterations: &mut usize,
+) -> String {
     let Some((expr_str, binding_str)) = header.rsplit_once(" as ") else {
         return format!("{{#each {header}}}{body}{{/each}}");
     };
@@ -791,6 +809,10 @@ fn expand_one_each(header: &str, body: &str, env: &DilEnv, depth: usize) -> Stri
 
     let mut out = String::new();
     for (idx, item) in items.into_iter().take(MAX_EACH_ITEMS).enumerate() {
+        if *remaining_iterations == 0 {
+            break;
+        }
+        *remaining_iterations -= 1;
         let mut local = HashMap::new();
         for (k, v) in &env.scalars {
             local.insert(k.clone(), v.clone());
@@ -803,7 +825,7 @@ fn expand_one_each(header: &str, body: &str, env: &DilEnv, depth: usize) -> Stri
             arrays: env.arrays.clone(),
             scalars: local.clone(),
         };
-        let step_body = expand_each_blocks(body, &nested_env, depth + 1);
+        let step_body = expand_each_blocks(body, &nested_env, depth + 1, remaining_iterations);
         let rendered = substitute_template_expressions(&step_body, &local, &env.arrays);
         if out.len().saturating_add(rendered.len()) > MAX_EXPANDED_BYTES {
             break;
@@ -911,6 +933,7 @@ fn eval_dil_expr(
         let mut parser = ArithParser {
             input: expr.as_bytes(),
             pos: 0,
+            depth: 0,
             vars,
         };
         if let Some(num) = parser.parse_expr() {
@@ -1005,6 +1028,7 @@ fn format_number(num: f64) -> String {
 struct ArithParser<'a> {
     input: &'a [u8],
     pos: usize,
+    depth: usize,
     vars: &'a HashMap<String, Value>,
 }
 
@@ -1056,6 +1080,16 @@ impl ArithParser<'_> {
     }
 
     fn parse_factor(&mut self) -> Option<f64> {
+        if self.depth >= MAX_ARITH_DEPTH {
+            return None;
+        }
+        self.depth += 1;
+        let result = self.parse_factor_inner();
+        self.depth -= 1;
+        result
+    }
+
+    fn parse_factor_inner(&mut self) -> Option<f64> {
         self.skip_ws();
         match self.input.get(self.pos)? {
             b'(' => {
@@ -3447,5 +3481,51 @@ pub struct Policy {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn quote_unquoted_js_keys_handles_escaped_multibyte_utf8() {
+        let input = "{label: \"hello\\\u{00E9}world\", next: \"ok\"}";
+        let normalized = quote_unquoted_js_keys(input);
+        assert!(normalized.contains("\"label\""));
+        assert!(normalized.contains("\"next\""));
+        assert!(normalized.contains("\\\u{00E9}world"));
+    }
+
+    #[test]
+    fn arith_parser_caps_recursion_depth_without_stack_overflow() {
+        let vars = HashMap::new();
+        let arrays = HashMap::new();
+
+        assert_eq!(
+            eval_dil_expr("((1 + 2) * 3)", &vars, &arrays).as_deref(),
+            Some("9")
+        );
+
+        let deep_parens = format!("{}1+1{}", "(".repeat(2_000), ")".repeat(2_000));
+        assert_eq!(eval_dil_expr(&deep_parens, &vars, &arrays), None);
+
+        let deep_unary = format!("{}1", "-".repeat(2_000));
+        assert_eq!(eval_dil_expr(&deep_unary, &vars, &arrays), None);
+    }
+
+    #[test]
+    fn expand_each_blocks_caps_total_iterations_on_nested_empty_loops() {
+        let mut env = DilEnv::default();
+        env.arrays.insert(
+            "items".to_owned(),
+            (0..MAX_EACH_ITEMS).map(|i| json!(i)).collect(),
+        );
+        let mut template = String::new();
+        for level in 0..MAX_EACH_DEPTH {
+            template.push_str(&format!("{{#each items as x{level}}}"));
+        }
+        for _ in 0..MAX_EACH_DEPTH {
+            template.push_str("{/each}");
+        }
+
+        let mut remaining = MAX_EACH_TOTAL_ITERATIONS;
+        let _ = expand_each_blocks(&template, &env, 0, &mut remaining);
+        assert_eq!(remaining, 0);
     }
 }

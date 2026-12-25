@@ -45,6 +45,10 @@ pub struct ProjectContext {
     pub file_kind_hints: HashMap<String, String>,
     /// `conversation_native_id -> conversation_seq` recorded as conversations emit.
     pub conversation_seqs: HashMap<String, u64>,
+    /// Per-message canonical text SHA-256 overrides keyed by `part_index`,
+    /// substituting `\0DATA_URI_REF:{idx}\0` with `data-sha256:{decoded_sha256}`
+    /// so `content_sha256` stays independent of stream-global asset IDs.
+    pending_canonical_text_digests: HashMap<usize, String>,
 }
 
 impl Default for ProjectContext {
@@ -60,6 +64,7 @@ impl ProjectContext {
             next_asset_seq: 1,
             file_kind_hints: HashMap::new(),
             conversation_seqs: HashMap::new(),
+            pending_canonical_text_digests: HashMap::new(),
         }
     }
 
@@ -361,6 +366,7 @@ fn project_mapping_message(
     let msg_ptr = format!("/mapping/{}/message", escape_pointer_segment(node_id));
     let mut parts: Vec<MessagePart> = Vec::new();
     let asset_start = assets.len();
+    ctx.pending_canonical_text_digests.clear();
 
     if let Some(content) = content_node {
         extract_json_content_parts(
@@ -471,7 +477,9 @@ fn project_mapping_message(
         .iter()
         .map(|a| (a.asset_id.as_str(), a))
         .collect();
-    let content_sha256 = compute_content_sha256(role, message_kind, &parts, &asset_map);
+    let canonical_digests = std::mem::take(&mut ctx.pending_canonical_text_digests);
+    let content_sha256 =
+        compute_content_sha256_inner(role, message_kind, &parts, &asset_map, &canonical_digests);
 
     Some(MessageEvent {
         kind: "message".to_owned(),
@@ -1385,10 +1393,17 @@ fn emit_lifted_string_parts(
         let part_index = parts.len();
         if let Some(sanitized) = &ls.sanitized_text {
             let mut rendered = sanitized.clone();
-            for (idx, aid) in created_ids.iter().enumerate() {
+            let mut canonical = sanitized.clone();
+            for (idx, (uri, aid)) in ls.data_uris.iter().zip(created_ids.iter()).enumerate() {
                 let marker = format!("\0DATA_URI_REF:{idx}\0");
                 rendered = rendered.replace(&marker, &format!("asset:{aid}"));
+                canonical =
+                    canonical.replace(&marker, &format!("data-sha256:{}", uri.decoded_sha256));
             }
+            ctx.pending_canonical_text_digests.insert(
+                part_index,
+                hex_sha256(&Sha256::digest(canonical.as_bytes())),
+            );
             parts.push(make_derived_text_part(
                 part_index,
                 service,
@@ -1555,6 +1570,7 @@ pub fn project_chatgpt_exporter_flat_json(
         let msg_ptr = format!("/{messages_key}/{idx}");
         let mut parts = Vec::new();
         let asset_start = assets.len();
+        ctx.pending_canonical_text_digests.clear();
         if let Some(content) = item.get("content") {
             let ct = content
                 .get("content_type")
@@ -1590,7 +1606,14 @@ pub fn project_chatgpt_exporter_flat_json(
             .iter()
             .map(|a| (a.asset_id.as_str(), a))
             .collect();
-        let content_sha256 = compute_content_sha256(role, message_kind, &parts, &asset_map);
+        let canonical_digests = std::mem::take(&mut ctx.pending_canonical_text_digests);
+        let content_sha256 = compute_content_sha256_inner(
+            role,
+            message_kind,
+            &parts,
+            &asset_map,
+            &canonical_digests,
+        );
         let branch_ordinal = messages.len();
         messages.push(MessageEvent {
             kind: "message".to_owned(),
@@ -1949,6 +1972,7 @@ pub fn project_perplexity_conversation(
                     }
                 }
                 JsonNode::LiftedString(_) => {
+                    ctx.pending_canonical_text_digests.clear();
                     emit_text_node_parts(
                         val,
                         entry,
@@ -2002,7 +2026,14 @@ pub fn project_perplexity_conversation(
                 .iter()
                 .map(|a| (a.asset_id.as_str(), a))
                 .collect();
-            let content_sha256 = compute_content_sha256(role, message_kind, &parts, &asset_map);
+            let canonical_digests = std::mem::take(&mut ctx.pending_canonical_text_digests);
+            let content_sha256 = compute_content_sha256_inner(
+                role,
+                message_kind,
+                &parts,
+                &asset_map,
+                &canonical_digests,
+            );
             let branch_ordinal = messages.len();
             messages.push(MessageEvent {
                 kind: "message".to_owned(),
@@ -2233,6 +2264,7 @@ pub fn project_cos_conversation(
                 };
                 let mut parts = Vec::new();
                 let asset_start = assets.len();
+                ctx.pending_canonical_text_digests.clear();
                 emit_text_node_parts(
                     text_node,
                     record,
@@ -2252,7 +2284,14 @@ pub fn project_cos_conversation(
                     .iter()
                     .map(|a| (a.asset_id.as_str(), a))
                     .collect();
-                let content_sha256 = compute_content_sha256(role, message_kind, &parts, &asset_map);
+                let canonical_digests = std::mem::take(&mut ctx.pending_canonical_text_digests);
+                let content_sha256 = compute_content_sha256_inner(
+                    role,
+                    message_kind,
+                    &parts,
+                    &asset_map,
+                    &canonical_digests,
+                );
                 let branch_ordinal = messages.len();
                 messages.push(MessageEvent {
                     kind: "message".to_owned(),
@@ -2530,12 +2569,22 @@ pub fn project_cos_conversation(
 }
 
 /// Deterministic profile-level message content digest independent of outer JSON
-/// envelope or object IDs.
+/// envelope, object IDs, and stream-global asset ID counters.
 pub fn compute_content_sha256(
     role: &str,
     message_kind: &str,
     parts: &[MessagePart],
     assets: &HashMap<&str, &AssetEvent>,
+) -> String {
+    compute_content_sha256_inner(role, message_kind, parts, assets, &HashMap::new())
+}
+
+fn compute_content_sha256_inner(
+    role: &str,
+    message_kind: &str,
+    parts: &[MessagePart],
+    assets: &HashMap<&str, &AssetEvent>,
+    canonical_text_digests: &HashMap<usize, String>,
 ) -> String {
     let mut hasher = Sha256::new();
     hasher.update(MESSAGE_CONTENT_DIGEST_VERSION.as_bytes());
@@ -2547,9 +2596,25 @@ pub fn compute_content_sha256(
     for part in parts {
         hasher.update(part.kind.as_bytes());
         hasher.update([0]);
-        if let Some(sha) = &part.text_sha256 {
+        if let Some(canonical_sha) = canonical_text_digests.get(&part.part_index) {
             hasher.update(b"text\0");
-            hasher.update(sha.as_bytes());
+            hasher.update(canonical_sha.as_bytes());
+            hasher.update([0]);
+        } else if let Some(sha) = &part.text_sha256 {
+            hasher.update(b"text\0");
+            if part.derived {
+                if let Some(canonical_sha) = part
+                    .text
+                    .as_deref()
+                    .and_then(|text| canonicalize_derived_asset_refs(text, assets))
+                {
+                    hasher.update(canonical_sha.as_bytes());
+                } else {
+                    hasher.update(sha.as_bytes());
+                }
+            } else {
+                hasher.update(sha.as_bytes());
+            }
             hasher.update([0]);
         } else if let Some(aid) = &part.asset_id {
             if let Some(asset) = assets.get(aid.as_str()) {
@@ -2577,6 +2642,46 @@ pub fn compute_content_sha256(
         }
     }
     hex_sha256(&hasher.finalize())
+}
+
+fn canonicalize_derived_asset_refs(
+    text: &str,
+    assets: &HashMap<&str, &AssetEvent>,
+) -> Option<String> {
+    if !text.contains("asset:") || assets.is_empty() {
+        return None;
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    let mut replaced = false;
+    while let Some(rel) = text[cursor..].find("asset:") {
+        let start = cursor + rel;
+        out.push_str(&text[cursor..start]);
+        let id_start = start + "asset:".len();
+        let id_len = text[id_start..]
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            .count();
+        let aid = &text[id_start..id_start + id_len];
+        if let Some(asset) = assets.get(aid) {
+            if matches!(asset.location, AssetLocation::InlineDataUri { .. }) {
+                if let Some(decoded_sha) = &asset.decoded_sha256 {
+                    out.push_str("data-sha256:");
+                    out.push_str(decoded_sha);
+                    replaced = true;
+                    cursor = id_start + id_len;
+                    continue;
+                }
+            }
+        }
+        out.push_str(&text[start..id_start + id_len]);
+        cursor = id_start + id_len;
+    }
+    if !replaced {
+        return None;
+    }
+    out.push_str(&text[cursor..]);
+    Some(hex_sha256(&Sha256::digest(out.as_bytes())))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3039,4 +3144,71 @@ pub struct LibraryFileAssoc {
     pub backing: Option<String>,
     pub originating: Option<String>,
     pub origin_message: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::intake::json_stream::parse_single_json;
+    use base64::Engine as _;
+
+    #[test]
+    fn content_sha256_is_independent_of_stream_asset_counter_order() {
+        let png_bytes = b"\x89PNG\r\n\x1a\nfake-png-payload";
+        let b64 = base64::engine::general_purpose::STANDARD.encode(png_bytes);
+        let raw = format!(
+            "{{\"id\":\"conv-order\",\"title\":\"Order Test\",\"current_node\":\"n1\",\"mapping\":{{\"n1\":{{\"id\":\"n1\",\"parent\":null,\"message\":{{\"id\":\"n1\",\"author\":{{\"role\":\"assistant\"}},\"content\":{{\"content_type\":\"text\",\"parts\":[\"See ![img](data:image/png;base64,{b64}) here.\"]}}}}}}}}}}"
+        );
+        let (node, _, _) = parse_single_json(raw.as_bytes()).unwrap();
+
+        let mut ctx_first = ProjectContext::new();
+        let proj_first = project_mapping_conversation(
+            &node,
+            "obj-1",
+            "chatgpt-exporter",
+            PROFILE_CHATGPT_EXPORTER_V1,
+            &mut ctx_first,
+        )
+        .unwrap();
+
+        let mut ctx_later = ProjectContext::new();
+        for _ in 0..15 {
+            let _ = ctx_later.alloc_asset_id();
+        }
+        let proj_later = project_mapping_conversation(
+            &node,
+            "obj-99",
+            "chatgpt-exporter",
+            PROFILE_CHATGPT_EXPORTER_V1,
+            &mut ctx_later,
+        )
+        .unwrap();
+
+        let msg_first = &proj_first.messages[0];
+        let msg_later = &proj_later.messages[0];
+        assert!(msg_first.parts[0]
+            .text
+            .as_deref()
+            .unwrap()
+            .contains("asset:asset-1"));
+        assert!(msg_later.parts[0]
+            .text
+            .as_deref()
+            .unwrap()
+            .contains("asset:asset-16"));
+        assert_eq!(msg_first.content_sha256, msg_later.content_sha256);
+
+        let later_assets: HashMap<&str, &AssetEvent> = proj_later
+            .assets
+            .iter()
+            .map(|a| (a.asset_id.as_str(), a))
+            .collect();
+        let recomputed = compute_content_sha256(
+            &msg_later.role,
+            &msg_later.message_kind,
+            &msg_later.parts,
+            &later_assets,
+        );
+        assert_eq!(recomputed, msg_first.content_sha256);
+    }
 }
