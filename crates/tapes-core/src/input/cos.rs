@@ -5,15 +5,31 @@
 //! opening an old chat does not prove every historical message was captured.
 //! Never claim an account export or a complete native conversation graph.
 
-use super::dil;
-use super::*;
-use crate::content::{ArtifactCitation, ArtifactCitationSource, MAX_ARTIFACT_REFERENCES};
-use crate::model::BoundedText;
-use base64::Engine as _;
-use serde_json::json;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+
+use anyhow::{anyhow, bail, Context, Result};
+use base64::Engine as _;
+use chrono::{DateTime, Utc};
+use serde_json::{json, Value};
+
+use crate::content::{
+    self, ArtifactCitation, ArtifactCitationSource, ArtifactReference, ContentAvailability,
+    ContentCarrier, ContentCoverage, ContentPart, MAX_ARTIFACT_REFERENCES,
+};
+use crate::model::{
+    BoundedText, ByteSpan, ReadEvidence, ReadRange, ReadRangeKind, RecordRef, Role, ScopeAuthority,
+    Session, SourceDescriptor, SourceLocation, SourceScope, Turn, TurnKind,
+};
+
+use super::budget::Budget;
+use super::dil;
+use super::{
+    encode_component, metadata_revision, observation_revision, sha256_hex, InputDataset,
+    InputOccurrence, InputOptions, MAX_ARTIFACT_BODY_CHARS, MAX_MEMBERS,
+};
 
 const OBSERVATION_GAP: &str = "cos-observation-only: history not observed by COS is unknown";
 const MAX_RENDERED_HTML_SCAN_BYTES: usize = 512 * 1024;
