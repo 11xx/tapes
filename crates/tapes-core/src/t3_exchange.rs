@@ -34,6 +34,8 @@ const MAX_DELEGATE_ROWS: usize = 4096;
 /// Used to bound the SQL `LIMIT` safely without changing byte-budget results.
 const MIN_DELEGATE_JSON_BYTES: usize = 80;
 const SNIPPET_SQL_FETCH_CHARS: usize = 320;
+/// Cap on `delegatedCompletion` and `notification` payloads fetched from SQLite.
+const MAX_METADATA_JSON_CHARS: usize = 4_096;
 
 const THREADS: &str = "orchestration_v2_projection_threads";
 const PROVIDER_THREADS: &str = "orchestration_v2_projection_provider_threads";
@@ -140,6 +142,10 @@ pub struct ExchangeOptions {
     pub max_bytes: usize,
     pub delegates: bool,
     pub delegate_status: Option<String>,
+    /// Optional row cap applied after running-first delegate ordering.
+    /// Defaults to `None` so library callers retain all delegates up to the
+    /// hard safety bound.
+    pub max_delegates: Option<usize>,
 }
 
 impl Default for ExchangeOptions {
@@ -152,6 +158,7 @@ impl Default for ExchangeOptions {
             max_bytes: DEFAULT_MAX_BYTES,
             delegates: false,
             delegate_status: None,
+            max_delegates: None,
         }
     }
 }
@@ -595,8 +602,12 @@ pub fn read(store: &T3Store, thread_id: &str, options: &ExchangeOptions) -> Resu
 
     let (delegates_summary, delegates, delegates_omitted_by_budget, delegates_omitted_by_limit) =
         if include_delegates {
-            let row_limit =
+            let effective_limit = options
+                .max_delegates
+                .map_or(MAX_DELEGATE_ROWS, |limit| limit.min(MAX_DELEGATE_ROWS));
+            let budget_limit =
                 (options.max_bytes / MIN_DELEGATE_JSON_BYTES).clamp(1, MAX_DELEGATE_ROWS);
+            let row_limit = effective_limit.min(budget_limit);
             let fetched = fetch_thread_delegates(
                 store,
                 thread_id,
@@ -610,9 +621,9 @@ pub fn read(store: &T3Store, thread_id: &str, options: &ExchangeOptions) -> Resu
                 Some(status) => fetched.summary.by_status.get(status).copied().unwrap_or(0),
                 None => fetched.summary.total,
             };
-            let omitted_by_limit = matching_total.saturating_sub(MAX_DELEGATE_ROWS);
+            let omitted_by_limit = matching_total.saturating_sub(effective_limit);
             let omitted_by_budget = matching_total
-                .min(MAX_DELEGATE_ROWS)
+                .min(effective_limit)
                 .saturating_sub(fetched.delegates.len());
             (
                 Some(fetched.summary),
@@ -807,14 +818,15 @@ fn read_handoff(
             AND n.target_run=(SELECT max(target_run) FROM newest)
             AND (SELECT count(*) FROM newest WHERE target_run=n.target_run)=1
             AND length(CAST(h.payload_json AS BLOB)) <= {MAX_EXCHANGE_SQLITE_BYTES}
+            AND json_valid(h.payload_json)
         ), coverage AS MATERIALIZED (
           SELECT json_extract(m.value,'$.itemId') AS item_id, 'selected' AS disposition
           FROM latest h, json_each(h.payload_json,'$.history.messages') m
-          WHERE m.type='object'
+          WHERE json_type(h.payload_json,'$.history.messages')='array' AND m.type='object'
           UNION ALL
           SELECT o.value, 'omitted'
           FROM latest h, json_each(h.payload_json,'$.history.omittedItemIds') o
-          WHERE o.type='text'
+          WHERE json_type(h.payload_json,'$.history.omittedItemIds')='array' AND o.type='text'
         ), prompts AS MATERIALIZED (
           SELECT turn_item_id, json_extract(payload_json,'$.messageId') AS message_id
           FROM {TURN_ITEMS}
@@ -827,9 +839,12 @@ fn read_handoff(
           json_extract(h.payload_json,'$.coveredRunOrdinals.to') AS last_run,
           json_array_length(h.payload_json,'$.history.messages') AS selected_items,
           json_extract(h.payload_json,'$.history.omittedItems') AS omitted_items,
-          CASE WHEN json_array_length(i.payload_json,'$.fromModelSelections')=1
+          CASE WHEN json_valid(i.payload_json)
+            AND json_type(i.payload_json,'$.fromModelSelections')='array'
+            AND json_array_length(i.payload_json,'$.fromModelSelections')=1
             THEN json_extract(i.payload_json,'$.fromModelSelections[0].model') END AS from_model,
-          json_extract(i.payload_json,'$.toModel') AS to_model,
+          CASE WHEN json_valid(i.payload_json)
+            THEN json_extract(i.payload_json,'$.toModel') END AS to_model,
           (SELECT json_group_object(message_id, disposition) FROM (
             SELECT p.message_id, min(c.disposition) AS disposition
             FROM prompts p LEFT JOIN coverage c ON c.item_id=p.turn_item_id
@@ -838,7 +853,9 @@ fn read_handoff(
         FROM latest h JOIN {TURN_ITEMS} i
           ON i.thread_id=h.thread_id AND i.run_id=h.target_run_id
           AND i.provider_thread_id=h.to_provider_thread_id AND i.type='handoff'
-          AND json_extract(i.payload_json,'$.contextHandoffId')=h.context_handoff_id
+          AND json_valid(i.payload_json)
+          AND CASE WHEN json_valid(i.payload_json)
+            THEN json_extract(i.payload_json,'$.contextHandoffId') END = h.context_handoff_id
         WHERE h.status='ready' AND h.strategy IN ('full_thread_summary','delta_since_target_last_seen')
           AND json_type(h.payload_json,'$.history.messages')='array'
           AND json_type(h.payload_json,'$.history.omittedItems')='integer'
@@ -1031,7 +1048,12 @@ fn fetch_thread_delegates(
                   WHEN 'pending' THEN 1
                   ELSE 2
                 END ASC,
-                coalesce(s.started_at, s.updated_at) DESC,
+                coalesce(
+                  strftime('%Y-%m-%dT%H:%M:%fZ', NULLIF(s.started_at, '')),
+                  NULLIF(s.started_at, ''),
+                  strftime('%Y-%m-%dT%H:%M:%fZ', NULLIF(s.updated_at, '')),
+                  NULLIF(s.updated_at, '')
+                ) DESC,
                 s.subagent_id DESC
               LIMIT {row_limit}
             ) AS d) AS delegates"
@@ -1302,8 +1324,8 @@ fn build_exchange_query(
               'creation_source', CASE WHEN json_type({alias}.payload_json, '$.creationSource') = 'text' THEN json_extract({alias}.payload_json, '$.creationSource') END,\
               'sender_thread_id', CASE WHEN json_type({alias}.payload_json, '$.senderThreadId') = 'text' AND json_extract({alias}.payload_json, '$.senderThreadId') != '' THEN json_extract({alias}.payload_json, '$.senderThreadId') END,\
               'scheduled_task_id', CASE WHEN json_type({alias}.payload_json, '$.scheduledTaskId') = 'text' AND json_extract({alias}.payload_json, '$.scheduledTaskId') != '' THEN json_extract({alias}.payload_json, '$.scheduledTaskId') END,\
-              'delegated_completion', json_extract({alias}.payload_json, '$.delegatedCompletion'),\
-              'notification', json_extract({alias}.payload_json, '$.notification'),\
+              'delegated_completion', CASE WHEN json_type({alias}.payload_json, '$.delegatedCompletion') IS NULL OR json_type({alias}.payload_json, '$.delegatedCompletion') = 'null' THEN NULL ELSE substr(json_extract({alias}.payload_json, '$.delegatedCompletion'), 1, {MAX_METADATA_JSON_CHARS}) END,\
+              'notification', CASE WHEN json_type({alias}.payload_json, '$.notification') IS NULL OR json_type({alias}.payload_json, '$.notification') = 'null' THEN NULL ELSE substr(json_extract({alias}.payload_json, '$.notification'), 1, {MAX_METADATA_JSON_CHARS}) END,\
               'text', {text_expr},\
               'text_chars', CASE WHEN json_type({alias}.payload_json, '$.text') = 'text' THEN length(json_extract({alias}.payload_json, '$.text')) ELSE 0 END\
             ) END"
@@ -1492,7 +1514,7 @@ fn build_exchange_query(
              END
            ))
            FROM (SELECT * FROM index_ops ORDER BY created_at ASC, message_id ASC) AS i
-           JOIN {MESSAGES} AS m ON m.message_id = i.message_id) AS prompt_index,
+           JOIN {MESSAGES} AS m ON m.thread_id = {tid_sql} AND m.message_id = i.message_id) AS prompt_index,
           (SELECT json_group_array(json_object(
              'prompt_id', wp.prompt_id,
              'prompt_created_at', pm.created_at,
@@ -1506,9 +1528,9 @@ fn build_exchange_query(
              'later_fields', CASE WHEN lm.message_id IS NOT NULL THEN {later_fields} END
            ))
            FROM (SELECT * FROM win_pairs ORDER BY prompt_at ASC, prompt_id ASC) AS wp
-           JOIN {MESSAGES} AS pm ON pm.message_id = wp.prompt_id
-           LEFT JOIN {MESSAGES} AS am ON am.message_id = wp.assistant_id
-           LEFT JOIN {MESSAGES} AS lm ON lm.message_id = wp.later_id) AS pairs"
+           JOIN {MESSAGES} AS pm ON pm.thread_id = {tid_sql} AND pm.message_id = wp.prompt_id
+           LEFT JOIN {MESSAGES} AS am ON am.thread_id = {tid_sql} AND am.message_id = wp.assistant_id
+           LEFT JOIN {MESSAGES} AS lm ON lm.thread_id = {tid_sql} AND lm.message_id = wp.later_id) AS pairs"
     ))
 }
 
@@ -1927,25 +1949,37 @@ fn enforce_byte_budget(
     // If delegates are present and pushing us over max_bytes, hold them aside
     // while sizing the exchange window, then binary-search the leading
     // highest-priority prefix (active first, newest first) that fits the
-    // remaining budget in O(log N) serializations.
+    // remaining budget in O(log N) serializations. When any active delegate is
+    // present, reserve a bounded floor so verbose exchanges cannot starve
+    // active running delegates down to zero.
     let held_delegates = view
         .delegates
         .as_mut()
         .filter(|list| !list.is_empty())
         .map(std::mem::take);
+    let has_active_delegates = held_delegates.as_ref().is_some_and(|list| {
+        list.iter()
+            .any(|delegate| matches!(delegate.status.as_str(), "running" | "queued" | "pending"))
+    });
+    let exchange_budget = if has_active_delegates {
+        let floor = (max_bytes / 4).min(16 * 1024);
+        max_bytes.saturating_sub(floor)
+    } else {
+        max_bytes
+    };
 
     // Reserve the operator exchange before any optional handoff metadata.
-    if view.provider_handoff.is_some() && serde_json::to_vec(view)?.len() > max_bytes {
+    if view.provider_handoff.is_some() && serde_json::to_vec(view)?.len() > exchange_budget {
         view.provider_handoff = None;
         view.truncation.handoff_omitted_by_byte_budget = true;
         view.truncation.max_bytes_capped = true;
     }
 
-    // 1. Shrink message texts progressively while serialized JSON exceeds max_bytes.
+    // 1. Shrink message texts progressively while serialized JSON exceeds exchange_budget.
     loop {
         finalize_truncation(view);
         let size = serde_json::to_vec(view)?.len();
-        if size <= max_bytes {
+        if size <= exchange_budget {
             break;
         }
         let max_len = view
@@ -1972,11 +2006,11 @@ fn enforce_byte_budget(
         }
     }
 
-    // 2. If still over budget with zero-length message texts, drop excess pairs.
+    // 2. If still over exchange_budget with zero-length message texts, drop excess pairs.
     while !view.exchanges.is_empty() {
         finalize_truncation(view);
         let size = serde_json::to_vec(view)?.len();
-        if size <= max_bytes {
+        if size <= exchange_budget {
             break;
         }
         view.truncation.max_bytes_capped = true;
@@ -2230,6 +2264,84 @@ mod tests {
         assert_eq!(kept, vec!["run-old", "queued-1"]);
         assert_eq!(view.truncation.delegates_omitted_by_byte_budget, 3);
         assert!(view.truncation.max_bytes_capped);
+        assert!(serde_json::to_vec(&view).unwrap().len() <= budget);
+    }
+
+    #[test]
+    fn default_exchange_options_does_not_cap_max_delegates() {
+        let options = ExchangeOptions::default();
+        assert_eq!(options.max_delegates, None);
+        assert!(options.validate().is_ok());
+    }
+
+    #[test]
+    fn enforce_byte_budget_reserves_floor_for_active_delegates_against_verbose_exchanges() {
+        let delegates = vec![
+            sample_delegate("run-active", "running", "2026-06-01T00:05:00Z"),
+            sample_delegate("done-old", "completed", "2026-06-01T00:01:00Z"),
+        ];
+        let budget = 8 * 1024;
+        let mut view = sample_view(delegates, budget);
+        view.exchanges.push(ExchangePair {
+            prompt: ExchangeMessage {
+                message_id: "m-prompt".to_owned(),
+                role: "user".to_owned(),
+                classification: Some("operator".to_owned()),
+                created_at: "2026-06-01T00:00:00Z".to_owned(),
+                created_by: Some("user".to_owned()),
+                creation_source: Some("web".to_owned()),
+                input_intent: None,
+                sender_thread_id: None,
+                scheduled_task_id: None,
+                delegated_completion: None,
+                notification: None,
+                provider_thread_id: None,
+                provider_turn_id: None,
+                native_item_ref: None,
+                text: "p".repeat(6_000),
+                text_truncated: None,
+                text_chars: None,
+            },
+            assistant: Some(ExchangeMessage {
+                message_id: "m-assistant".to_owned(),
+                role: "assistant".to_owned(),
+                classification: None,
+                created_at: "2026-06-01T00:00:10Z".to_owned(),
+                created_by: None,
+                creation_source: None,
+                input_intent: None,
+                sender_thread_id: None,
+                scheduled_task_id: None,
+                delegated_completion: None,
+                notification: None,
+                provider_thread_id: None,
+                provider_turn_id: None,
+                native_item_ref: None,
+                text: "a".repeat(6_000),
+                text_truncated: None,
+                text_chars: None,
+            }),
+            intervening_by_origin: BTreeMap::new(),
+            later_assistant: None,
+        });
+        view.window.prompts_requested = 1;
+        view.window.prompts_returned = 1;
+        view.window.operator_prompts_in_range = 1;
+
+        enforce_byte_budget(&mut view, budget, false).unwrap();
+        finalize_truncation(&mut view);
+
+        let kept: Vec<&str> = view
+            .delegates
+            .as_deref()
+            .unwrap()
+            .iter()
+            .map(|d| d.subagent_id.as_str())
+            .collect();
+        assert!(
+            kept.contains(&"run-active"),
+            "verbose exchange must not starve active running delegate: {kept:?}"
+        );
         assert!(serde_json::to_vec(&view).unwrap().len() <= budget);
     }
 }

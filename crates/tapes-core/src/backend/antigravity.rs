@@ -1,20 +1,24 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use agent_tapes_discovery::{NativeSession, NativeStore, NativeStoreKind};
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use super::{
-    accounting_for, attach_record_refs, first_prompt_in_file, marker_of, read_recording,
-    replay_pin, stream_jsonl, timestamp, transcript_from_recording, ActivityRange, Backend,
-    FoldedSession, Listing, Query, StreamCoordinates, StreamOptions, StreamedTranscript,
+    accounting_for, attach_record_refs, first_prompt_in_file, hash_symlink_meta, hex_lower,
+    marker_of, read_recording, replay_pin, store_descriptor_from_native, stream_jsonl, timestamp,
+    transcript_from_recording, ActivityRange, Backend, CandidateStamp, FoldedSession, Listing,
+    Query, StoreDescriptor, StoreFingerprint, StreamCoordinates, StreamOptions, StreamedTranscript,
     TokenTotals, UnmappedTally, DEFAULT_READ_BYTES,
 };
 use crate::antigravity_children::{detached_children, length_field};
 use crate::content::{text_part, tool_coverage, tool_part};
 use crate::event::{Bounded, EventKind, ToolEvent};
+use crate::history::PageProjection;
 use crate::lineage::{ChildRef, Lineage, SourceRef};
 use crate::measurement::{known_subtotal_notes, MeasurementCompleteness, MeasurementReason};
 use crate::model::{
@@ -228,19 +232,280 @@ impl AntigravityBackend {
     }
 
     fn t3_notes(&self, id: &str) -> Vec<String> {
-        if self.native_root.is_some() || self.store.kind() != NativeStoreKind::AntigravityAcp {
+        if self.native_root.is_some() {
             return Vec::new();
         }
-        let Some(root) = self.store.root() else {
-            return Vec::new();
-        };
-        crate::t3::T3Store::at(root)
-            .antigravity_turn_notes(id)
-            .unwrap_or_else(|error| {
-                vec![format!(
-                    "T3 Antigravity turn evidence unavailable: {error:#}"
-                )]
-            })
+        match self.store.kind() {
+            NativeStoreKind::AntigravityAcp => {
+                let Some(t3_home) = self.store.t3_home() else {
+                    return Vec::new();
+                };
+                crate::t3::T3Store::at(t3_home)
+                    .antigravity_turn_notes(id)
+                    .unwrap_or_else(|error| {
+                        vec![format!(
+                            "T3 Antigravity turn evidence unavailable: {error:#}"
+                        )]
+                    })
+            }
+            NativeStoreKind::AntigravityCli => crate::t3::T3Store::from_env()
+                .and_then(|store| store.antigravity_turn_notes(id).ok())
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn read_history(
+        &self,
+        session: &Session,
+        cursor: Option<&str>,
+        bytes: usize,
+        projection: PageProjection,
+    ) -> Result<crate::history::Page> {
+        let path = recording_path(session)?;
+        let domain = format!("file:{}", path.display());
+        crate::history::read_file(
+            session,
+            HARNESS,
+            path,
+            cursor,
+            bytes,
+            projection,
+            |values, spans, revision| {
+                let turns = if projection == PageProjection::Transcript {
+                    let mut unmapped = UnmappedTally::default();
+                    values
+                        .iter()
+                        .zip(spans)
+                        .flat_map(|(record, span)| {
+                            let mut parsed = read_and_tally(record, &mut unmapped);
+                            attach_record_refs(&mut parsed, &domain, Some(revision), Some(*span));
+                            parsed
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let models = values
+                    .iter()
+                    .zip(spans)
+                    .filter_map(|(record, span)| {
+                        Some(crate::history::ModelObservation {
+                            model: record_model(record)?,
+                            timestamp: timestamp(&record["created_at"]),
+                            span: *span,
+                        })
+                    })
+                    .collect();
+                (turns, models)
+            },
+        )
+    }
+
+    fn fingerprint_store(&self, ceiling: usize) -> Option<StoreFingerprint> {
+        let mut hasher = Sha256::new();
+        hasher.update(b"tapes-store-fp/1\0");
+        hasher.update(self.store.coordinate().as_bytes());
+        hasher.update(b"\0");
+        hasher.update((ceiling as u64).to_le_bytes());
+        hasher.update(self.read_bytes.to_le_bytes());
+
+        let mut all_clean = true;
+        let mut acp_roots: Vec<(String, PathBuf)> = Vec::new();
+        match &self.store {
+            NativeStore::AntigravityAccount {
+                t3_home,
+                profile,
+                root,
+                ..
+            } => {
+                let profile_dir = t3_home.join("userdata/providers/antigravity").join(profile);
+                hash_symlink_meta(&mut hasher, "profile", &profile_dir);
+                if !std::fs::symlink_metadata(&profile_dir)
+                    .ok()
+                    .is_some_and(|meta| meta.is_dir())
+                {
+                    all_clean = false;
+                }
+                acp_roots.push((profile.clone(), root.clone()));
+            }
+            NativeStore::AntigravityCli { root } => {
+                acp_roots.push(("cli".to_owned(), root.clone()));
+            }
+            NativeStore::Antigravity { t3_home } => {
+                let profiles_dir = t3_home.join("userdata/providers/antigravity");
+                hash_symlink_meta(&mut hasher, "profiles", &profiles_dir);
+                match std::fs::symlink_metadata(&profiles_dir) {
+                    Ok(meta) if meta.is_dir() => {
+                        let entries = std::fs::read_dir(&profiles_dir).ok()?;
+                        for entry in entries {
+                            let entry = entry.ok()?;
+                            let name = entry.file_name().to_string_lossy().into_owned();
+                            if name.len() == 64 && name.bytes().all(|b| b.is_ascii_hexdigit()) {
+                                let profile_path = entry.path();
+                                hash_symlink_meta(
+                                    &mut hasher,
+                                    &format!("profile:{name}"),
+                                    &profile_path,
+                                );
+                                if !std::fs::symlink_metadata(&profile_path)
+                                    .ok()
+                                    .is_some_and(|m| m.is_dir())
+                                {
+                                    all_clean = false;
+                                }
+                                acp_roots.push((name, profile_path.join("antigravity-acp")));
+                            }
+                        }
+                        acp_roots.sort_by(|a, b| a.0.cmp(&b.0));
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    _ => {
+                        all_clean = false;
+                    }
+                }
+            }
+            _ => return None,
+        }
+
+        struct DbEntry {
+            modified: SystemTime,
+            id: String,
+            acp_root: PathBuf,
+            db_path: PathBuf,
+            wal_path: PathBuf,
+            shm_path: PathBuf,
+            is_valid: bool,
+        }
+
+        let mut dbs = Vec::<DbEntry>::new();
+        let mut seen_ids = HashSet::<String>::new();
+        let mut all_unique_ids = true;
+        let mut visited_entries = 0usize;
+
+        for (label, acp_root) in &acp_roots {
+            hash_symlink_meta(&mut hasher, &format!("root:{label}"), acp_root);
+            let conversations = acp_root.join("conversations");
+            hash_symlink_meta(&mut hasher, &format!("conv:{label}"), &conversations);
+            match std::fs::symlink_metadata(acp_root) {
+                Ok(meta) if meta.is_dir() => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                _ => {
+                    all_clean = false;
+                    continue;
+                }
+            }
+            match std::fs::symlink_metadata(&conversations) {
+                Ok(meta) if meta.is_dir() => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                _ => {
+                    all_clean = false;
+                    continue;
+                }
+            }
+            let Ok(entries) = std::fs::read_dir(&conversations) else {
+                all_clean = false;
+                continue;
+            };
+            for entry in entries {
+                visited_entries += 1;
+                if visited_entries >= 10_000 {
+                    all_clean = false;
+                    break;
+                }
+                let entry = entry.ok()?;
+                let file_name = entry.file_name().to_string_lossy().into_owned();
+                let Some(id) = file_name.strip_suffix(".db") else {
+                    continue;
+                };
+                let db_path = entry.path();
+                let meta = std::fs::symlink_metadata(&db_path).ok()?;
+                let is_valid = is_antigravity_uuid_v4(id);
+                if is_valid {
+                    if !meta.is_file() {
+                        all_clean = false;
+                    }
+                    if !seen_ids.insert(id.to_owned()) {
+                        all_unique_ids = false;
+                    }
+                }
+                let wal_path = conversations.join(format!("{id}.db-wal"));
+                let shm_path = conversations.join(format!("{id}.db-shm"));
+                let modified = meta.modified().unwrap_or(UNIX_EPOCH);
+                dbs.push(DbEntry {
+                    modified,
+                    id: id.to_owned(),
+                    acp_root: acp_root.clone(),
+                    db_path,
+                    wal_path,
+                    shm_path,
+                    is_valid,
+                });
+            }
+        }
+
+        dbs.sort_by(|a, b| {
+            b.modified
+                .cmp(&a.modified)
+                .then_with(|| a.id.cmp(&b.id))
+                .then_with(|| a.db_path.cmp(&b.db_path))
+        });
+
+        for db in &dbs {
+            hash_symlink_meta(&mut hasher, "db", &db.db_path);
+            hash_symlink_meta(&mut hasher, "wal", &db.wal_path);
+            hash_symlink_meta(&mut hasher, "shm", &db.shm_path);
+        }
+
+        let inspect_count = ceiling.min(1_000);
+        let mut total_candidates = 0usize;
+        let mut candidates = Vec::new();
+        for db in &dbs {
+            if db.is_valid {
+                total_candidates += 1;
+            }
+            if db.is_valid && candidates.len() < inspect_count {
+                let brain = db.acp_root.join("brain");
+                let session_brain = brain.join(&db.id);
+                let system_dir = session_brain.join(".system_generated");
+                let logs_dir = system_dir.join("logs");
+                let transcript = logs_dir.join("transcript_full.jsonl");
+                for (tag, path) in [
+                    ("brain", &brain),
+                    ("session_brain", &session_brain),
+                    ("system", &system_dir),
+                    ("logs", &logs_dir),
+                    ("tx", &transcript),
+                ] {
+                    hash_symlink_meta(&mut hasher, tag, path);
+                }
+                let mut cand_hasher = Sha256::new();
+                cand_hasher.update(b"ag-cand/2\0");
+                cand_hasher.update(self.store.coordinate().as_bytes());
+                cand_hasher.update(b"\0");
+                cand_hasher.update(self.read_bytes.to_le_bytes());
+                hash_symlink_meta(&mut cand_hasher, "db", &db.db_path);
+                hash_symlink_meta(&mut cand_hasher, "wal", &db.wal_path);
+                hash_symlink_meta(&mut cand_hasher, "shm", &db.shm_path);
+                hash_symlink_meta(&mut cand_hasher, "brain", &brain);
+                hash_symlink_meta(&mut cand_hasher, "session_brain", &session_brain);
+                hash_symlink_meta(&mut cand_hasher, "system", &system_dir);
+                hash_symlink_meta(&mut cand_hasher, "logs", &logs_dir);
+                hash_symlink_meta(&mut cand_hasher, "tx", &transcript);
+                candidates.push(CandidateStamp {
+                    id: db.id.clone(),
+                    stamp: hex_lower(&cand_hasher.finalize()),
+                });
+            }
+        }
+
+        Some(StoreFingerprint {
+            fingerprint: hex_lower(&hasher.finalize()),
+            total_candidates,
+            all_unique_ids,
+            all_clean,
+            candidates,
+        })
     }
 }
 
@@ -249,8 +514,38 @@ impl Backend for AntigravityBackend {
         HARNESS
     }
 
+    fn store(&self) -> Option<String> {
+        Some(self.store.coordinate())
+    }
+
     fn store_label(&self) -> Option<&str> {
         self.store.store_label()
+    }
+
+    fn store_descriptor(&self) -> Option<StoreDescriptor> {
+        Some(store_descriptor_from_native(self, &self.store))
+    }
+
+    fn store_fingerprint(&self, ceiling: usize) -> Option<StoreFingerprint> {
+        self.fingerprint_store(ceiling)
+    }
+
+    fn history_page(
+        &self,
+        session: &Session,
+        cursor: Option<&str>,
+        bytes: usize,
+    ) -> Result<crate::history::Page> {
+        self.read_history(session, cursor, bytes, PageProjection::Transcript)
+    }
+
+    fn metadata_page(
+        &self,
+        session: &Session,
+        cursor: Option<&str>,
+        bytes: usize,
+    ) -> Result<crate::history::Page> {
+        self.read_history(session, cursor, bytes, PageProjection::Models)
     }
 
     fn accounting_bases(&self) -> &'static [AccountingBasis] {
@@ -259,10 +554,6 @@ impl Backend for AntigravityBackend {
 
     fn available(&self) -> bool {
         self.store.available()
-    }
-
-    fn terminal_exact_failure(&self) -> bool {
-        true
     }
 
     fn kinds(&self) -> KindDeclaration {
@@ -1420,6 +1711,17 @@ fn turn(record: &Value, role: Role, kind: TurnKind, text: String) -> Turn {
     }
 }
 
+fn is_antigravity_uuid_v4(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    bytes.len() == 36
+        && bytes[14] == b'4'
+        && matches!(bytes[19], b'8' | b'9' | b'a' | b'b' | b'A' | b'B')
+        && bytes.iter().enumerate().all(|(index, byte)| match index {
+            8 | 13 | 18 | 23 => *byte == b'-',
+            _ => byte.is_ascii_hexdigit(),
+        })
+}
+
 fn tool_event(
     kind: EventKind,
     subtype: &str,
@@ -1668,5 +1970,109 @@ mod tests {
             .model_observation
             .as_ref()
             .is_some_and(|status| status.attribution_uncertain));
+    }
+
+    #[test]
+    fn store_fingerprint_tracks_wal_shm_and_transcript_without_sqlite3() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = "a".repeat(64);
+        let acp_root = dir
+            .path()
+            .join("userdata/providers/antigravity")
+            .join(&profile)
+            .join("antigravity-acp");
+        let conv = acp_root.join("conversations");
+        let id = "a0000000-0000-4000-8000-000000000001";
+        let logs = acp_root.join(format!("brain/{id}/.system_generated/logs"));
+        std::fs::create_dir_all(&conv).unwrap();
+        std::fs::create_dir_all(&logs).unwrap();
+        // Deliberately non-SQLite bytes to prove fingerprinting never invokes sqlite3.
+        std::fs::write(conv.join(format!("{id}.db")), b"stat-only").unwrap();
+        let tx = logs.join("transcript_full.jsonl");
+        std::fs::write(
+            &tx,
+            concat!(
+                r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-01-01T10:00:00Z","content":"hello"}"#,
+                "\n",
+                r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-01-01T10:00:01Z","model":"gemini-4-neon-high","content":"hi"}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+
+        let backend = AntigravityBackend::from_store(
+            NativeStore::antigravity_account(dir.path(), &profile),
+            DEFAULT_READ_BYTES,
+        );
+        let desc = backend.store_descriptor().unwrap();
+        assert_eq!(desc.harness, "antigravity");
+        assert_eq!(desc.kind, NativeStoreKind::AntigravityAcp);
+        assert_eq!(desc.label.as_deref(), Some("t3:aaaaaaaa"));
+        assert!(!desc.shares_session_ids);
+        assert_eq!(backend.store().as_deref(), Some(desc.coordinate.as_str()));
+
+        let fp1 = backend.store_fingerprint(10).unwrap();
+        assert_eq!(fp1.total_candidates, 1);
+        assert!(fp1.all_unique_ids);
+        assert!(fp1.all_clean);
+        assert_eq!(fp1.candidates.len(), 1);
+        assert_eq!(fp1.candidates[0].id, id);
+
+        // Adding a WAL file invalidates both the store fingerprint and candidate stamp.
+        std::fs::write(conv.join(format!("{id}.db-wal")), b"wal-frame").unwrap();
+        let fp2 = backend.store_fingerprint(10).unwrap();
+        assert_ne!(fp1.fingerprint, fp2.fingerprint);
+        assert_ne!(fp1.candidates[0].stamp, fp2.candidates[0].stamp);
+
+        // Appending to transcript_full.jsonl also invalidates both.
+        std::fs::write(
+            &tx,
+            concat!(
+                r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-01-01T10:00:00Z","content":"hello"}"#,
+                "\n",
+                r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-01-01T10:00:01Z","model":"gemini-4-neon-xhigh","content":"hi again"}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+        let fp3 = backend.store_fingerprint(10).unwrap();
+        assert_ne!(fp2.fingerprint, fp3.fingerprint);
+        assert_ne!(fp2.candidates[0].stamp, fp3.candidates[0].stamp);
+
+        // history_page and metadata_page read transcript_full.jsonl and populate spans.
+        let session = Session {
+            id: id.to_owned(),
+            source: backend.source(&tx, &conv.join(format!("{id}.db"))),
+            metadata: None,
+            model: None,
+            model_observation: None,
+            model_selections: Vec::new(),
+            launch: None,
+            title: None,
+            derived_title: None,
+            derived_title_truncated: None,
+            directory: None,
+            started_at: None,
+            last_activity_at: None,
+            live: None,
+            cost: None,
+            tokens: None,
+            accounting: None,
+            start_uncertain: false,
+            occurrence: None,
+            usage_detail: None,
+            list_price_estimate: None,
+            t3: None,
+        };
+        let meta_page = backend.metadata_page(&session, None, 4096).unwrap();
+        assert!(meta_page.turns.is_empty());
+        assert_eq!(meta_page.models.len(), 1);
+        assert_eq!(meta_page.models[0].model.id, "gemini-4-neon");
+        assert_eq!(meta_page.models[0].model.variant.as_deref(), Some("xhigh"));
+        assert!(meta_page.models[0].span.end > meta_page.models[0].span.start);
+
+        let tx_page = backend.history_page(&session, None, 4096).unwrap();
+        assert_eq!(tx_page.turns.len(), 2);
+        assert_eq!(tx_page.models.len(), 1);
     }
 }

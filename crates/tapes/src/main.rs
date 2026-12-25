@@ -1704,6 +1704,11 @@ enum Command {
         /// statuses.
         #[arg(long, value_name = "STATUS")]
         delegate_status: Option<String>,
+        /// Maximum number of delegate rows to return in the CLI view
+        /// [default: 32]. Active delegates are ordered first; `delegates_summary`
+        /// still carries thread-wide counts.
+        #[arg(long, default_value_t = 32, value_name = "N")]
+        max_delegates: usize,
         /// Render the host view as `tapes-exchange/1` JSON.
         #[arg(long)]
         json: bool,
@@ -4056,6 +4061,7 @@ fn dispatch(cli: Cli) -> Result<()> {
             max_bytes,
             delegates,
             delegate_status,
+            max_delegates,
             json,
         } => {
             let options = agent_tapes_core::t3_exchange::ExchangeOptions {
@@ -4067,6 +4073,7 @@ fn dispatch(cli: Cli) -> Result<()> {
                     .map_err(|_| misuse("--max-bytes exceeds platform limit"))?,
                 delegates,
                 delegate_status,
+                max_delegates: Some(max_delegates),
             };
             options.validate().map_err(|e| misuse(format!("{e:#}")))?;
             let (store, thread_id) = t3_reference::resolve_exchange_target(&thread)?;

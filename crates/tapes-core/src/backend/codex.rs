@@ -312,8 +312,9 @@ impl CodexBackend {
                 };
                 let models = values
                     .iter()
-                    .filter(|value| value["type"] == "turn_context")
-                    .filter_map(|value| {
+                    .zip(spans)
+                    .filter(|(value, _)| value["type"] == "turn_context")
+                    .filter_map(|(value, span)| {
                         let payload = &value["payload"];
                         Some(crate::history::ModelObservation {
                             model: Model {
@@ -321,6 +322,7 @@ impl CodexBackend {
                                 variant: turn_context_effort(payload).map(str::to_owned),
                             },
                             timestamp: timestamp(&value["timestamp"]),
+                            span: *span,
                         })
                     })
                     .collect();
@@ -374,6 +376,22 @@ impl Backend for CodexBackend {
 
     fn harness(&self) -> &'static str {
         "codex"
+    }
+
+    fn store(&self) -> Option<String> {
+        self.store.as_ref().map(NativeStore::coordinate)
+    }
+
+    fn store_descriptor(&self) -> Option<super::StoreDescriptor> {
+        self.store
+            .as_ref()
+            .map(|store| super::store_descriptor_from_native(self, store))
+    }
+
+    fn store_fingerprint(&self, ceiling: usize) -> Option<super::StoreFingerprint> {
+        self.store
+            .as_ref()
+            .and_then(|store| super::stat_tree_fingerprint(store, ceiling, self.read_bytes))
     }
 
     fn accounting_bases(&self) -> &'static [AccountingBasis] {
@@ -539,7 +557,12 @@ impl Backend for CodexBackend {
                 }
                 Ok(produced)
             },
-            |gap| records.borrow_mut().observe_gap(gap),
+            |gap| {
+                records.borrow_mut().observe_gap(gap);
+                let (placer, figures) = &mut *counted.borrow_mut();
+                figures.observe_gap();
+                placer.unreadable();
+            },
         )?;
         drop(turn);
         let mut records = records.into_inner();
@@ -639,90 +662,103 @@ impl Backend for CodexBackend {
         use crate::window::QuotaKind;
         let path = super::session_file_path(session)
             .ok_or_else(|| anyhow!("codex session {} has no file locator", session.id))?;
-        let mut timeline = crate::allowance::Timeline::default();
-        let mut account = None::<String>;
-        let mut previous = None::<Tokens>;
-        let mut records = CodexRecords::placing_outside(path);
+        let state = std::cell::RefCell::new((
+            crate::allowance::Timeline::default(),
+            None::<String>,
+            None::<Tokens>,
+            CodexRecords::placing_outside(path),
+        ));
         let mut identity = super::NativeIdentity::new("codex", &session.id);
-        stream_jsonl(path, None, |value, _, revision| {
-            identity.check(value)?;
-            records.observe(value, None, revision);
-            for request in records.take_outside() {
-                match outside_use(&request) {
-                    Some(spent) => timeline.requests.push(spent),
-                    None => timeline.untimed += 1,
-                }
-            }
-            if value["type"] == "session_meta"
-                && account.is_none()
-                && !inherited_meta(value, &session.id)
-            {
-                account = value["payload"]["creator_account_id"]
-                    .as_str()
-                    .filter(|id| !id.is_empty())
-                    .map(str::to_owned);
-            }
-            if !is_token_count(value) {
-                return Ok(false);
-            }
-            // A total without a time still moves the running total, so the
-            // next request's move is its own; its own move is untimed.
-            let at = timestamp(&value["timestamp"]);
-            if let Some(total) = codex_tokens(value) {
-                let change = previous
-                    .as_ref()
-                    .map(|previous| compare_totals(previous, &total));
-                let base = previous.replace(total.clone());
-                if !matches!(change, Some(TotalChange::Unchanged)) {
-                    let base = base.filter(|_| !matches!(change, Some(TotalChange::Reset)));
-                    let moved = |pick: fn(&Tokens) -> Option<u64>| {
-                        let now = pick(&total).unwrap_or(0);
-                        now.saturating_sub(base.as_ref().and_then(pick).unwrap_or(0))
-                    };
-                    let input = moved(|tokens| tokens.input);
-                    let cache_read = moved(|tokens| tokens.cache_read);
-                    let cache_write = moved(|tokens| tokens.cache_write);
-                    match at {
-                        Some(at) => timeline.requests.push(TimedUse {
-                            at,
-                            uncached_input: input.saturating_sub(cache_read + cache_write),
-                            cache_read,
-                            cache_write,
-                            output: moved(|tokens| tokens.output),
-                            reasoning: moved(|tokens| tokens.reasoning),
-                        }),
+        stream_jsonl_with_gaps(
+            path,
+            None,
+            |value, _, revision| {
+                identity.check(value)?;
+                let (timeline, account, previous, records) = &mut *state.borrow_mut();
+                records.observe(value, None, revision);
+                for request in records.take_outside() {
+                    match outside_use(&request) {
+                        Some(spent) => timeline.requests.push(spent),
                         None => timeline.untimed += 1,
                     }
                 }
-            }
-            let Some(at) = at else {
-                return Ok(false);
-            };
-            let limits = &value["payload"]["rate_limits"];
-            for (quota, name) in [
-                (QuotaKind::Primary, "primary"),
-                (QuotaKind::Secondary, "secondary"),
-            ] {
-                let window = &limits[name];
-                let Some(used_percent) = window["used_percent"].as_f64() else {
-                    continue;
+                if value["type"] == "session_meta"
+                    && account.is_none()
+                    && !inherited_meta(value, &session.id)
+                {
+                    *account = value["payload"]["creator_account_id"]
+                        .as_str()
+                        .filter(|id| !id.is_empty())
+                        .map(str::to_owned);
+                }
+                if !is_token_count(value) {
+                    return Ok(false);
+                }
+                // A total without a time still moves the running total, so the
+                // next request's move is its own; its own move is untimed.
+                let at = timestamp(&value["timestamp"]);
+                if let Some(total) = codex_tokens(value) {
+                    let change = previous
+                        .as_ref()
+                        .map(|previous| compare_totals(previous, &total));
+                    let base = previous.replace(total.clone());
+                    if !matches!(change, Some(TotalChange::Unchanged)) {
+                        let base = base.filter(|_| !matches!(change, Some(TotalChange::Reset)));
+                        let moved = |pick: fn(&Tokens) -> Option<u64>| {
+                            let now = pick(&total).unwrap_or(0);
+                            now.saturating_sub(base.as_ref().and_then(pick).unwrap_or(0))
+                        };
+                        let input = moved(|tokens| tokens.input);
+                        let cache_read = moved(|tokens| tokens.cache_read);
+                        let cache_write = moved(|tokens| tokens.cache_write);
+                        match at {
+                            Some(at) => timeline.requests.push(TimedUse {
+                                at,
+                                uncached_input: input
+                                    .saturating_sub(cache_read.saturating_add(cache_write)),
+                                cache_read,
+                                cache_write,
+                                output: moved(|tokens| tokens.output),
+                                reasoning: moved(|tokens| tokens.reasoning),
+                            }),
+                            None => timeline.untimed += 1,
+                        }
+                    }
+                }
+                let Some(at) = at else {
+                    return Ok(false);
                 };
-                timeline.observations.push(RateObservation {
-                    at,
-                    pool: PoolKey {
-                        harness: "codex".to_owned(),
-                        account: account.clone(),
-                        limit: limits["limit_id"].as_str().map(str::to_owned),
-                        plan: limits["plan_type"].as_str().map(str::to_owned),
-                        window: quota,
-                        window_minutes: window["window_minutes"].as_u64(),
-                    },
-                    used_percent,
-                    resets_at: window["resets_at"].as_i64().and_then(epoch_seconds),
-                });
-            }
-            Ok(false)
-        })?;
+                let limits = &value["payload"]["rate_limits"];
+                for (quota, name) in [
+                    (QuotaKind::Primary, "primary"),
+                    (QuotaKind::Secondary, "secondary"),
+                ] {
+                    let window = &limits[name];
+                    let Some(used_percent) = window["used_percent"].as_f64() else {
+                        continue;
+                    };
+                    timeline.observations.push(RateObservation {
+                        at,
+                        pool: PoolKey {
+                            harness: "codex".to_owned(),
+                            account: account.clone(),
+                            limit: limits["limit_id"].as_str().map(str::to_owned),
+                            plan: limits["plan_type"].as_str().map(str::to_owned),
+                            window: quota,
+                            window_minutes: window["window_minutes"].as_u64(),
+                        },
+                        used_percent,
+                        resets_at: window["resets_at"].as_i64().and_then(epoch_seconds),
+                    });
+                }
+                Ok(false)
+            },
+            |gap| {
+                let (_, _, _, records) = &mut *state.borrow_mut();
+                records.observe_gap(gap);
+            },
+        )?;
+        let (mut timeline, account, _, mut records) = state.into_inner();
         records.settle_end();
         for request in records.take_outside() {
             match outside_use(&request) {
@@ -765,8 +801,9 @@ impl Backend for CodexBackend {
                 Ok(false)
             },
             |gap| {
-                let (records, placer, _) = &mut *state.borrow_mut();
+                let (records, placer, figures) = &mut *state.borrow_mut();
                 records.observe_gap(gap);
+                figures.observe_gap();
                 placer.unreadable();
             },
         )?;
@@ -827,7 +864,9 @@ impl Backend for CodexBackend {
                         records.borrow_mut().observe(value, Some(span), revision);
                         Ok(false)
                     },
-                    |gap| records.borrow_mut().observe_gap(gap),
+                    |gap| {
+                        records.borrow_mut().observe_gap(gap);
+                    },
                 )?;
                 records.into_inner()
             } else {
@@ -2248,6 +2287,11 @@ impl CodexSpanFigure {
 }
 
 impl CodexSpans {
+    fn observe_gap(&mut self) {
+        self.model = None;
+        self.response = None;
+    }
+
     fn observe(&mut self, value: &Value, placer: &mut Placer) {
         let at = timestamp(&value["timestamp"]);
         if value["type"] == "turn_context" {
@@ -2587,7 +2631,7 @@ fn outside_use(request: &UsageRequest) -> Option<crate::allowance::TimedUse> {
         uncached_input: usage
             .input
             .unwrap_or(0)
-            .saturating_sub(cache_read + cache_write),
+            .saturating_sub(cache_read.saturating_add(cache_write)),
         cache_read,
         cache_write,
         output: usage.output.unwrap_or(0),

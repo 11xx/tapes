@@ -350,10 +350,12 @@ impl ClaudeBackend {
                 };
                 let models = values
                     .iter()
-                    .filter_map(|value| {
+                    .zip(spans)
+                    .filter_map(|(value, span)| {
                         Some(crate::history::ModelObservation {
                             model: claude_model(value)?,
                             timestamp: timestamp(&value["timestamp"]),
+                            span: *span,
                         })
                     })
                     .collect();
@@ -520,6 +522,22 @@ impl Backend for ClaudeBackend {
 
     fn harness(&self) -> &'static str {
         "claude"
+    }
+
+    fn store(&self) -> Option<String> {
+        self.store.as_ref().map(NativeStore::coordinate)
+    }
+
+    fn store_descriptor(&self) -> Option<super::StoreDescriptor> {
+        self.store
+            .as_ref()
+            .map(|store| super::store_descriptor_from_native(self, store))
+    }
+
+    fn store_fingerprint(&self, ceiling: usize) -> Option<super::StoreFingerprint> {
+        self.store
+            .as_ref()
+            .and_then(|store| super::stat_tree_fingerprint(store, ceiling, self.read_bytes))
     }
 
     fn accounting_bases(&self) -> &'static [AccountingBasis] {

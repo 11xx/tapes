@@ -1,4 +1,5 @@
 //! Stateless backward pages of normalized file-backed session evidence.
+use std::collections::HashSet;
 use std::fs::{File, Metadata};
 use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
@@ -247,10 +248,11 @@ impl PinnedCursor {
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ModelObservation {
     pub model: Model,
     pub timestamp: Option<chrono::DateTime<chrono::Utc>>,
+    pub span: ByteSpan,
 }
 
 #[derive(Debug, Serialize)]
@@ -353,9 +355,11 @@ pub(crate) fn read_file(
         Cursor::Pinned(s) => (s.next_end, s.discard_suffix),
     };
     let window_start = end.saturating_sub(bytes as u64);
-    let alignment_bytes = usize::from(window_start > 0);
+    let mut alignment_bytes = usize::from(window_start > 0);
     let read_start = window_start.saturating_sub(1);
     let mut pin_evidence = None;
+    let mut pin_hashes: Option<Vec<u8>> = None;
+    let mut verified_chunks = HashSet::<u64>::new();
     let (data, aligned) = match &state {
         Cursor::Strict(_) => {
             file.seek(SeekFrom::Start(read_start))?;
@@ -387,6 +391,7 @@ pub(crate) fn read_file(
                     {
                         bail!("history source changed inside the pinned prefix (bytes {}..{}); restart without --cursor, or page a captured copy with --native-store", span.start, span.end);
                     }
+                    verified_chunks.insert(index);
                     verification_bytes += data.len();
                     let lo = read_start.max(span.start) - span.start;
                     let hi = end.min(span.end) - span.start;
@@ -402,6 +407,7 @@ pub(crate) fn read_file(
                 verification_bytes,
                 verified,
             });
+            pin_hashes = Some(hashes);
             (raw[alignment_bytes..].to_vec(), aligned)
         }
     };
@@ -427,34 +433,83 @@ pub(crate) fn read_file(
             .map_or(finish, |i| i + 1)
     };
     let mut start = window_start + start_index as u64;
+    let mut full_page_fragment = false;
+    let mut verified_oversized_span = None;
+    let mut bytes_read = data.len();
+    let mut effective_window_start = window_start;
     if start_index == finish && window_start > 0 && finish == data.len() {
-        // No whole record fits. Advance through its bytes explicitly without
-        // inventing a normalized record from either fragment.
-        skipped_fragment_bytes = data.len();
-        discard_suffix = true;
-        start = window_start;
+        let verified_start = if projection == PageProjection::Models {
+            inspect_oversized_non_model_line(
+                &mut file,
+                harness,
+                &session.id,
+                window_start,
+                end,
+                data.last() == Some(&b'\n'),
+                bytes,
+                &state,
+                pin_hashes.as_deref(),
+                &mut verified_chunks,
+                pin_evidence.as_mut(),
+            )?
+        } else {
+            None
+        };
+        if let Some(line_start) = verified_start {
+            // Validated as a complete non-model JSON object via bounded streaming.
+            start = line_start;
+            effective_window_start = line_start;
+            alignment_bytes = usize::from(line_start > 0);
+            bytes_read = (end - line_start) as usize;
+            discard_suffix = false;
+            verified_oversized_span = Some(ByteSpan {
+                start: line_start,
+                end,
+            });
+        } else {
+            // No whole record fits. Advance through its bytes explicitly without
+            // inventing a normalized record from either fragment.
+            skipped_fragment_bytes = data.len();
+            discard_suffix = true;
+            start = window_start;
+            full_page_fragment = true;
+        }
     }
-    let (values, spans, skipped_records, mut gaps) = parse_records(
-        &data[start_index..finish],
-        window_start + start_index as u64,
-    );
-    if start_index > 0 {
+    let (values, mut spans, skipped_records, mut gaps) = if verified_oversized_span.is_some() {
+        (Vec::new(), Vec::new(), 0, Vec::new())
+    } else {
+        parse_records(
+            &data[start_index..finish],
+            window_start + start_index as u64,
+        )
+    };
+    if full_page_fragment {
         gaps.push(ReadGap {
             span: ByteSpan {
                 start: window_start,
-                end: window_start + start_index as u64,
-            },
-            reason: "discarded-partial-record".to_owned(),
-        });
-    }
-    if finish < data.len() {
-        gaps.push(ReadGap {
-            span: ByteSpan {
-                start: window_start + finish as u64,
                 end,
             },
-            reason: "discarded-partial-suffix".to_owned(),
+            reason: "oversized-record-fragment".to_owned(),
         });
+    } else if verified_oversized_span.is_none() {
+        if start_index > 0 {
+            gaps.push(ReadGap {
+                span: ByteSpan {
+                    start: window_start,
+                    end: window_start + start_index as u64,
+                },
+                reason: "discarded-partial-record".to_owned(),
+            });
+        }
+        if finish < data.len() {
+            gaps.push(ReadGap {
+                span: ByteSpan {
+                    start: window_start + finish as u64,
+                    end,
+                },
+                reason: "discarded-partial-suffix".to_owned(),
+            });
+        }
     }
     let revision = match &state {
         Cursor::Strict(s) => cursor_revision(s),
@@ -468,6 +523,9 @@ pub(crate) fn read_file(
         identity.check(value)?;
     }
     let (mut turns, models) = normalize(&values, &spans, &revision);
+    if let Some(span) = verified_oversized_span {
+        spans.push(span);
+    }
     for (ordinal, turn) in turns.iter_mut().enumerate() {
         turn.ordinal = ordinal;
         turn.establish_origin(launch);
@@ -505,19 +563,19 @@ pub(crate) fn read_file(
         .then(|| serde_json::to_string(&state))
         .transpose()?;
     let mut ranges = Vec::with_capacity(2);
-    if window_start > 0 {
+    if effective_window_start > 0 {
         ranges.push(ReadRange {
             kind: ReadRangeKind::Alignment,
             span: ByteSpan {
-                start: window_start - 1,
-                end: window_start,
+                start: effective_window_start - 1,
+                end: effective_window_start,
             },
         });
     }
     ranges.push(ReadRange {
         kind: ReadRangeKind::Tail,
         span: ByteSpan {
-            start: window_start,
+            start: effective_window_start,
             end,
         },
     });
@@ -554,7 +612,7 @@ pub(crate) fn read_file(
         start,
         end,
         source_bytes: source_length,
-        bytes_read: data.len(),
+        bytes_read,
         alignment_bytes,
         skipped_records,
         skipped_fragment_bytes,
@@ -566,6 +624,773 @@ pub(crate) fn read_file(
         next_cursor,
         notes: Vec::new(),
     })
+}
+
+const STREAM_CHUNK_CAP: usize = 64 * 1024;
+const MAX_JSON_DEPTH: usize = 256;
+const MAX_META_KEY_BYTES: usize = 32;
+const MAX_META_VALUE_BYTES: usize = 128;
+
+#[allow(clippy::too_many_arguments)]
+fn inspect_oversized_non_model_line(
+    file: &mut File,
+    harness: &str,
+    session_id: &str,
+    window_start: u64,
+    end: u64,
+    trailing_newline: bool,
+    bytes: usize,
+    state: &Cursor,
+    pin_hashes: Option<&[u8]>,
+    verified_chunks: &mut HashSet<u64>,
+    mut pin_evidence: Option<&mut PinEvidence>,
+) -> Result<Option<u64>> {
+    if !matches!(harness, "codex" | "antigravity" | "claude") {
+        return Ok(None);
+    }
+    let chunk_cap = bytes.clamp(1, STREAM_CHUNK_CAP);
+    let min_start = end.saturating_sub(crate::backend::FULL_RECORD_BYTES);
+    let mut buf = vec![0u8; chunk_cap];
+
+    let mut pos = window_start;
+    let mut line_start = None;
+    while pos > min_start {
+        let step = ((pos - min_start) as usize).min(chunk_cap);
+        let read_at = pos - step as u64;
+        read_verified_range(
+            file,
+            state,
+            pin_hashes,
+            verified_chunks,
+            pin_evidence.as_deref_mut(),
+            read_at,
+            &mut buf[..step],
+            chunk_cap,
+        )?;
+        if let Some(newline) = buf[..step].iter().rposition(|b| *b == b'\n') {
+            line_start = Some(read_at + newline as u64 + 1);
+            break;
+        }
+        pos = read_at;
+    }
+    let line_start = match line_start {
+        Some(start) => start,
+        None if min_start == 0 => 0,
+        None => return Ok(None),
+    };
+    let content_end = if trailing_newline {
+        end.saturating_sub(1)
+    } else {
+        end
+    };
+    if content_end <= line_start {
+        return Ok(None);
+    }
+
+    let mut scanner = OversizedNonModelScanner::new();
+    let mut scan_pos = line_start;
+    while scan_pos < content_end {
+        let step = ((content_end - scan_pos) as usize).min(chunk_cap);
+        read_verified_range(
+            file,
+            state,
+            pin_hashes,
+            verified_chunks,
+            pin_evidence.as_deref_mut(),
+            scan_pos,
+            &mut buf[..step],
+            chunk_cap,
+        )?;
+        if !scanner.feed(&buf[..step]) {
+            return Ok(None);
+        }
+        scan_pos += step as u64;
+    }
+    if scanner.is_verified_non_model(harness, session_id) {
+        Ok(Some(line_start))
+    } else {
+        Ok(None)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn read_verified_range(
+    file: &mut File,
+    state: &Cursor,
+    pin_hashes: Option<&[u8]>,
+    verified_chunks: &mut HashSet<u64>,
+    mut pin_evidence: Option<&mut PinEvidence>,
+    offset: u64,
+    dest: &mut [u8],
+    chunk_cap: usize,
+) -> Result<()> {
+    if dest.is_empty() {
+        return Ok(());
+    }
+    let range_end = offset + dest.len() as u64;
+    if let (Cursor::Pinned(pin), Some(hashes)) = (state, pin_hashes) {
+        if range_end > pin.end {
+            bail!("history source changed inside the pinned prefix; restart without --cursor");
+        }
+        let first = (pin.end - range_end) / pin.chunk;
+        let last = (pin.end - 1 - offset) / pin.chunk;
+        let mut scratch = Vec::new();
+        for index in (first..=last).rev() {
+            if !verified_chunks.insert(index) {
+                continue;
+            }
+            let span = chunk_span(pin.end, pin.chunk, index);
+            if scratch.is_empty() {
+                scratch.resize(chunk_cap, 0);
+            }
+            let mut hasher = Sha256::new();
+            let mut cursor = span.start;
+            file.seek(SeekFrom::Start(cursor))?;
+            while cursor < span.end {
+                let n = ((span.end - cursor) as usize).min(scratch.len());
+                file.read_exact(&mut scratch[..n])?;
+                hasher.update(&scratch[..n]);
+                cursor += n as u64;
+            }
+            let digest: [u8; 32] = hasher.finalize().into();
+            if digest.as_slice() != &hashes[index as usize * 32..(index as usize + 1) * 32] {
+                bail!(
+                    "history source changed inside the pinned prefix (bytes {}..{}); restart without --cursor, or page a captured copy with --native-store",
+                    span.start,
+                    span.end
+                );
+            }
+            if let Some(evidence) = pin_evidence.as_deref_mut() {
+                evidence.verification_bytes += (span.end - span.start) as usize;
+                evidence.verified.push(span);
+            }
+        }
+    }
+    file.seek(SeekFrom::Start(offset))?;
+    file.read_exact(dest)?;
+    Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Container {
+    Object,
+    Array,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CaptureField {
+    Type,
+    SessionId,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StringRole {
+    Key,
+    Value(Option<CaptureField>),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NumState {
+    AfterMinus,
+    AfterZero,
+    IntDigits,
+    AfterDot,
+    FracDigits,
+    AfterExp,
+    AfterExpSign,
+    ExpDigits,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StrMode {
+    Normal,
+    Escape,
+    Unicode(u8, u16),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScanState {
+    RootObject,
+    ObjectKeyOrEnd,
+    ObjectKey,
+    ObjectColon,
+    Value,
+    ArrayValueOrEnd,
+    AfterValue,
+    TrailingWs,
+    Literal(&'static [u8], usize),
+    Number(NumState),
+    InString,
+}
+
+/// Bounded streaming RFC 8259 JSON object validator and top-level metadata
+/// inspector for oversized JSONL lines under `PageProjection::Models`.
+struct OversizedNonModelScanner {
+    state: ScanState,
+    containers: Vec<Container>,
+    capturing: Option<CaptureField>,
+    str_role: StringRole,
+    str_mode: StrMode,
+    str_utf8_rem: u8,
+    str_utf8_min: u8,
+    str_utf8_max: u8,
+    pending_high_surrogate: bool,
+    capture_buf: Vec<u8>,
+    capture_overflow: bool,
+    capture_escaped: bool,
+    type_key_count: usize,
+    record_type: Option<String>,
+    session_id_key_count: usize,
+    session_id_value: Option<String>,
+    saw_message_key: bool,
+    meta_uncertain: bool,
+}
+
+impl OversizedNonModelScanner {
+    fn new() -> Self {
+        Self {
+            state: ScanState::RootObject,
+            containers: Vec::new(),
+            capturing: None,
+            str_role: StringRole::Key,
+            str_mode: StrMode::Normal,
+            str_utf8_rem: 0,
+            str_utf8_min: 0x80,
+            str_utf8_max: 0xBF,
+            pending_high_surrogate: false,
+            capture_buf: Vec::new(),
+            capture_overflow: false,
+            capture_escaped: false,
+            type_key_count: 0,
+            record_type: None,
+            session_id_key_count: 0,
+            session_id_value: None,
+            saw_message_key: false,
+            meta_uncertain: false,
+        }
+    }
+
+    fn feed(&mut self, chunk: &[u8]) -> bool {
+        for &byte in chunk {
+            if !self.feed_byte(byte) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn is_verified_non_model(&self, harness: &str, session_id: &str) -> bool {
+        if self.state != ScanState::TrailingWs || !self.containers.is_empty() || self.meta_uncertain
+        {
+            return false;
+        }
+        if self.type_key_count != 1 {
+            return false;
+        }
+        let Some(record_type) = self.record_type.as_deref() else {
+            return false;
+        };
+        match harness {
+            "codex" => matches!(
+                record_type,
+                "response_item" | "event_msg" | "token_usage_record" | "compacted"
+            ),
+            "antigravity" => matches!(
+                record_type,
+                "USER_INPUT" | "GENERIC" | "SYSTEM_MESSAGE" | "CHECKPOINT"
+            ),
+            "claude" => {
+                if self.saw_message_key || self.session_id_key_count > 1 {
+                    return false;
+                }
+                if self.session_id_key_count == 1 {
+                    let expected = session_id
+                        .split_once("::")
+                        .map_or(session_id, |(parent, _)| parent);
+                    if self.session_id_value.as_deref() != Some(expected) {
+                        return false;
+                    }
+                }
+                matches!(
+                    record_type,
+                    "user"
+                        | "system"
+                        | "progress"
+                        | "file-history-snapshot"
+                        | "queue-operation"
+                        | "summary"
+                )
+            }
+            _ => false,
+        }
+    }
+
+    fn start_string(&mut self, role: StringRole) {
+        self.state = ScanState::InString;
+        self.str_role = role;
+        self.str_mode = StrMode::Normal;
+        self.str_utf8_rem = 0;
+        self.pending_high_surrogate = false;
+        self.capture_buf.clear();
+        self.capture_overflow = false;
+        self.capture_escaped = false;
+    }
+
+    fn should_capture_string(&self) -> Option<usize> {
+        if self.containers.len() != 1 {
+            return None;
+        }
+        match self.str_role {
+            StringRole::Key => Some(MAX_META_KEY_BYTES),
+            StringRole::Value(Some(_)) => Some(MAX_META_VALUE_BYTES),
+            StringRole::Value(None) => None,
+        }
+    }
+
+    fn push_captured_byte(&mut self, byte: u8) {
+        if let Some(cap) = self.should_capture_string() {
+            if self.capture_buf.len() < cap {
+                self.capture_buf.push(byte);
+            } else {
+                self.capture_overflow = true;
+            }
+        }
+    }
+
+    fn finish_string(&mut self) {
+        if self.containers.len() == 1 {
+            match self.str_role {
+                StringRole::Key => {
+                    if self.capture_escaped {
+                        self.meta_uncertain = true;
+                    } else if !self.capture_overflow {
+                        if let Ok(key) = std::str::from_utf8(&self.capture_buf) {
+                            match key {
+                                "type" => {
+                                    self.type_key_count += 1;
+                                    if self.type_key_count > 1 {
+                                        self.meta_uncertain = true;
+                                    } else {
+                                        self.capturing = Some(CaptureField::Type);
+                                    }
+                                }
+                                "sessionId" => {
+                                    self.session_id_key_count += 1;
+                                    if self.session_id_key_count > 1 {
+                                        self.meta_uncertain = true;
+                                    } else {
+                                        self.capturing = Some(CaptureField::SessionId);
+                                    }
+                                }
+                                "message" => {
+                                    self.saw_message_key = true;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                StringRole::Value(Some(field)) => {
+                    if self.capture_escaped || self.capture_overflow {
+                        self.meta_uncertain = true;
+                    } else if let Ok(value) = std::str::from_utf8(&self.capture_buf) {
+                        match field {
+                            CaptureField::Type => self.record_type = Some(value.to_owned()),
+                            CaptureField::SessionId => {
+                                self.session_id_value = Some(value.to_owned());
+                            }
+                        }
+                    } else {
+                        self.meta_uncertain = true;
+                    }
+                }
+                StringRole::Value(None) => {}
+            }
+        }
+        self.state = match self.str_role {
+            StringRole::Key => ScanState::ObjectColon,
+            StringRole::Value(_) => ScanState::AfterValue,
+        };
+    }
+
+    fn feed_byte(&mut self, byte: u8) -> bool {
+        loop {
+            match self.state {
+                ScanState::RootObject => {
+                    if is_json_ws(byte) {
+                        return true;
+                    }
+                    if byte == b'{' {
+                        self.containers.push(Container::Object);
+                        self.state = ScanState::ObjectKeyOrEnd;
+                        return true;
+                    }
+                    return false;
+                }
+                ScanState::ObjectKeyOrEnd => {
+                    if is_json_ws(byte) {
+                        return true;
+                    }
+                    if byte == b'}' {
+                        self.containers.pop();
+                        self.state = if self.containers.is_empty() {
+                            ScanState::TrailingWs
+                        } else {
+                            ScanState::AfterValue
+                        };
+                        return true;
+                    }
+                    if byte == b'"' {
+                        self.start_string(StringRole::Key);
+                        return true;
+                    }
+                    return false;
+                }
+                ScanState::ObjectKey => {
+                    if is_json_ws(byte) {
+                        return true;
+                    }
+                    if byte == b'"' {
+                        self.start_string(StringRole::Key);
+                        return true;
+                    }
+                    return false;
+                }
+                ScanState::ObjectColon => {
+                    if is_json_ws(byte) {
+                        return true;
+                    }
+                    if byte == b':' {
+                        self.state = ScanState::Value;
+                        return true;
+                    }
+                    return false;
+                }
+                ScanState::ArrayValueOrEnd => {
+                    if is_json_ws(byte) {
+                        return true;
+                    }
+                    if byte == b']' {
+                        self.containers.pop();
+                        self.state = if self.containers.is_empty() {
+                            ScanState::TrailingWs
+                        } else {
+                            ScanState::AfterValue
+                        };
+                        return true;
+                    }
+                    self.state = ScanState::Value;
+                }
+                ScanState::Value => {
+                    if is_json_ws(byte) {
+                        return true;
+                    }
+                    let capture = self.capturing.take();
+                    match byte {
+                        b'"' => {
+                            self.start_string(StringRole::Value(capture));
+                            return true;
+                        }
+                        b'{' => {
+                            if capture.is_some() {
+                                self.meta_uncertain = true;
+                            }
+                            if self.containers.len() >= MAX_JSON_DEPTH {
+                                return false;
+                            }
+                            self.containers.push(Container::Object);
+                            self.state = ScanState::ObjectKeyOrEnd;
+                            return true;
+                        }
+                        b'[' => {
+                            if capture.is_some() {
+                                self.meta_uncertain = true;
+                            }
+                            if self.containers.len() >= MAX_JSON_DEPTH {
+                                return false;
+                            }
+                            self.containers.push(Container::Array);
+                            self.state = ScanState::ArrayValueOrEnd;
+                            return true;
+                        }
+                        b't' => {
+                            if capture.is_some() {
+                                self.meta_uncertain = true;
+                            }
+                            self.state = ScanState::Literal(b"rue", 0);
+                            return true;
+                        }
+                        b'f' => {
+                            if capture.is_some() {
+                                self.meta_uncertain = true;
+                            }
+                            self.state = ScanState::Literal(b"alse", 0);
+                            return true;
+                        }
+                        b'n' => {
+                            if capture.is_some() {
+                                self.meta_uncertain = true;
+                            }
+                            self.state = ScanState::Literal(b"ull", 0);
+                            return true;
+                        }
+                        b'-' => {
+                            if capture.is_some() {
+                                self.meta_uncertain = true;
+                            }
+                            self.state = ScanState::Number(NumState::AfterMinus);
+                            return true;
+                        }
+                        b'0' => {
+                            if capture.is_some() {
+                                self.meta_uncertain = true;
+                            }
+                            self.state = ScanState::Number(NumState::AfterZero);
+                            return true;
+                        }
+                        b'1'..=b'9' => {
+                            if capture.is_some() {
+                                self.meta_uncertain = true;
+                            }
+                            self.state = ScanState::Number(NumState::IntDigits);
+                            return true;
+                        }
+                        _ => return false,
+                    }
+                }
+                ScanState::AfterValue => {
+                    if is_json_ws(byte) {
+                        return true;
+                    }
+                    match (byte, self.containers.last().copied()) {
+                        (b',', Some(Container::Object)) => {
+                            self.state = ScanState::ObjectKey;
+                            return true;
+                        }
+                        (b',', Some(Container::Array)) => {
+                            self.state = ScanState::Value;
+                            return true;
+                        }
+                        (b'}', Some(Container::Object)) | (b']', Some(Container::Array)) => {
+                            self.containers.pop();
+                            self.state = if self.containers.is_empty() {
+                                ScanState::TrailingWs
+                            } else {
+                                ScanState::AfterValue
+                            };
+                            return true;
+                        }
+                        _ => return false,
+                    }
+                }
+                ScanState::TrailingWs => return is_json_ws(byte),
+                ScanState::Literal(expected, idx) => {
+                    if byte != expected[idx] {
+                        return false;
+                    }
+                    if idx + 1 == expected.len() {
+                        self.state = ScanState::AfterValue;
+                    } else {
+                        self.state = ScanState::Literal(expected, idx + 1);
+                    }
+                    return true;
+                }
+                ScanState::Number(num_state) => match (num_state, byte) {
+                    (NumState::AfterMinus, b'0') => {
+                        self.state = ScanState::Number(NumState::AfterZero);
+                        return true;
+                    }
+                    (NumState::AfterMinus, b'1'..=b'9') => {
+                        self.state = ScanState::Number(NumState::IntDigits);
+                        return true;
+                    }
+                    (NumState::AfterZero | NumState::IntDigits, b'.') => {
+                        self.state = ScanState::Number(NumState::AfterDot);
+                        return true;
+                    }
+                    (
+                        NumState::AfterZero | NumState::IntDigits | NumState::FracDigits,
+                        b'e' | b'E',
+                    ) => {
+                        self.state = ScanState::Number(NumState::AfterExp);
+                        return true;
+                    }
+                    (NumState::IntDigits, b'0'..=b'9') => return true,
+                    (NumState::AfterDot | NumState::FracDigits, b'0'..=b'9') => {
+                        self.state = ScanState::Number(NumState::FracDigits);
+                        return true;
+                    }
+                    (NumState::AfterExp, b'+' | b'-') => {
+                        self.state = ScanState::Number(NumState::AfterExpSign);
+                        return true;
+                    }
+                    (
+                        NumState::AfterExp | NumState::AfterExpSign | NumState::ExpDigits,
+                        b'0'..=b'9',
+                    ) => {
+                        self.state = ScanState::Number(NumState::ExpDigits);
+                        return true;
+                    }
+                    (
+                        NumState::AfterZero
+                        | NumState::IntDigits
+                        | NumState::FracDigits
+                        | NumState::ExpDigits,
+                        _,
+                    ) => {
+                        self.state = ScanState::AfterValue;
+                    }
+                    _ => return false,
+                },
+                ScanState::InString => return self.feed_string_byte(byte),
+            }
+        }
+    }
+
+    fn feed_string_byte(&mut self, byte: u8) -> bool {
+        if self.str_utf8_rem > 0 {
+            if !(self.str_utf8_min..=self.str_utf8_max).contains(&byte) {
+                return false;
+            }
+            self.str_utf8_rem -= 1;
+            self.str_utf8_min = 0x80;
+            self.str_utf8_max = 0xBF;
+            self.push_captured_byte(byte);
+            return true;
+        }
+        match self.str_mode {
+            StrMode::Normal => {
+                if self.pending_high_surrogate {
+                    if byte != b'\\' {
+                        return false;
+                    }
+                    if self.should_capture_string().is_some() {
+                        self.capture_escaped = true;
+                    }
+                    self.str_mode = StrMode::Escape;
+                    return true;
+                }
+                match byte {
+                    b'"' => {
+                        self.finish_string();
+                        true
+                    }
+                    b'\\' => {
+                        if self.should_capture_string().is_some() {
+                            self.capture_escaped = true;
+                        }
+                        self.str_mode = StrMode::Escape;
+                        true
+                    }
+                    0x00..=0x1F => false,
+                    0x20..=0x7F => {
+                        self.push_captured_byte(byte);
+                        true
+                    }
+                    0xC2..=0xDF => {
+                        self.str_utf8_rem = 1;
+                        self.str_utf8_min = 0x80;
+                        self.str_utf8_max = 0xBF;
+                        self.push_captured_byte(byte);
+                        true
+                    }
+                    0xE0 => {
+                        self.str_utf8_rem = 2;
+                        self.str_utf8_min = 0xA0;
+                        self.str_utf8_max = 0xBF;
+                        self.push_captured_byte(byte);
+                        true
+                    }
+                    0xE1..=0xEC | 0xEE..=0xEF => {
+                        self.str_utf8_rem = 2;
+                        self.str_utf8_min = 0x80;
+                        self.str_utf8_max = 0xBF;
+                        self.push_captured_byte(byte);
+                        true
+                    }
+                    0xED => {
+                        self.str_utf8_rem = 2;
+                        self.str_utf8_min = 0x80;
+                        self.str_utf8_max = 0x9F;
+                        self.push_captured_byte(byte);
+                        true
+                    }
+                    0xF0 => {
+                        self.str_utf8_rem = 3;
+                        self.str_utf8_min = 0x90;
+                        self.str_utf8_max = 0xBF;
+                        self.push_captured_byte(byte);
+                        true
+                    }
+                    0xF1..=0xF3 => {
+                        self.str_utf8_rem = 3;
+                        self.str_utf8_min = 0x80;
+                        self.str_utf8_max = 0xBF;
+                        self.push_captured_byte(byte);
+                        true
+                    }
+                    0xF4 => {
+                        self.str_utf8_rem = 3;
+                        self.str_utf8_min = 0x80;
+                        self.str_utf8_max = 0x8F;
+                        self.push_captured_byte(byte);
+                        true
+                    }
+                    _ => false,
+                }
+            }
+            StrMode::Escape => {
+                if self.pending_high_surrogate {
+                    if byte == b'u' {
+                        self.str_mode = StrMode::Unicode(0, 0);
+                        return true;
+                    }
+                    return false;
+                }
+                match byte {
+                    b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {
+                        self.str_mode = StrMode::Normal;
+                        true
+                    }
+                    b'u' => {
+                        self.str_mode = StrMode::Unicode(0, 0);
+                        true
+                    }
+                    _ => false,
+                }
+            }
+            StrMode::Unicode(digits, acc) => {
+                let nibble = match byte {
+                    b'0'..=b'9' => (byte - b'0') as u16,
+                    b'a'..=b'f' => (byte - b'a' + 10) as u16,
+                    b'A'..=b'F' => (byte - b'A' + 10) as u16,
+                    _ => return false,
+                };
+                let next_acc = (acc << 4) | nibble;
+                let next_digits = digits + 1;
+                if next_digits < 4 {
+                    self.str_mode = StrMode::Unicode(next_digits, next_acc);
+                    return true;
+                }
+                if self.pending_high_surrogate {
+                    if !(0xDC00..=0xDFFF).contains(&next_acc) {
+                        return false;
+                    }
+                    self.pending_high_surrogate = false;
+                } else if (0xD800..=0xDBFF).contains(&next_acc) {
+                    self.pending_high_surrogate = true;
+                } else if (0xDC00..=0xDFFF).contains(&next_acc) {
+                    return false;
+                }
+                self.str_mode = StrMode::Normal;
+                true
+            }
+        }
+    }
+}
+
+fn is_json_ws(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\r' | b'\n')
 }
 
 fn parse_records(bytes: &[u8], base: u64) -> (Vec<Value>, Vec<ByteSpan>, usize, Vec<ReadGap>) {
@@ -896,5 +1721,216 @@ mod pinned_tests {
             MAX_CURSOR_BYTES
         );
         assert!(encoded.len() < MAX_CURSOR_BYTES);
+    }
+
+    fn codex_test_session(path: &Path) -> Session {
+        Session {
+            id: "00000000-0000-7000-8000-000000000001".to_owned(),
+            source: crate::model::SourceDescriptor::installed("codex", path.display().to_string()),
+            metadata: None,
+            model: None,
+            model_observation: None,
+            model_selections: Vec::new(),
+            launch: None,
+            title: None,
+            derived_title: None,
+            derived_title_truncated: None,
+            directory: None,
+            started_at: None,
+            last_activity_at: None,
+            live: None,
+            cost: None,
+            tokens: None,
+            accounting: None,
+            start_uncertain: false,
+            occurrence: None,
+            usage_detail: None,
+            list_price_estimate: None,
+            t3: None,
+        }
+    }
+
+    fn normalize_codex_models(
+        values: &[Value],
+        spans: &[ByteSpan],
+        _revision: &str,
+    ) -> (Vec<Turn>, Vec<ModelObservation>) {
+        let models = values
+            .iter()
+            .zip(spans)
+            .filter(|(value, _)| value["type"] == "turn_context")
+            .filter_map(|(value, span)| {
+                Some(ModelObservation {
+                    model: Model {
+                        id: value["payload"]["model"].as_str()?.to_owned(),
+                        variant: value["payload"]["effort"].as_str().map(str::to_owned),
+                    },
+                    timestamp: None,
+                    span: *span,
+                })
+            })
+            .collect();
+        (Vec::new(), models)
+    }
+
+    #[test]
+    fn oversized_non_model_line_streams_cleanly_under_models_projection() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("codex.jsonl");
+        let meta = "{\"type\":\"session_meta\",\"payload\":{\"id\":\"00000000-0000-7000-8000-000000000001\"}}\n";
+        let turn_ctx =
+            "{\"type\":\"turn_context\",\"payload\":{\"model\":\"gpt-5.4\",\"effort\":\"high\"}}\n";
+        let huge_payload = "x".repeat(4096);
+        let oversized = format!(
+            "{{\"payload\":{{\"output\":\"{huge_payload}\\n\\uD83D\\uDE00\"}},\"type\":\"response_item\"}}\n"
+        );
+        let tail_event = "{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_complete\"}}\n";
+        let full = format!("{meta}{turn_ctx}{oversized}{tail_event}");
+        std::fs::write(&path, &full).unwrap();
+
+        let session = codex_test_session(&path);
+        let page0 = read_file(
+            &session,
+            "codex",
+            &path,
+            None,
+            1024,
+            PageProjection::Models,
+            normalize_codex_models,
+        )
+        .unwrap();
+        assert_eq!(page0.skipped_records, 0);
+        assert_eq!(page0.skipped_fragment_bytes, 0);
+        assert!(page0.models.is_empty());
+
+        let page1 = read_file(
+            &session,
+            "codex",
+            &path,
+            page0.next_cursor.as_deref(),
+            1024,
+            PageProjection::Models,
+            normalize_codex_models,
+        )
+        .unwrap();
+        let expected_start = (meta.len() + turn_ctx.len()) as u64;
+        let expected_end = expected_start + oversized.len() as u64;
+        assert_eq!(page1.start, expected_start);
+        assert_eq!(page1.end, expected_end);
+        assert_eq!(page1.skipped_records, 0);
+        assert_eq!(page1.skipped_fragment_bytes, 0);
+        assert!(page1.read.gaps.is_empty(), "gaps: {:?}", page1.read.gaps);
+        assert_eq!(
+            page1.read.records,
+            vec![ByteSpan {
+                start: expected_start,
+                end: expected_end,
+            }]
+        );
+
+        let page2 = read_file(
+            &session,
+            "codex",
+            &path,
+            page1.next_cursor.as_deref(),
+            1024,
+            PageProjection::Models,
+            normalize_codex_models,
+        )
+        .unwrap();
+        assert_eq!(page2.models.len(), 1);
+        assert_eq!(page2.models[0].model.id, "gpt-5.4");
+        assert_eq!(page2.models[0].model.variant.as_deref(), Some("high"));
+        assert_eq!(
+            page2.models[0].span,
+            ByteSpan {
+                start: meta.len() as u64,
+                end: (meta.len() + turn_ctx.len()) as u64,
+            }
+        );
+        assert!(page2.next_cursor.is_none());
+    }
+
+    #[test]
+    fn oversized_transcript_or_model_or_malformed_lines_emit_explicit_fragment_gap() {
+        let dir = tempfile::tempdir().unwrap();
+        let meta = "{\"type\":\"session_meta\",\"payload\":{\"id\":\"00000000-0000-7000-8000-000000000001\"}}\n";
+        let pad = "a".repeat(3000);
+
+        // 1. Transcript projection always emits oversized-record-fragment.
+        let tx_path = dir.path().join("transcript.jsonl");
+        std::fs::write(
+            &tx_path,
+            format!("{meta}{{\"type\":\"response_item\",\"payload\":\"{pad}\"}}\n"),
+        )
+        .unwrap();
+        let tx_page = read_file(
+            &codex_test_session(&tx_path),
+            "codex",
+            &tx_path,
+            None,
+            1024,
+            PageProjection::Transcript,
+            normalize_codex_models,
+        )
+        .unwrap();
+        assert_eq!(tx_page.skipped_fragment_bytes, 1024);
+        assert_eq!(tx_page.read.gaps.len(), 1);
+        assert_eq!(tx_page.read.gaps[0].reason, "oversized-record-fragment");
+        assert_eq!(
+            tx_page.read.gaps[0].span,
+            ByteSpan {
+                start: tx_page.start,
+                end: tx_page.end,
+            }
+        );
+
+        // 2. Models projection fails closed on oversized turn_context, session_meta,
+        //    duplicate type key, escaped type key, and malformed/truncated JSON.
+        for (name, bad_line) in [
+            (
+                "oversized-turn-context.jsonl",
+                format!("{{\"type\":\"turn_context\",\"payload\":{{\"model\":\"gpt-5.4\",\"pad\":\"{pad}\"}}}}\n"),
+            ),
+            (
+                "oversized-session-meta.jsonl",
+                format!("{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"00000000-0000-7000-8000-000000000001\",\"pad\":\"{pad}\"}}}}\n"),
+            ),
+            (
+                "duplicate-type.jsonl",
+                format!("{{\"type\":\"response_item\",\"pad\":\"{pad}\",\"type\":\"turn_context\"}}\n"),
+            ),
+            (
+                "escaped-type-key.jsonl",
+                format!("{{\"\\u0074ype\":\"response_item\",\"pad\":\"{pad}\"}}\n"),
+            ),
+            (
+                "truncated-json.jsonl",
+                format!("{{\"type\":\"response_item\",\"pad\":\"{pad}\"\n"),
+            ),
+            (
+                "lone-surrogate.jsonl",
+                format!("{{\"type\":\"response_item\",\"pad\":\"{pad}\\uD800\"}}\n"),
+            ),
+        ] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, format!("{meta}{bad_line}")).unwrap();
+            let page = read_file(
+                &codex_test_session(&path),
+                "codex",
+                &path,
+                None,
+                1024,
+                PageProjection::Models,
+                normalize_codex_models,
+            )
+            .unwrap();
+            assert_eq!(page.skipped_fragment_bytes, 1024, "case {name}");
+            assert_eq!(page.read.gaps.len(), 1, "case {name}");
+            assert_eq!(
+                page.read.gaps[0].reason, "oversized-record-fragment",
+                "case {name}"
+            );
+        }
     }
 }

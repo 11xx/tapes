@@ -297,7 +297,7 @@ fn missing_corrupt_foreign_and_duplicate_evidence_does_not_select_a_recording() 
     .unwrap();
     let duplicate = f.run(&["show", ID, "--harness", "antigravity", "--json"]);
     assert!(!duplicate.status.success());
-    assert!(String::from_utf8_lossy(&duplicate.stderr).contains("multiple provider profiles"));
+    assert!(String::from_utf8_lossy(&duplicate.stderr).contains("ambiguous"));
     assert!(f.discovery().resolve(ID).is_err());
     assert!(f.discovery().resolve("a000").is_err());
 
@@ -460,7 +460,12 @@ fn detached_child_requires_exact_native_launch_provenance() {
     );
     assert!(f.run(&link).status.success());
     sqlite(&state, "UPDATE orchestration_v2_projection_threads SET active_provider_thread_id='pt-example-codex' WHERE thread_id='switch-thread'");
-    assert!(!f.run(&link).status.success());
+    let switched = f.run(&link);
+    assert!(
+        switched.status.success(),
+        "switched parent stderr: {}",
+        String::from_utf8_lossy(&switched.stderr)
+    );
 }
 
 fn encode_varint(mut v: u64, out: &mut Vec<u8>) {

@@ -9,8 +9,10 @@ use std::fs::File;
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
-use agent_tapes_discovery::NativeStore;
+use agent_tapes_discovery::{NativeStore, NativeStoreKind};
 use anyhow::{anyhow, ensure, Context, Result};
 use serde_json::Value;
 
@@ -30,6 +32,8 @@ const MAX_RESOLVE_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_INDEX_BYTES: u64 = 64 * 1024 * 1024;
 /// The environment-id file is one line holding a UUID.
 const MAX_ENVIRONMENT_BYTES: u64 = 4 * 1024;
+/// Upper bound on one read-only sqlite3 invocation.
+const SQLITE_TIMEOUT: Duration = Duration::from_secs(10);
 
 const THREADS: &str = "orchestration_v2_projection_threads";
 const PROVIDER_THREADS: &str = "orchestration_v2_projection_provider_threads";
@@ -231,7 +235,6 @@ impl T3Store {
                    AND NOT EXISTS (SELECT 1 FROM {PROVIDER_THREADS} WHERE thread_id = {id})
                    AND s.origin = 'provider_native' AND s.driver = 'antigravity'
                    AND p.driver = 'antigravity' AND s.thread_id != {id}
-                   AND r.provider_thread_id = t.active_provider_thread_id
                    AND (s.provider_thread_id IS NULL OR s.provider_thread_id = p.provider_thread_id)
                    AND s.provider_instance_id = p.provider_instance_id
                    AND s.provider_instance_id = r.provider_instance_id
@@ -255,15 +258,69 @@ impl T3Store {
             MAX_RESOLVE_BYTES,
         )?;
         let [binding] = rows.as_slice() else {
-            anyhow::bail!("missing, ambiguous or switched T3 parent provider binding");
+            anyhow::bail!("missing or ambiguous T3 parent provider binding");
         };
         let task = exact_antigravity_ref(binding, "task")?;
         let parent = exact_antigravity_ref(binding, "parent")?;
-        let store = NativeStore::antigravity(&self.base);
-        let child = detached_children(&store, &parent)?
+        let stores = self.antigravity_stores();
+        let mut matched_stores = Vec::new();
+        let mut lookup_errors = Vec::new();
+        for store in &stores {
+            match store.locate_exact(&parent) {
+                Ok(Some(_)) => matched_stores.push(store),
+                Ok(None) => {}
+                Err(error) => lookup_errors.push(format!("{}: {error}", store.coordinate())),
+            }
+        }
+        if matched_stores.len() > 1 {
+            anyhow::bail!(
+                "ambiguous Antigravity parent {parent} across multiple stores ({})",
+                matched_stores
+                    .iter()
+                    .map(|store| store.coordinate())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
+        let Some(store) = matched_stores.into_iter().next() else {
+            if !lookup_errors.is_empty() {
+                anyhow::bail!(
+                    "Antigravity parent {parent} could not be corroborated: {}",
+                    lookup_errors.join("; ")
+                );
+            }
+            anyhow::bail!("missing Antigravity parent conversation database");
+        };
+        let children = match detached_children(store, &parent) {
+            Ok(children) => children,
+            Err(error)
+                if error
+                    .to_string()
+                    .contains("missing Antigravity child conversation database")
+                    && store.kind() == NativeStoreKind::AntigravityAcp =>
+            {
+                detached_children(&NativeStore::antigravity(&self.base), &parent)?;
+                return Err(error);
+            }
+            Err(error) => return Err(error),
+        };
+        let child = children
             .into_iter()
             .find(|child| child.task == task)
             .context("no detached child corroborates the exact launch tool call")?;
+        for other in &stores {
+            if other == store {
+                continue;
+            }
+            if other.locate_exact(&child.id).ok().flatten().is_some() {
+                anyhow::bail!(
+                    "ambiguous Antigravity child {} across multiple stores ({}, {})",
+                    child.id,
+                    store.coordinate(),
+                    other.coordinate()
+                );
+            }
+        }
         Ok(NativeThread {
             thread_id: thread_id.to_owned(),
             title: thread.title,
@@ -272,6 +329,31 @@ impl T3Store {
             others: Vec::new(),
             deleted: thread.deleted,
         })
+    }
+
+    fn antigravity_stores(&self) -> Vec<NativeStore> {
+        use std::os::unix::fs::MetadataExt;
+        let mut stores = agent_tapes_discovery::antigravity_accounts(&self.base);
+        let mut seen = HashSet::<(u64, u64)>::new();
+        for store in &stores {
+            if let Some(meta) = store
+                .root()
+                .and_then(|root| std::fs::symlink_metadata(root).ok())
+                .filter(|meta| meta.is_dir())
+            {
+                seen.insert((meta.dev(), meta.ino()));
+            }
+        }
+        if let Some(cli_root) = agent_tapes_discovery::antigravity_cli_root() {
+            let duplicate = std::fs::symlink_metadata(&cli_root)
+                .ok()
+                .filter(|meta| meta.is_dir())
+                .is_some_and(|meta| !seen.insert((meta.dev(), meta.ino())));
+            if !duplicate {
+                stores.push(NativeStore::antigravity_cli(cli_root));
+            }
+        }
+        stores
     }
 
     fn refuse_subagent(&self, thread_id: &str, parent: &str, agent: &str) -> Result<Resolution> {
@@ -444,7 +526,7 @@ impl T3Store {
 
     /// Look up the newest T3 thread that ran a given native session, if any.
     pub fn thread_for_native(&self, harness: &str, native_id: &str) -> Result<Option<T3Thread>> {
-        if !self.exists() {
+        if native_id.is_empty() || !self.exists() {
             return Ok(None);
         }
         let Some(driver) = driver_of(harness) else {
@@ -457,13 +539,17 @@ impl T3Store {
         let native_expr =
             "CASE WHEN json_valid(p.payload_json) THEN json_extract(p.payload_json, '$.nativeThreadRef.nativeId') END";
         let sql = if harness == "pi" {
-            let suffix = sql_literal(&format!("%_{native_id}.jsonl"))?;
+            let escaped = native_id
+                .replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_");
+            let suffix = sql_literal(&format!("%\\_{escaped}.jsonl"))?;
             format!(
                 "SELECT t.thread_id AS thread_id, t.title AS title, {native_expr} AS native \
                  FROM {PROVIDER_THREADS} AS p \
                  JOIN {THREADS} AS t ON t.thread_id = p.thread_id \
                  WHERE {driver_expr} = {driver_sql} \
-                   AND ({native_expr} = {native_sql} OR {native_expr} LIKE {suffix}) \
+                   AND ({native_expr} = {native_sql} OR {native_expr} LIKE {suffix} ESCAPE '\\') \
                  ORDER BY t.updated_at DESC, t.thread_id \
                  LIMIT 16"
             )
@@ -521,9 +607,11 @@ fn sqlite3_missing(database: &Path) -> anyhow::Error {
 }
 
 fn sqlite_attempt(database: &Path, sql: &str, bound: u64, source: &str) -> Result<Attempt> {
+    let command_path =
+        std::path::absolute(database).with_context(|| format!("failed to resolve {source}"))?;
     let mut child = match Command::new("sqlite3")
         .args(["-readonly", "-batch", "-init", "/dev/null", "-json"])
-        .arg(database)
+        .arg(&command_path)
         .arg(sql)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -534,27 +622,113 @@ fn sqlite_attempt(database: &Path, sql: &str, bound: u64, source: &str) -> Resul
         Err(error) if error.kind() == ErrorKind::NotFound => return Err(sqlite3_missing(database)),
         Err(error) => return Err(error).context("failed to run sqlite3"),
     };
-    let stderr = bounded_stderr(child.stderr.take().expect("piped stderr is present"));
-    let mut bytes = Vec::new();
-    child
-        .stdout
-        .take()
-        .expect("piped stdout is present")
-        .take(bound + 1)
-        .read_to_end(&mut bytes)
-        .with_context(|| format!("failed to read {source}"))?;
-    if bytes.len() as u64 > bound {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(anyhow!("{source} response exceeded {bound} bytes"));
+    let stdout = child.stdout.take().expect("piped stdout is present");
+    let mut stdout_reader = Some(thread::spawn(move || {
+        let mut bytes = Vec::new();
+        stdout
+            .take(bound + 1)
+            .read_to_end(&mut bytes)
+            .map(|_| bytes)
+    }));
+    let mut stderr_reader = Some(bounded_stderr(
+        child.stderr.take().expect("piped stderr is present"),
+    ));
+    let deadline = Instant::now() + SQLITE_TIMEOUT;
+    let mut completed_stdout: Option<Vec<u8>> = None;
+    let mut completed_stderr: Option<Vec<u8>> = None;
+    let mut status = None;
+
+    let finish_stderr = |completed: &mut Option<Vec<u8>>,
+                         reader: &mut Option<thread::JoinHandle<Vec<u8>>>| {
+        if let Some(bytes) = completed.take() {
+            bytes
+        } else if let Some(handle) = reader.take() {
+            finished_stderr(handle)
+        } else {
+            Vec::new()
+        }
+    };
+
+    loop {
+        if completed_stdout.is_none()
+            && stdout_reader
+                .as_ref()
+                .is_some_and(thread::JoinHandle::is_finished)
+        {
+            let result = stdout_reader
+                .take()
+                .expect("stdout reader is present")
+                .join()
+                .map_err(|_| anyhow!("stdout reader panicked reading {source}"))?;
+            let bytes = match result {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = finish_stderr(&mut completed_stderr, &mut stderr_reader);
+                    return Err(error).with_context(|| format!("failed to read {source}"));
+                }
+            };
+            if bytes.len() as u64 > bound {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = finish_stderr(&mut completed_stderr, &mut stderr_reader);
+                return Err(anyhow!("{source} response exceeded {bound} bytes"));
+            }
+            completed_stdout = Some(bytes);
+        }
+        if completed_stderr.is_none()
+            && stderr_reader
+                .as_ref()
+                .is_some_and(thread::JoinHandle::is_finished)
+        {
+            completed_stderr = Some(
+                stderr_reader
+                    .take()
+                    .expect("stderr reader is present")
+                    .join()
+                    .unwrap_or_default(),
+            );
+        }
+        if status.is_none() {
+            match child.try_wait() {
+                Ok(exited) => status = exited,
+                Err(error) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    if let Some(handle) = stdout_reader.take() {
+                        let _ = handle.join();
+                    }
+                    let _ = finish_stderr(&mut completed_stderr, &mut stderr_reader);
+                    return Err(error)
+                        .with_context(|| format!("failed to wait for sqlite3 reading {source}"));
+                }
+            }
+        }
+        if status.is_some() && completed_stdout.is_some() {
+            break;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            if let Some(handle) = stdout_reader.take() {
+                let _ = handle.join();
+            }
+            let _ = finish_stderr(&mut completed_stderr, &mut stderr_reader);
+            return Err(anyhow!(
+                "{source} timed out after {}s",
+                SQLITE_TIMEOUT.as_secs()
+            ));
+        }
+        thread::sleep(Duration::from_millis(5));
     }
-    let status = child
-        .wait()
-        .with_context(|| format!("failed to wait for sqlite3 reading {source}"))?;
+
+    let stderr = finish_stderr(&mut completed_stderr, &mut stderr_reader);
+    let status = status.expect("sqlite3 exit status is present");
+    let bytes = completed_stdout.expect("sqlite3 stdout is present");
     if status.success() {
         return Ok(Attempt::Answered(bytes));
     }
-    let stderr = finished_stderr(stderr);
     if let Some(cause) = agent_tapes_discovery::transient::busy_output(&stderr) {
         return Ok(Attempt::Busy(cause));
     }
@@ -619,7 +793,10 @@ fn others_of(providers: &[ProviderRow], chosen: &ProviderRow) -> Vec<String> {
 }
 
 fn text(value: &Value, key: &str) -> Option<String> {
-    value[key].as_str().map(str::to_owned)
+    value[key]
+        .as_str()
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned)
 }
 
 /// A column holding JSON text, parsed. A NULL column is `None`.

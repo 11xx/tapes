@@ -11,7 +11,7 @@ use backend::{Backend, BackendIdentitySource, Listing, Query};
 use model::{Session, Transcript, Truncation};
 use scope::Scope;
 
-pub use agent_tapes_discovery::{LookupCoverage, NativeStore, ResolveError};
+pub use agent_tapes_discovery::{LookupCoverage, NativeStore, NativeStoreKind, ResolveError};
 
 pub use event::{
     Bounded, EventKind, EventRecord, EventTranscript, Incomplete, PairCounts, PairRef, ToolEvent,
@@ -758,6 +758,50 @@ pub(crate) fn list_scoped(
                 "{harness}: withheld {count} {noun} another store listed, because {store} may hold them and could not be read"
             ));
         }
+    }
+    // Independent stores of the same harness (`shares_session_ids() == false`)
+    // must not emit colliding `(harness, id)` rows across distinct backends.
+    // Multiple occurrences from a single backend (such as supplied inputs
+    // disambiguated by `occurrence`) stay intact.
+    let mut non_shared_stores =
+        HashMap::<(&'static str, String), std::collections::BTreeMap<usize, String>>::new();
+    for (session, origin) in &found {
+        let backend = backends[*origin].as_ref();
+        if backend.shares_session_ids() {
+            continue;
+        }
+        let coordinate = backend
+            .store()
+            .or_else(|| session.locator().map(str::to_owned))
+            .unwrap_or_else(|| format!("{}#{origin}", backend.harness()));
+        non_shared_stores
+            .entry((backend.harness(), session.id.clone()))
+            .or_default()
+            .entry(*origin)
+            .or_insert(coordinate);
+    }
+    let mut duplicate_non_shared = HashSet::<(&'static str, String)>::new();
+    let mut duplicate_notes = Vec::new();
+    for ((harness, id), origins) in non_shared_stores {
+        if origins.len() > 1 {
+            let mut stores: Vec<String> = origins.into_values().collect();
+            stores.sort();
+            stores.dedup();
+            duplicate_notes.push(format!(
+                "{harness} session {id}: ambiguous identity present in multiple stores ({})",
+                stores.join(", ")
+            ));
+            duplicate_non_shared.insert((harness, id));
+        }
+    }
+    if !duplicate_non_shared.is_empty() {
+        duplicate_notes.sort();
+        unreadable_sessions.extend(duplicate_notes);
+        found.retain(|(session, origin)| {
+            let backend = backends[*origin].as_ref();
+            backend.shares_session_ids()
+                || !duplicate_non_shared.contains(&(backend.harness(), session.id.clone()))
+        });
     }
     found.sort_by(|(left, _), (right, _)| compare_sessions(left, right, sort));
 

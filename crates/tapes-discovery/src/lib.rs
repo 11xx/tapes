@@ -15,7 +15,7 @@ pub use opencode::{OpenCodeFlavor, OpenCodeStore};
 
 use std::collections::{HashMap, HashSet};
 use std::env;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
 /// A native harness identity. OpenCode store generations share one harness.
@@ -68,15 +68,40 @@ pub enum NativeStoreKind {
 /// Store configuration captured at construction time.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NativeStore {
-    Antigravity { t3_home: PathBuf },
-    AntigravityCli { root: PathBuf },
-    Claude { root: PathBuf },
-    Codex { root: PathBuf },
-    ClaudeFile { path: PathBuf },
-    CodexFile { path: PathBuf },
-    Pi { root: PathBuf },
-    PiFile { path: PathBuf },
-    PiWithFile { root: PathBuf, path: PathBuf },
+    Antigravity {
+        t3_home: PathBuf,
+    },
+    AntigravityAccount {
+        t3_home: PathBuf,
+        profile: String,
+        root: PathBuf,
+        label: String,
+    },
+    AntigravityCli {
+        root: PathBuf,
+    },
+    Claude {
+        root: PathBuf,
+    },
+    Codex {
+        root: PathBuf,
+    },
+    ClaudeFile {
+        path: PathBuf,
+    },
+    CodexFile {
+        path: PathBuf,
+    },
+    Pi {
+        root: PathBuf,
+    },
+    PiFile {
+        path: PathBuf,
+    },
+    PiWithFile {
+        root: PathBuf,
+        path: PathBuf,
+    },
     OpenCode(OpenCodeStore),
 }
 
@@ -85,6 +110,24 @@ impl NativeStore {
     pub fn antigravity(t3_home: impl Into<PathBuf>) -> Self {
         Self::Antigravity {
             t3_home: t3_home.into(),
+        }
+    }
+
+    /// One T3-managed Antigravity provider profile (`<t3_home>/userdata/providers/antigravity/<profile>/antigravity-acp`).
+    pub fn antigravity_account(t3_home: impl Into<PathBuf>, profile: impl Into<String>) -> Self {
+        let t3_home = t3_home.into();
+        let profile = profile.into();
+        let root = t3_home
+            .join("userdata/providers/antigravity")
+            .join(&profile)
+            .join("antigravity-acp");
+        let short = &profile[..profile.len().min(8)];
+        let label = format!("t3:{short}");
+        Self::AntigravityAccount {
+            t3_home,
+            profile,
+            root,
+            label,
         }
     }
 
@@ -157,7 +200,9 @@ impl NativeStore {
 
     pub fn harness(&self) -> Harness {
         match self {
-            Self::Antigravity { .. } | Self::AntigravityCli { .. } => Harness::Antigravity,
+            Self::Antigravity { .. }
+            | Self::AntigravityAccount { .. }
+            | Self::AntigravityCli { .. } => Harness::Antigravity,
             Self::Claude { .. } | Self::ClaudeFile { .. } => Harness::Claude,
             Self::Codex { .. } | Self::CodexFile { .. } => Harness::Codex,
             Self::Pi { .. } | Self::PiFile { .. } | Self::PiWithFile { .. } => Harness::Pi,
@@ -166,9 +211,10 @@ impl NativeStore {
     }
 
     /// Distinguish store generations or host layouts that share one harness.
-    pub fn store_label(&self) -> Option<&'static str> {
+    pub fn store_label(&self) -> Option<&str> {
         match self {
             Self::Antigravity { .. } => Some("t3"),
+            Self::AntigravityAccount { label, .. } => Some(label.as_str()),
             Self::AntigravityCli { .. } => Some("cli"),
             Self::OpenCode(store) => Some(match store.flavor() {
                 OpenCodeFlavor::Stable => "stable",
@@ -181,7 +227,8 @@ impl NativeStore {
     pub fn root(&self) -> Option<&Path> {
         match self {
             Self::Antigravity { t3_home } => Some(t3_home),
-            Self::AntigravityCli { root }
+            Self::AntigravityAccount { root, .. }
+            | Self::AntigravityCli { root }
             | Self::Claude { root }
             | Self::Codex { root }
             | Self::Pi { root }
@@ -190,6 +237,24 @@ impl NativeStore {
             | Self::CodexFile { .. }
             | Self::PiFile { .. }
             | Self::OpenCode(_) => None,
+        }
+    }
+
+    /// T3 home directory owning a T3-managed Antigravity store, when applicable.
+    pub fn t3_home(&self) -> Option<&Path> {
+        match self {
+            Self::Antigravity { t3_home } | Self::AntigravityAccount { t3_home, .. } => {
+                Some(t3_home)
+            }
+            _ => None,
+        }
+    }
+
+    /// Provider profile hash for a per-account T3 Antigravity store.
+    pub fn antigravity_profile(&self) -> Option<&str> {
+        match self {
+            Self::AntigravityAccount { profile, .. } => Some(profile.as_str()),
+            _ => None,
         }
     }
 
@@ -206,6 +271,9 @@ impl NativeStore {
     pub fn coordinate(&self) -> String {
         match self {
             Self::Antigravity { t3_home } => format!("antigravity:{}", t3_home.display()),
+            Self::AntigravityAccount {
+                t3_home, profile, ..
+            } => format!("antigravity:{}#{profile}", t3_home.display()),
             Self::AntigravityCli { root } => format!("antigravity-cli:{}", root.display()),
             Self::Claude { root } | Self::Codex { root } | Self::Pi { root } => {
                 format!("{}:{}", self.harness(), root.display())
@@ -227,7 +295,9 @@ impl NativeStore {
 
     pub fn kind(&self) -> NativeStoreKind {
         match self {
-            Self::Antigravity { .. } => NativeStoreKind::AntigravityAcp,
+            Self::Antigravity { .. } | Self::AntigravityAccount { .. } => {
+                NativeStoreKind::AntigravityAcp
+            }
             Self::AntigravityCli { .. } => NativeStoreKind::AntigravityCli,
             Self::Claude { .. } | Self::ClaudeFile { .. } => NativeStoreKind::ClaudeFiles,
             Self::Codex { .. } | Self::CodexFile { .. } => NativeStoreKind::CodexFiles,
@@ -249,6 +319,12 @@ impl NativeStore {
     pub fn available(&self) -> bool {
         match self {
             Self::Antigravity { t3_home } => antigravity::available(t3_home),
+            Self::AntigravityAccount {
+                t3_home,
+                profile,
+                root,
+                ..
+            } => antigravity::available_account(t3_home, profile, root),
             Self::AntigravityCli { root } => antigravity::available_cli(root),
             Self::OpenCode(store) => store.available(),
             _ => file::available(self),
@@ -258,6 +334,12 @@ impl NativeStore {
     pub fn locate_exact(&self, id: &str) -> Result<Option<NativeSession>, DiscoveryError> {
         match self {
             Self::Antigravity { t3_home } => antigravity::locate(t3_home, id),
+            Self::AntigravityAccount {
+                t3_home,
+                profile,
+                root,
+                ..
+            } => antigravity::locate_account(t3_home, profile, root, id),
             Self::AntigravityCli { root } => antigravity::locate_cli(root, id),
             Self::OpenCode(store) => store.locate_exact(id),
             _ => file::locate_exact(self, id),
@@ -267,6 +349,12 @@ impl NativeStore {
     pub fn candidates(&self, limit: usize) -> CandidatePage {
         match self {
             Self::Antigravity { t3_home } => antigravity::candidates(t3_home, limit, None),
+            Self::AntigravityAccount {
+                t3_home,
+                profile,
+                root,
+                ..
+            } => antigravity::candidates_account(t3_home, profile, root, limit, None),
             Self::AntigravityCli { root } => antigravity::candidates_cli(root, limit, None),
             Self::OpenCode(store) => store.candidates(limit),
             _ => file::candidates(self, limit),
@@ -277,6 +365,12 @@ impl NativeStore {
     pub fn candidates_with_prefix(&self, limit: usize, prefix: Option<&str>) -> CandidatePage {
         match self {
             Self::Antigravity { t3_home } => antigravity::candidates(t3_home, limit, prefix),
+            Self::AntigravityAccount {
+                t3_home,
+                profile,
+                root,
+                ..
+            } => antigravity::candidates_account(t3_home, profile, root, limit, prefix),
             Self::AntigravityCli { root } => antigravity::candidates_cli(root, limit, prefix),
             _ => self.candidates(limit),
         }
@@ -292,6 +386,12 @@ impl NativeStore {
     ) -> Result<Option<NativeSession>, DiscoveryError> {
         match self {
             Self::Antigravity { t3_home } => antigravity::locate(t3_home, id),
+            Self::AntigravityAccount {
+                t3_home,
+                profile,
+                root,
+                ..
+            } => antigravity::locate_account(t3_home, profile, root, id),
             Self::AntigravityCli { root } => antigravity::locate_cli(root, id),
             Self::OpenCode(store) => store.locate_exact(id),
             _ => file::locate_exact_in(self, catalog, id),
@@ -309,6 +409,12 @@ impl NativeStore {
     ) -> Result<Option<NativeSession>, DiscoveryError> {
         match self {
             Self::Antigravity { t3_home } => antigravity::locate(t3_home, id),
+            Self::AntigravityAccount {
+                t3_home,
+                profile,
+                root,
+                ..
+            } => antigravity::locate_account(t3_home, profile, root, id),
             Self::AntigravityCli { root } => antigravity::locate_cli(root, id),
             Self::OpenCode(store) => store.locate_exact(id),
             _ => file::locate_named_in(self, catalog, id),
@@ -320,6 +426,12 @@ impl NativeStore {
     pub fn candidates_in(&self, catalog: &StoreCatalog, limit: usize) -> CandidatePage {
         match self {
             Self::Antigravity { t3_home } => antigravity::candidates(t3_home, limit, None),
+            Self::AntigravityAccount {
+                t3_home,
+                profile,
+                root,
+                ..
+            } => antigravity::candidates_account(t3_home, profile, root, limit, None),
             Self::AntigravityCli { root } => antigravity::candidates_cli(root, limit, None),
             Self::OpenCode(store) => store.candidates(limit),
             _ => file::candidates_in(self, catalog, limit),
@@ -337,6 +449,15 @@ impl NativeStore {
     ) -> (CandidatePage, Option<usize>) {
         match self {
             Self::Antigravity { t3_home } => (antigravity::candidates(t3_home, limit, None), None),
+            Self::AntigravityAccount {
+                t3_home,
+                profile,
+                root,
+                ..
+            } => (
+                antigravity::candidates_account(t3_home, profile, root, limit, None),
+                None,
+            ),
             Self::AntigravityCli { root } => (antigravity::candidates_cli(root, limit, None), None),
             Self::OpenCode(store) => (store.candidates(limit), None),
             _ => file::candidates_in_walk(self, catalog, limit),
@@ -504,12 +625,14 @@ impl Discovery {
                 .into_iter()
                 .map(NativeStore::OpenCode),
         );
+        let mut antigravity_stores = Vec::new();
         if let Some(root) = t3_home() {
-            stores.push(NativeStore::antigravity(root));
+            antigravity_stores.extend(antigravity_accounts(&root));
         }
         if let Some(root) = antigravity_cli_root() {
-            stores.push(NativeStore::antigravity_cli(root));
+            antigravity_stores.push(NativeStore::antigravity_cli(root));
         }
+        stores.extend(dedup_antigravity_stores(antigravity_stores));
         Self::new(stores)
     }
 
@@ -532,14 +655,71 @@ pub fn t3_home() -> Option<PathBuf> {
     t3_location(|key| env::var(key).ok(), env::current_dir().ok().as_deref())
 }
 
+/// Discover one Antigravity store per T3 provider profile under `t3_home`,
+/// falling back to the aggregate T3 store when the profiles directory is absent,
+/// empty, or unreadable so errors and absence remain explicit.
+pub fn antigravity_accounts(t3_home: &Path) -> Vec<NativeStore> {
+    antigravity::discover_t3_stores(t3_home)
+}
+
+fn dedup_antigravity_stores(stores: Vec<NativeStore>) -> Vec<NativeStore> {
+    let mut seen_roots = HashSet::<(u64, u64)>::new();
+    let mut out = Vec::with_capacity(stores.len());
+    for store in stores {
+        if let Some(identity) = physical_dir_identity(&store) {
+            if !seen_roots.insert(identity) {
+                continue;
+            }
+        }
+        out.push(store);
+    }
+    out
+}
+
+fn physical_dir_identity(store: &NativeStore) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let root = match store {
+        NativeStore::AntigravityAccount { root, .. } | NativeStore::AntigravityCli { root } => {
+            root.as_path()
+        }
+        _ => return None,
+    };
+    let meta = std::fs::symlink_metadata(root).ok()?;
+    meta.is_dir().then(|| (meta.dev(), meta.ino()))
+}
+
 /// Resolve the standalone Antigravity CLI store directory without reading it.
 ///
-/// Uses `$GEMINI_HOME/antigravity-cli` when `GEMINI_HOME` is non-empty and not
-/// bound to an isolated ACP profile (`AGY_ACP_FORCE_FILE_STORAGE` unset and
-/// `ANTIGRAVITY_APP_DATA_DIR`, if set, pointing to that CLI root), otherwise
-/// `$HOME/.gemini/antigravity-cli`.
+/// Honors standalone `ANTIGRAVITY_APP_DATA_DIR` when `AGY_ACP_FORCE_FILE_STORAGE`
+/// is not enabled and the path lies outside T3's `userdata/providers/antigravity/`,
+/// otherwise uses `$GEMINI_HOME/antigravity-cli` when `GEMINI_HOME` is non-empty
+/// and outside T3's managed profile tree, falling back to `$HOME/.gemini/antigravity-cli`.
 pub fn antigravity_cli_root() -> Option<PathBuf> {
     antigravity_cli_location(|key| env::var_os(key))
+}
+
+fn env_flag_truthy(value: Option<OsString>) -> bool {
+    let Some(value) = value else {
+        return false;
+    };
+    let text = value.to_string_lossy();
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    !matches!(
+        trimmed.to_ascii_lowercase().as_str(),
+        "0" | "false" | "no" | "off"
+    )
+}
+
+fn is_t3_antigravity_path(path: &Path) -> bool {
+    let components: Vec<&OsStr> = path.iter().collect();
+    components.windows(3).any(|window| {
+        window[0] == OsStr::new("userdata")
+            && window[1] == OsStr::new("providers")
+            && window[2] == OsStr::new("antigravity")
+    })
 }
 
 fn antigravity_cli_location(var: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
@@ -549,15 +729,17 @@ fn antigravity_cli_location(var: impl Fn(&str) -> Option<OsString>) -> Option<Pa
             .map(PathBuf::from)
     };
     let gemini_home = non_empty("GEMINI_HOME");
-    let force_file_storage = non_empty("AGY_ACP_FORCE_FILE_STORAGE").is_some();
+    let force_file_storage = env_flag_truthy(var("AGY_ACP_FORCE_FILE_STORAGE"));
     let app_data_dir = non_empty("ANTIGRAVITY_APP_DATA_DIR");
-    if let Some(gemini_home) = gemini_home {
-        let cli_root = gemini_home.join("antigravity-cli");
-        let foreign_app_data = app_data_dir
-            .as_deref()
-            .is_some_and(|dir| dir != cli_root.as_path());
-        if !force_file_storage && !foreign_app_data {
-            return Some(cli_root);
+    if !force_file_storage {
+        if let Some(dir) = app_data_dir.as_deref() {
+            if !is_t3_antigravity_path(dir) {
+                return Some(dir.to_path_buf());
+            }
+        } else if let Some(gemini_home) = gemini_home.as_deref() {
+            if !is_t3_antigravity_path(gemini_home) {
+                return Some(gemini_home.join("antigravity-cli"));
+            }
         }
     }
     Some(non_empty("HOME")?.join(".gemini/antigravity-cli"))
@@ -1419,22 +1601,86 @@ mod t3_path_tests {
         );
         assert_eq!(at(Some("/t3/profile"), Some("1"), None, None), None);
         assert_eq!(at(None, None, None, None), None);
+        assert_eq!(
+            at(Some("/custom/gemini"), Some("0"), None, Some("/h")),
+            path("/custom/gemini/antigravity-cli")
+        );
+        assert_eq!(
+            at(None, Some("false"), Some("/custom/agy-cli"), Some("/h")),
+            path("/custom/agy-cli")
+        );
+        assert_eq!(
+            at(None, Some("1"), Some("/custom/agy-cli"), Some("/h")),
+            path("/h/.gemini/antigravity-cli")
+        );
+        assert_eq!(
+            at(
+                None,
+                None,
+                Some("/t3/userdata/providers/antigravity/deadbeef/antigravity-acp"),
+                Some("/h"),
+            ),
+            path("/h/.gemini/antigravity-cli")
+        );
     }
 
     #[test]
     fn antigravity_store_labels_and_kinds_distinguish_t3_and_cli() {
         let t3 = NativeStore::antigravity("/t3");
+        let profile = "a".repeat(64);
+        let account = NativeStore::antigravity_account("/t3", &profile);
         let cli = NativeStore::antigravity_cli("/home/user/.gemini/antigravity-cli");
         assert_eq!(t3.harness(), Harness::Antigravity);
+        assert_eq!(account.harness(), Harness::Antigravity);
         assert_eq!(cli.harness(), Harness::Antigravity);
         assert_eq!(t3.store_label(), Some("t3"));
+        assert_eq!(account.store_label(), Some("t3:aaaaaaaa"));
         assert_eq!(cli.store_label(), Some("cli"));
         assert_eq!(t3.kind(), NativeStoreKind::AntigravityAcp);
+        assert_eq!(account.kind(), NativeStoreKind::AntigravityAcp);
         assert_eq!(cli.kind(), NativeStoreKind::AntigravityCli);
         assert_eq!(t3.coordinate(), "antigravity:/t3");
+        assert_eq!(account.coordinate(), format!("antigravity:/t3#{profile}"));
         assert_eq!(
             cli.coordinate(),
             "antigravity-cli:/home/user/.gemini/antigravity-cli"
         );
+    }
+
+    #[test]
+    fn dedup_antigravity_stores_collapses_same_physical_root() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        struct Temp(PathBuf);
+        impl Drop for Temp {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        static NONCE: AtomicU64 = AtomicU64::new(0);
+        let temp = Temp(std::env::temp_dir().join(format!(
+            "tapes-discovery-dedup-{}-{}-{}",
+            std::process::id(),
+            NONCE.fetch_add(1, Ordering::Relaxed),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        )));
+        let profile = "c".repeat(64);
+        let acp_root = temp
+            .0
+            .join("userdata/providers/antigravity")
+            .join(&profile)
+            .join("antigravity-acp");
+        std::fs::create_dir_all(&acp_root).unwrap();
+        let stores = dedup_antigravity_stores(vec![
+            NativeStore::antigravity_account(&temp.0, &profile),
+            NativeStore::antigravity_cli(&acp_root),
+        ]);
+        assert_eq!(stores.len(), 1);
+        assert_eq!(stores[0].store_label(), Some("t3:cccccccc"));
     }
 }

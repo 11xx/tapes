@@ -872,13 +872,16 @@ fn codex_filename_id(stem: &str) -> Option<&str> {
     {
         return None;
     }
-    if stem.len() > 36 {
-        return stem.get(stem.len() - 36..);
+    let mut rest = rollout.get(19..)?;
+    if let Some(after_sep) = rest.strip_prefix('-').or_else(|| rest.strip_prefix('.')) {
+        let digits = after_sep.bytes().take_while(u8::is_ascii_digit).count();
+        if digits > 0 && after_sep.as_bytes().get(digits) == Some(&b'Z') {
+            rest = &after_sep[digits + 1..];
+        }
+    } else if let Some(after_z) = rest.strip_prefix('Z') {
+        rest = after_z;
     }
-    rollout
-        .get(19..)?
-        .strip_prefix('-')
-        .filter(|id| !id.is_empty())
+    rest.strip_prefix('-').filter(|id| !id.is_empty())
 }
 
 /// Derive a Pi session identity from its timestamp-prefixed recording filename.
@@ -1894,5 +1897,43 @@ mod tests {
         let page = NativeStore::claude(root).candidates(10);
         assert!(page.complete);
         assert!(page.records.is_empty());
+    }
+
+    #[test]
+    fn codex_filename_id_preserves_short_non_uuid_and_long_ids() {
+        assert_eq!(
+            codex_filename_id(
+                "rollout-2026-09-24T12-00-00-000Z-00000000-0000-0000-0000-000000000001"
+            ),
+            Some("00000000-0000-0000-0000-000000000001")
+        );
+        assert_eq!(
+            codex_filename_id("rollout-2026-03-04T05-06-07-00000000-0000-0000-0000-000000000001"),
+            Some("00000000-0000-0000-0000-000000000001")
+        );
+        assert_eq!(
+            codex_filename_id("rollout-2026-01-01T00-00-00-short-id-12345"),
+            Some("short-id-12345")
+        );
+        assert_eq!(
+            codex_filename_id("rollout-2026-01-01T00-00-00-non-uuid-session-id-25chr"),
+            Some("non-uuid-session-id-25chr")
+        );
+        assert_eq!(
+            codex_filename_id(
+                "rollout-2026-01-01T00-00-00-1234567890123456789012345678901234567890-extra"
+            ),
+            Some("1234567890123456789012345678901234567890-extra")
+        );
+        assert_eq!(
+            codex_filename_id("rollout-2026-01-01T00-00-00-short-id-12345_suffix"),
+            Some("short-id-12345")
+        );
+        assert_eq!(
+            codex_filename_id("rollout-2026-09-24T12-00-00Z-short-id"),
+            Some("short-id")
+        );
+        assert_eq!(codex_filename_id("rollout-2026-01-01T00-00-00-"), None);
+        assert_eq!(codex_filename_id("rollout-2026-01-01T00-00-00-000Z"), None);
     }
 }

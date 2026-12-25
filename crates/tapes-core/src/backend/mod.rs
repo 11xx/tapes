@@ -422,6 +422,193 @@ impl Listing {
     }
 }
 
+/// Structural identity of one installed or explicit backend store.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoreDescriptor {
+    pub harness: &'static str,
+    pub kind: agent_tapes_discovery::NativeStoreKind,
+    pub coordinate: String,
+    pub label: Option<String>,
+    pub root: Option<PathBuf>,
+    pub roots: Vec<PathBuf>,
+    pub shares_session_ids: bool,
+}
+
+/// Stat-only identity and freshness stamp for one candidate recording.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CandidateStamp {
+    pub id: String,
+    pub stamp: String,
+}
+
+/// Stat-only fingerprint of a backend store for caller-side caching.
+/// Computed strictly from filesystem metadata without spawning subprocesses
+/// or reading recording bodies.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoreFingerprint {
+    pub fingerprint: String,
+    pub total_candidates: usize,
+    pub all_unique_ids: bool,
+    pub all_clean: bool,
+    pub candidates: Vec<CandidateStamp>,
+}
+
+pub(crate) fn store_descriptor_from_native(
+    backend: &dyn Backend,
+    store: &NativeStore,
+) -> StoreDescriptor {
+    let root = store.root().map(Path::to_path_buf);
+    let mut roots = Vec::new();
+    if let Some(path) = &root {
+        roots.push(path.clone());
+    }
+    match store {
+        NativeStore::ClaudeFile { path }
+        | NativeStore::CodexFile { path }
+        | NativeStore::PiFile { path }
+        | NativeStore::PiWithFile { path, .. } => {
+            roots.push(path.clone());
+        }
+        NativeStore::OpenCode(open) => {
+            if let Some(dir) = open.data_directory() {
+                roots.push(dir);
+            }
+        }
+        _ => {}
+    }
+    StoreDescriptor {
+        harness: backend.harness(),
+        kind: store.kind(),
+        coordinate: store.coordinate(),
+        label: store.store_label().map(str::to_owned),
+        root,
+        roots,
+        shares_session_ids: backend.shares_session_ids(),
+    }
+}
+
+pub(crate) fn hex_lower(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        out.push(DIGITS[(byte >> 4) as usize] as char);
+        out.push(DIGITS[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+pub(crate) fn hash_symlink_meta(hasher: &mut Sha256, tag: &str, path: &Path) {
+    hasher.update(tag.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(path.to_string_lossy().as_bytes());
+    hasher.update(b"\0");
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            let kind = if meta.is_file() {
+                1u8
+            } else if meta.is_dir() {
+                2u8
+            } else if meta.file_type().is_symlink() {
+                3u8
+            } else {
+                4u8
+            };
+            hasher.update([kind]);
+            hasher.update(meta.dev().to_le_bytes());
+            hasher.update(meta.ino().to_le_bytes());
+            hasher.update(meta.len().to_le_bytes());
+            hasher.update(meta.mtime().to_le_bytes());
+            hasher.update(meta.mtime_nsec().to_le_bytes());
+            hasher.update(meta.ctime().to_le_bytes());
+            hasher.update(meta.ctime_nsec().to_le_bytes());
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            hasher.update([0u8]);
+        }
+        Err(_) => {
+            hasher.update([255u8]);
+        }
+    }
+    hasher.update(b"\0");
+}
+
+const MAX_FINGERPRINT_TREE_ENTRIES: usize = 20_000;
+
+pub(crate) fn stat_tree_fingerprint(
+    store: &NativeStore,
+    ceiling: usize,
+    read_bytes: u64,
+) -> Option<StoreFingerprint> {
+    let mut hasher = Sha256::new();
+    hasher.update(b"tapes-store-fp/1\0");
+    hasher.update(store.coordinate().as_bytes());
+    hasher.update(b"\0");
+    hasher.update((ceiling as u64).to_le_bytes());
+    hasher.update(read_bytes.to_le_bytes());
+
+    let mut total_candidates = 0usize;
+    let mut visited_entries = 0usize;
+    let mut visited_dirs = HashSet::<(u64, u64)>::new();
+
+    if let Some(root) = store.root() {
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            hash_symlink_meta(&mut hasher, "dir", &dir);
+            let meta = match fs::metadata(&dir) {
+                Ok(meta) if meta.is_dir() => meta,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                _ => return None,
+            };
+            if !visited_dirs.insert((meta.dev(), meta.ino())) {
+                continue;
+            }
+            let read_dir = fs::read_dir(&dir).ok()?;
+            let mut children = Vec::new();
+            for entry in read_dir {
+                visited_entries += 1;
+                if visited_entries > MAX_FINGERPRINT_TREE_ENTRIES {
+                    return None;
+                }
+                let entry = entry.ok()?;
+                let name = entry.file_name().to_string_lossy().into_owned();
+                children.push((name, entry.path()));
+            }
+            children.sort_by(|a, b| a.0.cmp(&b.0));
+            for (name, path) in children {
+                let Ok(child_meta) = fs::metadata(&path) else {
+                    hash_symlink_meta(&mut hasher, &name, &path);
+                    continue;
+                };
+                if child_meta.is_dir() {
+                    stack.push(path);
+                } else if path.extension().is_some_and(|ext| ext == "jsonl") {
+                    total_candidates += 1;
+                    hash_symlink_meta(&mut hasher, &name, &path);
+                }
+            }
+        }
+    }
+
+    match store {
+        NativeStore::ClaudeFile { path }
+        | NativeStore::CodexFile { path }
+        | NativeStore::PiFile { path }
+        | NativeStore::PiWithFile { path, .. } => {
+            total_candidates += 1;
+            hash_symlink_meta(&mut hasher, "explicit_file", path);
+        }
+        _ => {}
+    }
+
+    Some(StoreFingerprint {
+        fingerprint: hex_lower(&hasher.finalize()),
+        total_candidates,
+        all_unique_ids: true,
+        all_clean: true,
+        candidates: Vec::new(),
+    })
+}
+
 pub trait Backend: Send + Sync {
     fn child_transcript(&self, _parent: &Session, _reference: &str) -> Result<Transcript> {
         anyhow::bail!(
@@ -565,6 +752,16 @@ pub trait Backend: Send + Sync {
     }
     /// A human-readable distinction between stores of the same harness.
     fn store_label(&self) -> Option<&str> {
+        None
+    }
+    /// Structural description of the store backing this backend, when known.
+    fn store_descriptor(&self) -> Option<StoreDescriptor> {
+        None
+    }
+    /// Stat-only fingerprint of this backend's store for cache validation,
+    /// bounded by `ceiling` candidates. Implementations never spawn
+    /// subprocesses or read recording payloads.
+    fn store_fingerprint(&self, _ceiling: usize) -> Option<StoreFingerprint> {
         None
     }
     /// Which turn kinds this harness's records can evidence, and the kind its
@@ -859,10 +1056,11 @@ impl IdentitySource<Session> for BackendIdentitySource<'_> {
     ) -> std::result::Result<Option<Session>, agent_tapes_discovery::ExactLookupFailure> {
         self.locate(query)
             .map_err(|error| agent_tapes_discovery::ExactLookupFailure {
-                refuses_prefix: matches!(
-                    error.downcast_ref::<agent_tapes_discovery::DiscoveryError>(),
-                    Some(agent_tapes_discovery::DiscoveryError::IdentityMismatch { .. })
-                ),
+                refuses_prefix: self.backend.harness() == "antigravity"
+                    || matches!(
+                        error.downcast_ref::<agent_tapes_discovery::DiscoveryError>(),
+                        Some(agent_tapes_discovery::DiscoveryError::IdentityMismatch { .. })
+                    ),
                 transient: crate::transient::is_transient(&error),
                 message: format!("{error:#}"),
             })
