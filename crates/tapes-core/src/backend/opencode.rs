@@ -582,7 +582,15 @@ impl OpenCodeBackend {
         let database = database
             .to_str()
             .ok_or_else(|| anyhow!("opencode v2 database path is not UTF-8"))?;
-        let args = ["-readonly", "-batch", "-json", database, query];
+        let args = [
+            "-init",
+            "/dev/null",
+            "-readonly",
+            "-batch",
+            "-json",
+            database,
+            query,
+        ];
         let bytes =
             self.command_bytes_with(OsStr::new("sqlite3"), &args, "opencode v2 database")?;
         parse_sqlite_json(&bytes)
@@ -1030,7 +1038,8 @@ impl OpenCodeBackend {
                 read += rows.len() as u64;
                 let whole_page = rows.len() == MESSAGE_PAGE;
                 for message in messages {
-                    for parsed in message_turns(&message, session) {
+                    for mut parsed in message_turns(&message, session) {
+                        parsed.establish_origin(session.launch);
                         turn(parsed)?;
                     }
                 }
@@ -1174,7 +1183,8 @@ impl OpenCodeBackend {
             };
             read += page.len() as u64;
             for message in &page {
-                for parsed in message_turns(message, session) {
+                for mut parsed in message_turns(message, session) {
+                    parsed.establish_origin(session.launch);
                     turn(parsed)?;
                 }
                 item(MessageItem::Message(message))?;
@@ -1895,13 +1905,23 @@ fn database_part_row() -> String {
              'callID', json_extract(data, '$.callID'), \
              'state', json_object( \
                  'status', json_extract(data, '$.state.status'), \
-                 'input', substr(json_extract(data, '$.state.input'), 1, {MAX_DB_TOOL_CHARS}), \
+                 'input', CASE \
+                     WHEN length(json_extract(data, '$.state.input')) <= {MAX_DB_TOOL_CHARS} \
+                     THEN json_extract(data, '$.state.input') \
+                     ELSE substr(json_extract(data, '$.state.input'), 1, {MAX_DB_TOOL_CHARS}) \
+                 END, \
                  'output', substr(json_extract(data, '$.state.output'), 1, {MAX_DB_TOOL_CHARS}), \
-                 'error', substr(json_extract(data, '$.state.error'), 1, {MAX_DB_TOOL_CHARS})), \
+                 'error', substr(json_extract(data, '$.state.error'), 1, {MAX_DB_TOOL_CHARS}), \
+                 'content', CASE \
+                     WHEN length(json_extract(data, '$.state.content')) <= {MAX_DB_TOOL_CHARS} \
+                     THEN json_extract(data, '$.state.content') \
+                     ELSE substr(json_extract(data, '$.state.content'), 1, {MAX_DB_TOOL_CHARS}) \
+                 END), \
              'truncated', \
                  length(json_extract(data, '$.state.input')) > {MAX_DB_TOOL_CHARS} OR \
                  length(json_extract(data, '$.state.output')) > {MAX_DB_TOOL_CHARS} OR \
-                 length(json_extract(data, '$.state.error')) > {MAX_DB_TOOL_CHARS}, \
+                 length(json_extract(data, '$.state.error')) > {MAX_DB_TOOL_CHARS} OR \
+                 length(json_extract(data, '$.state.content')) > {MAX_DB_TOOL_CHARS}, \
              'time', json_extract(data, '$.time')) \
              ELSE json_object('type', json_extract(data, '$.type')) END END) AS row"
     )
@@ -1983,7 +2003,17 @@ fn group_parts(rows: Vec<Value>) -> GroupedParts {
             continue;
         };
         match database_data(&row) {
-            Ok(data) => parts.by_message.entry(message_id).or_default().push(data),
+            Ok(mut data) => {
+                if let (Some(id), Some(object)) = (
+                    row["id"].as_str().filter(|id| !id.is_empty()),
+                    data.as_object_mut(),
+                ) {
+                    object
+                        .entry("id".to_owned())
+                        .or_insert_with(|| Value::String(id.to_owned()));
+                }
+                parts.by_message.entry(message_id).or_default().push(data);
+            }
             Err(_) => {
                 let count = row["unkeyed"].as_u64().map_or(1, |count| count as usize);
                 *parts.unreadable.entry(message_id).or_default() += count;
@@ -2711,10 +2741,13 @@ fn paged_transcript(session: Session, pages: &MessagePages, tail: usize) -> Tran
 /// Keep every turn from the pages fetched for an event read. The event layer
 /// pairs this sequence before applying the same window metadata as `show`.
 fn paged_event_source(mut session: Session, pages: &MessagePages, tail: usize) -> Transcript {
-    let turns = normalized_turns(&session, &pages.messages);
+    let mut turns = normalized_turns(&session, &pages.messages);
     let returned = turns.len().min(tail);
     let truncation = paged_truncation(pages, returned, turns.len(), tail);
     session.launch = bounded_launch(session.launch, !truncation.is_empty());
+    for turn in &mut turns {
+        turn.establish_origin(session.launch);
+    }
     Transcript::new(session, turns, truncation, None, pages.notes.clone())
 }
 
@@ -2738,6 +2771,9 @@ fn parse_transcript(
     }
     let truncation = truncation(turns.len(), total);
     session.launch = bounded_launch(session.launch, !truncation.is_empty());
+    for turn in &mut turns {
+        turn.establish_origin(session.launch);
+    }
 
     Transcript::new(session, turns, truncation, None, notes)
 }
@@ -2796,6 +2832,7 @@ fn parse_message(message: &Value) -> Vec<Turn> {
     };
     let message_ts = epoch_millis(&message["time"]["created"]);
     let message_id = message["id"].as_str().map(str::to_owned);
+    let model = database_model(&message["model"]);
     if role == Role::User {
         return message["text"]
             .as_str()
@@ -2805,7 +2842,7 @@ fn parse_message(message: &Value) -> Vec<Turn> {
                 text_truncated: None,
                 text_chars: None,
                 context_event: None,
-                model: None,
+                model: model.clone(),
                 kind: user_kind(&role),
                 role,
                 text: text.to_owned(),
@@ -2910,7 +2947,7 @@ fn parse_message(message: &Value) -> Vec<Turn> {
                 text_truncated: None,
                 text_chars: None,
                 context_event: None,
-                model: None,
+                model: model.clone(),
                 kind: user_kind(&role),
                 role,
                 text,
@@ -2964,7 +3001,7 @@ fn opencode_tool_event(part: &Value) -> ToolEvent {
         status: status.clone(),
         arguments: Bounded::retaining_value(&state["input"]),
         output,
-        read: crate::event::direct_read(
+        read: opencode_direct_read(
             part["name"].as_str().or_else(|| part["tool"].as_str()),
             &state["input"],
         ),
@@ -2985,6 +3022,32 @@ fn opencode_tool_event(part: &Value) -> ToolEvent {
         exit: None,
         self_contained: false,
     }
+}
+
+fn opencode_direct_read(name: Option<&str>, input: &Value) -> Option<crate::event::ReadLocator> {
+    if let Some(locator) = crate::event::direct_read(name, input) {
+        return Some(locator);
+    }
+    if !matches!(name, Some("Read" | "read")) {
+        return None;
+    }
+    let path = input["filePath"].as_str()?;
+    let offset = input["offset"].as_u64();
+    let limit = input["limit"].as_u64();
+    let lines = offset.zip(limit).and_then(|(start, count)| {
+        (start > 0 && count > 0).then(|| crate::event::ReadLines {
+            start,
+            end: start.saturating_add(count - 1),
+        })
+    });
+    Some(crate::event::ReadLocator {
+        path: path.to_owned(),
+        lines,
+        whole: (input["whole"].as_bool() == Some(true)).then_some(true),
+        succeeded: None,
+        sha256: None,
+        content_sha256: None,
+    })
 }
 
 fn required_string(value: &Value, field: &str) -> Result<String> {
@@ -3250,5 +3313,116 @@ mod tests {
 
         assert_eq!(backend.program, OsString::from("/missing/opencode2"));
         assert!(!backend.available());
+    }
+
+    #[test]
+    fn database_part_row_preserves_structured_input_and_part_id() {
+        let query = database_part_row();
+        assert!(query.contains("WHEN length(json_extract(data, '$.state.input')) <= 2000"));
+        assert!(query.contains("THEN json_extract(data, '$.state.input')"));
+        assert!(query.contains("WHEN length(json_extract(data, '$.state.content')) <= 2000"));
+
+        let grouped = group_parts(vec![json!({
+            "id": "prt_tool_1",
+            "message_id": "msg_1",
+            "time_created": 1784663108000_i64,
+            "data": {
+                "type": "tool",
+                "tool": "read",
+                "callID": "call_1",
+                "state": {
+                    "status": "completed",
+                    "input": {"filePath": "/work/file.rs", "offset": 10, "limit": 20},
+                    "output": "contents"
+                },
+                "time": {"start": 1784663108000_i64, "end": 1784663108500_i64}
+            }
+        })]);
+        let parts = grouped.by_message.get("msg_1").unwrap();
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0]["id"], "prt_tool_1");
+
+        let message_row = json!({
+            "id": "msg_1",
+            "time_created": 1784663108000_i64,
+            "data": {
+                "role": "assistant",
+                "time": {"created": 1784663108000_i64},
+                "modelID": "kimi-k3",
+                "variant": "high"
+            }
+        });
+        let message = database_message(&message_row, parts.clone())
+            .unwrap()
+            .unwrap();
+        let turns = parse_message(&message);
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].native_id.as_deref(), Some("prt_tool_1"));
+        assert_eq!(
+            turns[0].model,
+            Some(Model {
+                id: "kimi-k3".to_owned(),
+                variant: Some("high".to_owned()),
+            })
+        );
+        let read = turns[0]
+            .tool
+            .as_ref()
+            .and_then(|tool| tool.read.as_ref())
+            .expect("structured state.input should produce a direct_read");
+        assert_eq!(read.path, "/work/file.rs");
+    }
+
+    #[test]
+    fn parse_transcript_establishes_origin_for_headless_sessions() {
+        let session = parse_database_session(&json!({
+            "id": "ses_headless",
+            "tapes_launch": {"session": "ses_headless", "modes": ["run"]}
+        }))
+        .unwrap();
+        assert_eq!(session.launch, Some(Launch::Headless));
+
+        let messages = vec![
+            json!({
+                "type": "assistant",
+                "id": "msg_2",
+                "time": {"created": 1784663109000_i64},
+                "model": {"id": "kimi-k3", "variant": "max"},
+                "content": [{"type": "text", "id": "prt_2", "text": "Done."}]
+            }),
+            json!({
+                "type": "user",
+                "id": "msg_1",
+                "time": {"created": 1784663108000_i64},
+                "text": "Run task."
+            }),
+        ];
+
+        let whole = parse_transcript(session.clone(), &messages, 10, Vec::new(), |_, _| {
+            Truncation::default()
+        });
+        assert_eq!(
+            whole.turns[0].origin,
+            Some(crate::model::OperatorOrigin::Program)
+        );
+        assert_eq!(whole.turns[1].origin, None);
+        assert_eq!(
+            whole.turns[1].model,
+            Some(Model {
+                id: "kimi-k3".to_owned(),
+                variant: Some("max".to_owned()),
+            })
+        );
+
+        let truncated = parse_transcript(session, &messages, 10, Vec::new(), |_, _| Truncation {
+            window: None,
+            range: None,
+            source: vec![SourceBound::RecordPage {
+                records: 2,
+                of: "messages".to_owned(),
+            }],
+        });
+        assert_eq!(truncated.session.launch, None);
+        assert_eq!(truncated.turns[0].origin, None);
     }
 }

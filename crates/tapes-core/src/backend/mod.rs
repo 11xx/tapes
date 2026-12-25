@@ -497,39 +497,47 @@ pub(crate) fn hex_lower(bytes: &[u8]) -> String {
     out
 }
 
-pub(crate) fn hash_symlink_meta(hasher: &mut Sha256, tag: &str, path: &Path) {
+fn hash_meta(hasher: &mut Sha256, tag: &str, path: &Path, meta: &fs::Metadata) {
     hasher.update(tag.as_bytes());
     hasher.update(b"\0");
     hasher.update(path.to_string_lossy().as_bytes());
     hasher.update(b"\0");
+    let kind = if meta.is_file() {
+        1u8
+    } else if meta.is_dir() {
+        2u8
+    } else if meta.file_type().is_symlink() {
+        3u8
+    } else {
+        4u8
+    };
+    hasher.update([kind]);
+    hasher.update(meta.dev().to_le_bytes());
+    hasher.update(meta.ino().to_le_bytes());
+    hasher.update(meta.len().to_le_bytes());
+    hasher.update(meta.mtime().to_le_bytes());
+    hasher.update(meta.mtime_nsec().to_le_bytes());
+    hasher.update(meta.ctime().to_le_bytes());
+    hasher.update(meta.ctime_nsec().to_le_bytes());
+    hasher.update(b"\0");
+}
+
+pub(crate) fn hash_symlink_meta(hasher: &mut Sha256, tag: &str, path: &Path) {
     match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            let kind = if meta.is_file() {
-                1u8
-            } else if meta.is_dir() {
-                2u8
-            } else if meta.file_type().is_symlink() {
-                3u8
+        Ok(meta) => hash_meta(hasher, tag, path, &meta),
+        Err(error) => {
+            hasher.update(tag.as_bytes());
+            hasher.update(b"\0");
+            hasher.update(path.to_string_lossy().as_bytes());
+            hasher.update(b"\0");
+            if error.kind() == std::io::ErrorKind::NotFound {
+                hasher.update([0u8]);
             } else {
-                4u8
-            };
-            hasher.update([kind]);
-            hasher.update(meta.dev().to_le_bytes());
-            hasher.update(meta.ino().to_le_bytes());
-            hasher.update(meta.len().to_le_bytes());
-            hasher.update(meta.mtime().to_le_bytes());
-            hasher.update(meta.mtime_nsec().to_le_bytes());
-            hasher.update(meta.ctime().to_le_bytes());
-            hasher.update(meta.ctime_nsec().to_le_bytes());
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            hasher.update([0u8]);
-        }
-        Err(_) => {
-            hasher.update([255u8]);
+                hasher.update([255u8]);
+            }
+            hasher.update(b"\0");
         }
     }
-    hasher.update(b"\0");
 }
 
 const MAX_FINGERPRINT_TREE_ENTRIES: usize = 20_000;
@@ -583,7 +591,7 @@ pub(crate) fn stat_tree_fingerprint(
                     stack.push(path);
                 } else if path.extension().is_some_and(|ext| ext == "jsonl") {
                     total_candidates += 1;
-                    hash_symlink_meta(&mut hasher, &name, &path);
+                    hash_meta(&mut hasher, &name, &path, &child_meta);
                 }
             }
         }
@@ -2982,7 +2990,7 @@ fn raw_tail_may_contain(
     if file.take(read_bytes).read_to_end(&mut bytes).is_err() {
         return true;
     }
-    if bytes.iter().any(|byte| *byte >= 0x80) || bytes.windows(2).any(|window| window == b"\\u") {
+    if bytes.iter().any(|byte| *byte >= 0x80) || memchr::memmem::find(&bytes, b"\\u").is_some() {
         return true;
     }
     let hit = bytes.windows(needle.len()).any(|window| {
@@ -2995,15 +3003,111 @@ fn raw_tail_may_contain(
         return true;
     }
     if let Some(native) = native {
-        if start != 0 {
-            return true;
-        }
-        let (values, _, _, _) = parse_jsonl_records(&bytes, 0);
-        if validate_discovered_identity(&values, native).is_err() {
+        if start != 0 || !raw_bytes_identity_ok(&bytes, native) {
             return true;
         }
     }
     false
+}
+
+/// Conservative check that pure-ASCII, `\u`-free JSONL `bytes` satisfy
+/// `validate_discovered_identity` without full-JSON-parsing every record.
+/// Returns `false` whenever the full parser must run (foreign identity,
+/// missing required header identity, or unverified syntax).
+fn raw_bytes_identity_ok(bytes: &[u8], native: &NativeSession) -> bool {
+    let harness = native.harness().as_str();
+    let expected = native.id();
+    let expected_claude = expected
+        .split_once("::")
+        .map_or(expected, |(parent, _)| parent);
+    let mut identity = NativeIdentity::new(harness, expected);
+    let mut identified = false;
+
+    match harness {
+        "claude" => {
+            if !expected_claude
+                .bytes()
+                .all(|byte| byte.is_ascii() && byte != b'"' && byte != b'\\')
+            {
+                return false;
+            }
+            let finder = memchr::memmem::Finder::new(b"\"sessionId\"");
+            for line in bytes.split_inclusive(|byte| *byte == b'\n') {
+                let content = line.strip_suffix(b"\n").unwrap_or(line);
+                if content.iter().all(u8::is_ascii_whitespace) {
+                    continue;
+                }
+                if finder.find(content).is_none() {
+                    continue;
+                }
+                if identified && claude_raw_line_matches_id(content, &finder, expected_claude) {
+                    continue;
+                }
+                let Ok(value) = serde_json::from_slice::<Value>(content) else {
+                    return false;
+                };
+                match identity.check(&value) {
+                    Ok(found) => identified |= found,
+                    Err(_) => return false,
+                }
+            }
+        }
+        "codex" | "pi" => {
+            let marker: &[u8] = if harness == "codex" {
+                b"session_meta"
+            } else {
+                b"\"session\""
+            };
+            let finder = memchr::memmem::Finder::new(marker);
+            for line in bytes.split_inclusive(|byte| *byte == b'\n') {
+                let content = line.strip_suffix(b"\n").unwrap_or(line);
+                if content.iter().all(u8::is_ascii_whitespace) {
+                    continue;
+                }
+                if finder.find(content).is_none() {
+                    continue;
+                }
+                let Ok(value) = serde_json::from_slice::<Value>(content) else {
+                    return false;
+                };
+                match identity.check(&value) {
+                    Ok(found) => identified |= found,
+                    Err(_) => return false,
+                }
+            }
+        }
+        _ => return false,
+    }
+
+    !(native.identity_basis() == Some(agent_tapes_discovery::IdentityBasis::Header) && !identified)
+}
+
+/// Whether every `"sessionId"` occurrence in pure-ASCII, `\u`-free `line` is
+/// followed by `:` and `"<expected>"` (with optional ASCII whitespace).
+fn claude_raw_line_matches_id(
+    line: &[u8],
+    finder: &memchr::memmem::Finder<'_>,
+    expected: &str,
+) -> bool {
+    let expected = expected.as_bytes();
+    let key_len = b"\"sessionId\"".len();
+    for pos in finder.find_iter(line) {
+        let rest = line[pos + key_len..].trim_ascii_start();
+        let Some(after_colon) = rest.strip_prefix(b":") else {
+            return false;
+        };
+        let after_ws = after_colon.trim_ascii_start();
+        let Some(after_open) = after_ws.strip_prefix(b"\"") else {
+            return false;
+        };
+        let Some(after_id) = after_open.strip_prefix(expected) else {
+            return false;
+        };
+        if !after_id.starts_with(b"\"") {
+            return false;
+        }
+    }
+    true
 }
 
 /// Parse the opening of a JSONL file. Every harness writes what it knows
@@ -3969,5 +4073,82 @@ mod tests {
         assert_eq!(listing.scanned, 1);
         assert!(listing.sessions.is_empty());
         assert!(!parsed.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn raw_prefilter_validates_multi_line_identity_without_parsing_valid_tail() {
+        let temporary = tempfile::TempDir::with_prefix("tapes-raw-prefilter-multi-").unwrap();
+        let root = temporary.path();
+        fs::create_dir_all(root.join("project")).unwrap();
+        let path = root.join("project/fixture-parent.jsonl");
+        // Line 1 establishes header identity; lines 2..3 carry matching
+        // sessionId and no needle.
+        fs::write(
+            &path,
+            concat!(
+                "{\"sessionId\":\"fixture-parent\",\"text\":\"first\"}\n",
+                "{\"sessionId\":\"fixture-parent\",\"text\":\"second\"}\n",
+                "{\"sessionId\": \"fixture-parent\", \"text\": \"third\"}\n",
+            ),
+        )
+        .unwrap();
+        let native = NativeStore::claude(root)
+            .locate_exact("fixture-parent")
+            .unwrap()
+            .unwrap();
+        let mut identities = HashMap::new();
+        identities.insert(path.clone(), native.clone());
+        let parsed = AtomicBool::new(false);
+        let listing = list_files_with_search(
+            vec![path.clone()],
+            &Query::unscoped(10),
+            "needle",
+            32,
+            SearchInputs {
+                read_bytes: DEFAULT_READ_BYTES,
+                identities: Some(&identities),
+            },
+            |_| None,
+            |_| {
+                parsed.store(true, Ordering::Relaxed);
+                None
+            },
+        );
+        assert_eq!(listing.scanned, 1);
+        assert!(!parsed.load(Ordering::Relaxed));
+
+        // A foreign sessionId on a later line must still force parsing so
+        // validation reports it.
+        fs::write(
+            &path,
+            concat!(
+                "{\"sessionId\":\"fixture-parent\",\"text\":\"first\"}\n",
+                "{\"sessionId\":\"foreign-parent\",\"text\":\"second\"}\n",
+            ),
+        )
+        .unwrap();
+        assert!(raw_tail_may_contain(
+            &path,
+            "needle",
+            DEFAULT_READ_BYTES,
+            Some(&native)
+        ));
+    }
+
+    #[test]
+    fn stat_tree_fingerprint_hashes_jsonl_metadata_and_detects_edits() {
+        let temporary = tempfile::TempDir::with_prefix("tapes-stat-fp-").unwrap();
+        let project = temporary.path().join("project");
+        fs::create_dir_all(&project).unwrap();
+        let path = project.join("session.jsonl");
+        fs::write(&path, "{\"sessionId\":\"session\"}\n").unwrap();
+        let store = NativeStore::claude(temporary.path());
+        let first = stat_tree_fingerprint(&store, 100, DEFAULT_READ_BYTES).unwrap();
+        assert_eq!(first.total_candidates, 1);
+
+        fs::write(&path, "{\"sessionId\":\"session\",\"text\":\"updated\"}\n").unwrap();
+        let second = stat_tree_fingerprint(&store, 100, DEFAULT_READ_BYTES).unwrap();
+        assert_eq!(second.total_candidates, 1);
+        assert_ne!(first.fingerprint, second.fingerprint);
     }
 }

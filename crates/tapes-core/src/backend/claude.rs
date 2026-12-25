@@ -11,9 +11,10 @@ use super::{
     accounting_for, bounded_launch, default_native_store, enrich_native_session, head_directory,
     list_discovered_files, list_discovered_files_with_search, merge_launch, read_bounds,
     read_recording, replay_pin, skipped_records_note, stream_jsonl, stream_jsonl_matching,
-    streamed_trailing_record, timestamp, trailing_record, transcript, transcript_from_recording,
-    unreadable_between, ActivityRange, Backend, FoldedSession, Jsonl, Listing, ParsedFile,
-    ParsedTurns, Query, ReadPin, StreamedChild, StreamedTranscript, TokenTotals, UnmappedTally,
+    stream_jsonl_with_gaps, streamed_trailing_record, timestamp, trailing_record, transcript,
+    transcript_from_recording, unreadable_between, ActivityRange, Backend, FoldedSession, Jsonl,
+    Listing, ParsedFile, ParsedTurns, Query, ReadPin, StreamedChild, StreamedTranscript,
+    TokenTotals, UnmappedTally,
 };
 use crate::content::{
     bounded_shape, bounded_text, text_part, tool_coverage, tool_part, ArtifactReference,
@@ -755,39 +756,42 @@ impl Backend for ClaudeBackend {
         if session.id.contains("::") {
             records.requests = RequestTokens::timed();
         }
+        let records = std::cell::RefCell::new(records);
         // Its requests are counted as a span read places them.
         let mut requests = ClaudeRequests::default();
-        let mut placer = Placer::new(&[]).keeping(options.timeline);
+        let placer = std::cell::RefCell::new(Placer::new(&[]).keeping(options.timeline));
         let mut turn_times = super::TurnStamps::new(options);
         let mut turn = super::timed(&mut turn_times, turn);
-        let mut last_end = 0;
-        let read = stream_jsonl(path, pin, |value, span, revision| {
-            identity.check(value)?;
-            if span.start != last_end {
-                records.selections.interrupt();
-            }
-            last_end = span.end;
-            records.observe(value);
-            requests.place(value, &mut placer);
-            let mut parsed = parse_turns(value);
-            if parsed.is_empty() {
-                count_unmapped(&mut unmapped, value);
-            }
-            super::attach_record_refs(&mut parsed, &domain, Some(revision), Some(span));
-            for parsed_turn in &mut parsed {
-                crate::artifact::attach_tokens(parsed_turn, &session.id, &session.source);
-            }
-            let produced = !parsed.is_empty();
-            for mut parsed_turn in parsed {
-                parsed_turn.establish_origin(launch);
-                turn(parsed_turn)?;
-            }
-            Ok(produced)
-        })?;
+        let read = stream_jsonl_with_gaps(
+            path,
+            pin,
+            |value, span, revision| {
+                identity.check(value)?;
+                records.borrow_mut().observe(value);
+                requests.place(value, &mut placer.borrow_mut());
+                let mut parsed = parse_turns(value);
+                if parsed.is_empty() {
+                    count_unmapped(&mut unmapped, value);
+                }
+                super::attach_record_refs(&mut parsed, &domain, Some(revision), Some(span));
+                for parsed_turn in &mut parsed {
+                    crate::artifact::attach_tokens(parsed_turn, &session.id, &session.source);
+                }
+                let produced = !parsed.is_empty();
+                for mut parsed_turn in parsed {
+                    parsed_turn.establish_origin(launch);
+                    turn(parsed_turn)?;
+                }
+                Ok(produced)
+            },
+            |_| {
+                records.borrow_mut().selections.interrupt();
+                placer.borrow_mut().unreadable();
+            },
+        )?;
         drop(turn);
-        if !read.gaps.is_empty() {
-            records.selections.interrupt();
-        }
+        let mut records = records.into_inner();
+        let placer = placer.into_inner();
         let locations = std::mem::take(&mut records.locations).finish(true);
         let mut whole = session.clone();
         records.apply(&mut whole);
@@ -879,21 +883,21 @@ impl Backend for ClaudeBackend {
             return Ok(whole);
         }
         let path = self.recording(session)?;
-        let mut records = ClaudeRecords::default();
-        let mut last_end = 0;
+        let records = std::cell::RefCell::new(ClaudeRecords::default());
         let mut identity = RecordIdentity::of(session);
-        stream_jsonl(&path, Some(read.pin()?), |value, span, _| {
-            identity.check(value)?;
-            if span.start != last_end {
-                records.selections.interrupt();
-            }
-            last_end = span.end;
-            records.observe(value);
-            Ok(false)
-        })?;
-        if !read.gaps.is_empty() {
-            records.selections.interrupt();
-        }
+        stream_jsonl_with_gaps(
+            &path,
+            Some(read.pin()?),
+            |value, _, _| {
+                identity.check(value)?;
+                records.borrow_mut().observe(value);
+                Ok(false)
+            },
+            |_| {
+                records.borrow_mut().selections.interrupt();
+            },
+        )?;
+        let records = records.into_inner();
         let mut whole = session.clone();
         records.apply(&mut whole);
         Ok(super::with_unreadable_records(whole, read.skipped))
@@ -913,7 +917,7 @@ impl Backend for ClaudeBackend {
         spans: &[SpanBounds],
     ) -> Result<SpanSessions> {
         let path = self.recording(session)?;
-        let mut placer = Placer::new(spans);
+        let placer = Placer::new(spans);
         let mut figures = (0..placer.figures())
             .map(|_| ClaudeRecords::default())
             .collect::<Vec<_>>();
@@ -921,41 +925,39 @@ impl Backend for ClaudeBackend {
         if session.id.contains("::") {
             records.requests = RequestTokens::timed();
         }
+        let state = std::cell::RefCell::new((records, placer));
         let mut requests = ClaudeRequests::default();
         let mut cost_states = 0usize;
         let mut newest_cost_state = None;
-        let mut last_end = 0;
         let mut identity = RecordIdentity::of(session);
-        stream_jsonl(&path, Some(read.pin()?), |value, span, _| {
-            identity.check(value)?;
-            if span.start != last_end {
-                records.selections.interrupt();
-                for _ in unreadable_between(&read.gaps, last_end, span.start) {
-                    placer.unreadable();
+        stream_jsonl_with_gaps(
+            &path,
+            Some(read.pin()?),
+            |value, _, _| {
+                identity.check(value)?;
+                let (records, placer) = &mut *state.borrow_mut();
+                if value["type"] == "cost-state" {
+                    cost_states += 1;
+                    records.requests.add(value);
+                    newest_cost_state = Some(value.clone());
+                    return Ok(false);
                 }
-            }
-            last_end = span.end;
-            if value["type"] == "cost-state" {
-                cost_states += 1;
-                records.requests.add(value);
-                newest_cost_state = Some(value.clone());
-                return Ok(false);
-            }
-            records.observe(value);
-            let Some(held) = requests.place(value, &mut placer) else {
-                return Ok(false);
-            };
-            for index in held {
-                figures[index].observe(value);
-            }
-            Ok(false)
-        })?;
-        if !read.gaps.is_empty() {
-            records.selections.interrupt();
-        }
-        for _ in unreadable_between(&read.gaps, last_end, u64::MAX) {
-            placer.unreadable();
-        }
+                records.observe(value);
+                let Some(held) = requests.place(value, placer) else {
+                    return Ok(false);
+                };
+                for index in held {
+                    figures[index].observe(value);
+                }
+                Ok(false)
+            },
+            |_| {
+                let (records, placer) = &mut *state.borrow_mut();
+                records.selections.interrupt();
+                placer.unreadable();
+            },
+        )?;
+        let (records, placer) = state.into_inner();
         let mut whole = session.clone();
         records.apply(&mut whole);
         let mut figures = figures
@@ -1048,37 +1050,40 @@ impl Backend for ClaudeBackend {
         let domain = format!("file:{}", path.display());
         let mut identity = ChildIdentity::new(&parent.id, &path);
         let mut identified = false;
-        let mut records = ClaudeRecords::default();
+        let records = std::cell::RefCell::new(ClaudeRecords::default());
         // The first user turn that yields a title, which is all a derived
         // title needs from the turns streamed past.
         let mut title_turn = None::<Turn>;
-        let mut last_end = 0;
-        let read = stream_jsonl(&path, Some(opening.pin()), |value, span, revision| {
-            identified |= identity.check(value)?;
-            check_child_agent(value, reference)?;
-            if span.start != last_end {
-                records.selections.interrupt();
-            }
-            last_end = span.end;
-            records.observe(value);
-            let mut parsed = parse_turns(value);
-            super::attach_record_refs(&mut parsed, &domain, Some(revision), Some(span));
-            for parsed_turn in &mut parsed {
-                crate::artifact::attach_tokens(parsed_turn, &parent.id, &self.source(&path));
-            }
-            let produced = !parsed.is_empty();
-            for mut parsed_turn in parsed {
-                parsed_turn.establish_origin(launch);
-                if title_turn.is_none()
-                    && parsed_turn.role == Role::User
-                    && derive_title(&parsed_turn.text).is_some()
-                {
-                    title_turn = Some(parsed_turn.clone());
+        let read = stream_jsonl_with_gaps(
+            &path,
+            Some(opening.pin()),
+            |value, span, revision| {
+                identified |= identity.check(value)?;
+                check_child_agent(value, reference)?;
+                records.borrow_mut().observe(value);
+                let mut parsed = parse_turns(value);
+                super::attach_record_refs(&mut parsed, &domain, Some(revision), Some(span));
+                for parsed_turn in &mut parsed {
+                    crate::artifact::attach_tokens(parsed_turn, &parent.id, &self.source(&path));
                 }
-                turn(parsed_turn)?;
-            }
-            Ok(produced)
-        })?;
+                let produced = !parsed.is_empty();
+                for mut parsed_turn in parsed {
+                    parsed_turn.establish_origin(launch);
+                    if title_turn.is_none()
+                        && parsed_turn.role == Role::User
+                        && derive_title(&parsed_turn.text).is_some()
+                    {
+                        title_turn = Some(parsed_turn.clone());
+                    }
+                    turn(parsed_turn)?;
+                }
+                Ok(produced)
+            },
+            |_| {
+                records.borrow_mut().selections.interrupt();
+            },
+        )?;
+        let mut records = records.into_inner();
         if !identified {
             anyhow::bail!("child recording has no native parent identity evidence");
         }
@@ -1110,9 +1115,6 @@ impl Backend for ClaudeBackend {
             list_price_estimate: None,
             t3: None,
         };
-        if !read.gaps.is_empty() {
-            records.selections.interrupt();
-        }
         let locations = std::mem::take(&mut records.locations).finish(true);
         records.apply(&mut session);
         let session = super::with_unreadable_records(session, read.skipped);
@@ -1323,11 +1325,13 @@ struct ClaudeRecords {
     locations: crate::locations::LocationStream,
     activity: ActivityRange,
     copies: CopyEvidence,
+    quota_observations: BTreeMap<&'static str, crate::window::QuotaObservation>,
 }
 
 impl ClaudeRecords {
     fn observe(&mut self, value: &Value) {
         observe_copies(&mut self.copies, value);
+        observe_quota_observation(&mut self.quota_observations, value);
         self.launch = merge_launch(self.launch, claude_entrypoint(value));
         if value["type"] == "cost-state" {
             self.cost_state = Some(value.clone());
@@ -1384,6 +1388,12 @@ impl ClaudeRecords {
             basis,
             tokens.as_ref(),
         );
+        if !self.quota_observations.is_empty() {
+            session
+                .usage_detail
+                .get_or_insert_with(Default::default)
+                .quota_observations = self.quota_observations.into_values().collect();
+        }
         session.tokens = tokens;
         session.cost = cost;
         session.model = self.model;
@@ -1520,6 +1530,38 @@ fn read_transcript(
     Ok((turns, recording, trailing_record, unmapped.finish()))
 }
 
+fn observe_quota_observation(
+    newest: &mut BTreeMap<&'static str, crate::window::QuotaObservation>,
+    value: &Value,
+) {
+    use crate::window::{QuotaKind, QuotaLength, QuotaObservation};
+    let limits = &value["quotaLimits"];
+    let (quota, minutes, name) = match limits["rateLimitType"].as_str() {
+        Some("five_hour") => (QuotaKind::Primary, 300, "five_hour"),
+        Some("seven_day") => (QuotaKind::Secondary, 7 * 24 * 60, "seven_day"),
+        _ => return,
+    };
+    let Some(resets_at) = limits["resetsAt"]
+        .as_i64()
+        .and_then(|seconds| chrono::DateTime::from_timestamp(seconds, 0))
+    else {
+        return;
+    };
+    let observation = QuotaObservation {
+        quota,
+        resets_at,
+        window_minutes: minutes,
+        length: QuotaLength::LimitName {
+            name: name.to_owned(),
+        },
+        observed_at: timestamp(&value["timestamp"]),
+    };
+    let held = newest.entry(name).or_insert_with(|| observation.clone());
+    if (observation.resets_at, observation.observed_at) > (held.resets_at, held.observed_at) {
+        *held = observation;
+    }
+}
+
 /// The newest quota observation of each limit the records hold. Claude
 /// records one only on a request the limit refused: `quotaLimits` names the
 /// limit (`five_hour`, `seven_day`) and when it resets, not its length, so
@@ -1527,34 +1569,9 @@ fn read_transcript(
 fn claude_quota_observations<'a>(
     values: impl Iterator<Item = &'a Value>,
 ) -> Vec<crate::window::QuotaObservation> {
-    use crate::window::{QuotaKind, QuotaLength, QuotaObservation};
-    let mut newest: BTreeMap<&'static str, QuotaObservation> = BTreeMap::new();
+    let mut newest = BTreeMap::new();
     for value in values {
-        let limits = &value["quotaLimits"];
-        let (quota, minutes, name) = match limits["rateLimitType"].as_str() {
-            Some("five_hour") => (QuotaKind::Primary, 300, "five_hour"),
-            Some("seven_day") => (QuotaKind::Secondary, 7 * 24 * 60, "seven_day"),
-            _ => continue,
-        };
-        let Some(resets_at) = limits["resetsAt"]
-            .as_i64()
-            .and_then(|seconds| chrono::DateTime::from_timestamp(seconds, 0))
-        else {
-            continue;
-        };
-        let observation = QuotaObservation {
-            quota,
-            resets_at,
-            window_minutes: minutes,
-            length: QuotaLength::LimitName {
-                name: name.to_owned(),
-            },
-            observed_at: timestamp(&value["timestamp"]),
-        };
-        let held = newest.entry(name).or_insert_with(|| observation.clone());
-        if (observation.resets_at, observation.observed_at) > (held.resets_at, held.observed_at) {
-            *held = observation;
-        }
+        observe_quota_observation(&mut newest, value);
     }
     newest.into_values().collect()
 }
@@ -2425,31 +2442,23 @@ impl RequestTokens {
             self.unrecognized_usage += 1;
             return;
         }
-        if value["type"] != "assistant" {
-            return;
-        }
-        let Some(message) = value.get("message") else {
+        let Some(record) = classify_assistant_record(value) else {
             return;
         };
-        if message.get("role").and_then(Value::as_str) != Some("assistant") {
-            return;
-        }
-        if message["model"] == "<synthetic>" {
-            self.failures += usize::from(value["isApiErrorMessage"] == true);
-            return;
-        }
-        if placeholder_request(value) {
-            self.placeholders += 1;
-            return;
-        }
-        let usage = message.get("usage").and_then(Value::as_object);
-        // A request that wrote no usage consumed an unknown amount: it
-        // counts, with every counter missing. The one exception is a hook
-        // answer, `answeredWithoutRequest`, which made no request and so
-        // returns here before counting.
-        if usage.is_none() && value["answeredWithoutRequest"] == true {
-            return;
-        }
+        let usage = match record {
+            AssistantRecord::Failed => {
+                self.failures += 1;
+                return;
+            }
+            AssistantRecord::SyntheticNonError | AssistantRecord::AnsweredWithoutRequest => {
+                return;
+            }
+            AssistantRecord::Placeholder => {
+                self.placeholders += 1;
+                return;
+            }
+            AssistantRecord::Request(usage) => usage,
+        };
         let tokens = usage.map_or(
             Tokens {
                 input: None,
@@ -2461,7 +2470,7 @@ impl RequestTokens {
             request_usage_tokens,
         );
         let mut dimensions = RequestDimensions::default();
-        if let Some(usage) = usage.filter(|_| value["answeredWithoutRequest"] != true) {
+        if let Some(usage) = usage {
             request_dimensions(&mut dimensions, usage);
         }
         match value["requestId"].as_str() {
@@ -2598,6 +2607,50 @@ fn placeholder_request(value: &Value) -> bool {
         })
 }
 
+/// Canonical classification of a Claude `assistant` record with
+/// `message.role == "assistant"`, shared by request accounting, span
+/// placement, and family reconciliation.
+enum AssistantRecord<'a> {
+    /// Failed API response (`isApiErrorMessage == true`). Its counters are
+    /// placeholders rather than a measurement.
+    Failed,
+    /// Local `<synthetic>` record without `isApiErrorMessage == true`. It
+    /// made no request and did not fail an API call.
+    SyntheticNonError,
+    /// Record marked `answeredWithoutRequest == true`, such as a hook answer.
+    /// It made no request regardless of any attached `usage` object.
+    AnsweredWithoutRequest,
+    /// Unkeyed all-zero assistant row standing in for work recorded elsewhere.
+    Placeholder,
+    /// Assistant request record, carrying its optional `message.usage` object.
+    Request(Option<&'a serde_json::Map<String, Value>>),
+}
+
+fn classify_assistant_record(value: &Value) -> Option<AssistantRecord<'_>> {
+    if value["type"] != "assistant" {
+        return None;
+    }
+    let message = value.get("message")?;
+    if message.get("role").and_then(Value::as_str) != Some("assistant") {
+        return None;
+    }
+    if value["isApiErrorMessage"] == true {
+        return Some(AssistantRecord::Failed);
+    }
+    if message["model"] == "<synthetic>" {
+        return Some(AssistantRecord::SyntheticNonError);
+    }
+    if value["answeredWithoutRequest"] == true {
+        return Some(AssistantRecord::AnsweredWithoutRequest);
+    }
+    if placeholder_request(value) {
+        return Some(AssistantRecord::Placeholder);
+    }
+    Some(AssistantRecord::Request(
+        message.get("usage").and_then(Value::as_object),
+    ))
+}
+
 /// What a record is to a span: a counted request, keyed by its request id
 /// where it has one, an attempt that failed, usage no counter reads, or
 /// none of these. The classification is the request sum's own.
@@ -2612,26 +2665,16 @@ fn span_item(value: &Value) -> SpanItem<'_> {
     if claude_unread_usage(value) {
         return SpanItem::Unrecognized;
     }
-    let message = &value["message"];
-    if value["type"] != "assistant" || message["role"] != "assistant" {
-        return SpanItem::Other;
+    match classify_assistant_record(value) {
+        Some(AssistantRecord::Failed) => SpanItem::Failure,
+        Some(AssistantRecord::Request(_)) => SpanItem::Request(value["requestId"].as_str()),
+        Some(
+            AssistantRecord::SyntheticNonError
+            | AssistantRecord::AnsweredWithoutRequest
+            | AssistantRecord::Placeholder,
+        )
+        | None => SpanItem::Other,
     }
-    if message["model"] == "<synthetic>" {
-        return if value["isApiErrorMessage"] == true {
-            SpanItem::Failure
-        } else {
-            SpanItem::Other
-        };
-    }
-    if placeholder_request(value) {
-        return SpanItem::Other;
-    }
-    if message.get("usage").and_then(Value::as_object).is_none()
-        && value["answeredWithoutRequest"] == true
-    {
-        return SpanItem::Other;
-    }
-    SpanItem::Request(value["requestId"].as_str())
 }
 
 /// Whether a record carries Claude's usage shape, a `message.usage` object
@@ -2665,18 +2708,6 @@ fn request_usage_tokens(usage: &serde_json::Map<String, Value>) -> Tokens {
         cache_read: counter("cache_read_input_tokens"),
         cache_write: counter("cache_creation_input_tokens"),
     }
-}
-
-/// The usage an assistant record carries for the request it answers.
-fn assistant_usage(value: &Value) -> Option<&serde_json::Map<String, Value>> {
-    if value["type"] != "assistant" {
-        return None;
-    }
-    let message = value.get("message")?;
-    if message.get("role").and_then(Value::as_str) != Some("assistant") {
-        return None;
-    }
-    message.get("usage").and_then(Value::as_object)
 }
 
 /// Read one family recording whole into the reconciliation ledger: its
@@ -2799,22 +2830,33 @@ fn reconcile_source(
             );
         } else if claude_unread_usage(value) {
             ledger.unrecognized_usage(source);
-        } else if value["type"] == "assistant" && value["message"]["role"] == "assistant" {
-            if value["answeredWithoutRequest"] == true || placeholder_request(value) {
-                ledger.unrequested(source);
-            } else if value["isApiErrorMessage"] == true
-                || value["message"]["model"] == "<synthetic>"
-            {
-                ledger.failed_request(source);
-            } else if let Some(usage) = assistant_usage(value) {
-                ledger.request(
-                    source,
-                    position,
-                    value["requestId"].as_str(),
-                    value["message"]["model"].as_str(),
-                    request_usage_tokens(usage),
-                    timestamp(&value["timestamp"]),
-                );
+        } else if let Some(record) = classify_assistant_record(value) {
+            match record {
+                AssistantRecord::Failed => ledger.failed_request(source),
+                AssistantRecord::SyntheticNonError => {}
+                AssistantRecord::AnsweredWithoutRequest | AssistantRecord::Placeholder => {
+                    ledger.unrequested(source);
+                }
+                AssistantRecord::Request(usage) => {
+                    let tokens = usage.map_or(
+                        Tokens {
+                            input: None,
+                            output: None,
+                            reasoning: None,
+                            cache_read: None,
+                            cache_write: None,
+                        },
+                        request_usage_tokens,
+                    );
+                    ledger.request(
+                        source,
+                        position,
+                        value["requestId"].as_str(),
+                        value["message"]["model"].as_str(),
+                        tokens,
+                        timestamp(&value["timestamp"]),
+                    );
+                }
             }
         }
         Ok(false)
@@ -2980,10 +3022,15 @@ fn claude_selections(
     Vec<crate::model::ModelSelectionSpan>,
 ) {
     let mut selections = crate::model_observation::Selections::default();
-    for (index, value) in read.values.iter().enumerate() {
-        if index > 0 && read.spans[index - 1].end != read.spans[index].start {
+    let mut last_end = 0;
+    for (value, span) in read.values.iter().zip(&read.spans) {
+        if unreadable_between(&read.gaps, last_end, span.start)
+            .next()
+            .is_some()
+        {
             selections.interrupt();
         }
+        last_end = span.end;
         if let Some(model) = claude_model(value) {
             selections.observe(
                 model,
@@ -4845,5 +4892,231 @@ mod child_ending_cost_tests {
         )
         .unwrap()
         .is_some());
+    }
+
+    #[test]
+    fn assistant_record_classification_aligns_request_tokens_spans_and_reconciliation() {
+        let session_id = "22222222-2222-4222-8222-222222222222";
+        let synthetic_non_error = serde_json::json!({
+            "type": "assistant",
+            "sessionId": session_id,
+            "uuid": "u-1",
+            "timestamp": "2026-01-01T10:00:01Z",
+            "message": {
+                "role": "assistant",
+                "model": "<synthetic>",
+                "content": [{"type": "text", "text": "No response requested."}]
+            }
+        });
+        let non_synthetic_api_error = serde_json::json!({
+            "type": "assistant",
+            "sessionId": session_id,
+            "uuid": "u-2",
+            "requestId": "req-err",
+            "isApiErrorMessage": true,
+            "timestamp": "2026-01-01T10:00:02Z",
+            "message": {
+                "role": "assistant",
+                "model": "claude-fixture",
+                "usage": {"input_tokens": 0, "output_tokens": 0},
+                "content": [{"type": "text", "text": "API error"}]
+            }
+        });
+        let answered_without_request_with_usage = serde_json::json!({
+            "type": "assistant",
+            "sessionId": session_id,
+            "uuid": "u-3",
+            "requestId": "req-hook",
+            "answeredWithoutRequest": true,
+            "timestamp": "2026-01-01T10:00:03Z",
+            "message": {
+                "role": "assistant",
+                "model": "claude-fixture",
+                "usage": {"input_tokens": 12, "output_tokens": 3},
+                "content": [{"type": "text", "text": "Hook"}]
+            }
+        });
+        let assistant_without_usage = serde_json::json!({
+            "type": "assistant",
+            "sessionId": session_id,
+            "uuid": "u-4",
+            "requestId": "req-missing-usage",
+            "timestamp": "2026-01-01T10:00:04Z",
+            "message": {
+                "role": "assistant",
+                "model": "claude-fixture",
+                "content": [{"type": "text", "text": "Unmeasured"}]
+            }
+        });
+
+        assert!(matches!(span_item(&synthetic_non_error), SpanItem::Other));
+        assert!(matches!(
+            span_item(&non_synthetic_api_error),
+            SpanItem::Failure
+        ));
+        assert!(matches!(
+            span_item(&answered_without_request_with_usage),
+            SpanItem::Other
+        ));
+        assert!(matches!(
+            span_item(&assistant_without_usage),
+            SpanItem::Request(Some("req-missing-usage"))
+        ));
+
+        let mut tokens = RequestTokens::default();
+        for record in [
+            &synthetic_non_error,
+            &non_synthetic_api_error,
+            &answered_without_request_with_usage,
+            &assistant_without_usage,
+        ] {
+            tokens.add(record);
+        }
+        let summary = tokens.finish();
+        assert_eq!(summary.failures, 1);
+        assert_eq!(summary.placeholders, 0);
+        assert!(summary.tokens.is_none());
+        assert_eq!(summary.coverage["input"].missing, 1);
+        assert_eq!(summary.coverage["input"].measured, 0);
+
+        let temporary = tempfile::TempDir::with_prefix("tapes-claude-reconcile-align-").unwrap();
+        let path = temporary.path().join(format!("{session_id}.jsonl"));
+        let body = [
+            &synthetic_non_error,
+            &non_synthetic_api_error,
+            &answered_without_request_with_usage,
+            &assistant_without_usage,
+        ]
+        .into_iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n")
+            + "\n";
+        fs::write(&path, body).unwrap();
+
+        let mut ledger = FamilyLedger::default();
+        let source = ledger.source(SourceRole::Parent, None, format!("file:{}", path.display()));
+        reconcile_source(&mut ledger, source, &path, session_id, None, None).unwrap();
+        let report = serde_json::to_value(ledger.finish()).unwrap();
+        assert_eq!(report["sources"][0]["failed"], 1);
+        assert_eq!(report["sources"][0]["unrequested"], 1);
+        assert_eq!(report["sources"][0]["requests"], 1);
+        assert_eq!(report["identified"]["requests"], 1);
+    }
+
+    #[test]
+    fn claude_records_preserve_quota_observations_and_ignore_blank_lines() {
+        let temporary = tempfile::TempDir::with_prefix("tapes-claude-quota-blank-").unwrap();
+        let project = temporary.path().join("project");
+        fs::create_dir_all(&project).unwrap();
+        let session_id = "33333333-3333-4333-8333-333333333333";
+        let path = project.join(format!("{session_id}.jsonl"));
+        let first = serde_json::json!({
+            "type": "assistant",
+            "sessionId": session_id,
+            "uuid": "a-1",
+            "requestId": "req-1",
+            "timestamp": "2026-01-10T10:00:00Z",
+            "cwd": "/fixtures/project",
+            "message": {
+                "role": "assistant",
+                "model": "claude-fixture",
+                "usage": {
+                    "input_tokens": 5,
+                    "output_tokens": 10,
+                    "cache_read_input_tokens": 0,
+                    "cache_creation_input_tokens": 0
+                },
+                "content": [{"type": "text", "text": "First."}]
+            }
+        });
+        let second = serde_json::json!({
+            "type": "assistant",
+            "sessionId": session_id,
+            "uuid": "a-2",
+            "isApiErrorMessage": true,
+            "timestamp": "2026-01-10T10:01:00Z",
+            "cwd": "/fixtures/project",
+            "quotaLimits": {"rateLimitType": "five_hour", "resetsAt": 1768046400_i64},
+            "message": {
+                "role": "assistant",
+                "model": "<synthetic>",
+                "content": [{"type": "text", "text": "Limit reached"}]
+            }
+        });
+        let third = serde_json::json!({
+            "type": "assistant",
+            "sessionId": session_id,
+            "uuid": "a-3",
+            "requestId": "req-2",
+            "timestamp": "2026-01-10T10:02:00Z",
+            "cwd": "/fixtures/project",
+            "message": {
+                "role": "assistant",
+                "model": "claude-fixture",
+                "usage": {
+                    "input_tokens": 3,
+                    "output_tokens": 7,
+                    "cache_read_input_tokens": 0,
+                    "cache_creation_input_tokens": 0
+                },
+                "content": [{"type": "text", "text": "Second."}]
+            }
+        });
+        // Blank lines between valid records must not interrupt model selection.
+        fs::write(&path, format!("{first}\n\n   \n{second}\n\n{third}\n")).unwrap();
+
+        let backend = ClaudeBackend::new(temporary.path());
+        let session = backend.locate(session_id).unwrap().unwrap();
+        assert_eq!(session.model_selections.len(), 1);
+        assert!(session
+            .model_observation
+            .as_ref()
+            .is_none_or(|obs| !obs.attribution_uncertain));
+        assert_eq!(
+            session
+                .usage_detail
+                .as_ref()
+                .map(|detail| detail.quota_observations.len()),
+            Some(1)
+        );
+
+        let streamed = backend
+            .stream_transcript_with(
+                &session,
+                None,
+                super::super::StreamOptions { timeline: false },
+                &mut |_| Ok(()),
+            )
+            .unwrap();
+        let folded = streamed.folded_for(&session).unwrap();
+        assert_eq!(folded.model_selections.len(), 1);
+        assert!(folded
+            .model_observation
+            .as_ref()
+            .is_none_or(|obs| !obs.attribution_uncertain));
+        assert_eq!(
+            folded
+                .usage_detail
+                .as_ref()
+                .map(|detail| detail.quota_observations.len()),
+            Some(1)
+        );
+
+        let mut replay_read = streamed;
+        replay_read.folded = None;
+        let replayed = backend.stream_session(&session, &replay_read).unwrap();
+        assert_eq!(replayed.model_selections.len(), 1);
+        assert!(replayed
+            .model_observation
+            .as_ref()
+            .is_none_or(|obs| !obs.attribution_uncertain));
+        assert_eq!(
+            replayed
+                .usage_detail
+                .as_ref()
+                .map(|detail| detail.quota_observations.len()),
+            Some(1)
+        );
     }
 }

@@ -173,7 +173,7 @@ fn read_keys_at(
                 .values
                 .iter()
                 .zip(&read.spans)
-                .rfind(|(value, _)| value["type"] != "session")
+                .rfind(|(value, _)| value["type"] != "session" && value["id"].as_str().is_some())
                 .map(|(_, span)| span.end);
             let ids = active
                 .iter()
@@ -237,20 +237,19 @@ fn read_keys_at(
 /// pass can confine itself to the branch.
 fn streamed_branch(path: &Path, pin: ReadPin<'_>) -> Result<(HashSet<String>, AccountingCoverage)> {
     let mut parents = HashMap::<String, Option<String>>::new();
-    let mut leaf = None;
+    let mut leaf: Option<(String, u64)> = None;
     let streamed = stream_jsonl(path, Some(pin), |entry, span, _| {
         if entry["type"] != "session" {
-            let id = entry["id"].as_str().map(str::to_owned);
-            if let Some(id) = &id {
+            if let Some(id) = entry["id"].as_str().map(str::to_owned) {
                 parents.insert(id.clone(), entry["parentId"].as_str().map(str::to_owned));
+                leaf = Some((id, span.end));
             }
-            leaf = Some((id, span.end));
         }
         Ok(false)
     })?;
     let mut ids = HashSet::new();
     let mut rooted = false;
-    let mut current = leaf.as_ref().and_then(|(id, _)| id.clone());
+    let mut current = leaf.as_ref().map(|(id, _)| id.clone());
     while let Some(id) = current {
         let Some(parent) = parents.get(&id) else {
             break;

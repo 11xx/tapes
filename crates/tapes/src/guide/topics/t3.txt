@@ -38,7 +38,7 @@ T3 CODE THREADS
 
 T3 HOST EXCHANGE VIEW
   tapes exchange <t3-link|thread-id> [--prompts N] [--from ID|TS] [--to ID|TS]
-  tapes exchange <t3-link|thread-id> --delegates [--delegate-status STATUS] [--max-bytes BYTES] --json
+  tapes exchange <t3-link|thread-id> --delegates [--delegate-status STATUS] [--max-delegates N] [--max-bytes BYTES] --json
   tapes exchange <t3-link|thread-id> --turn-chars N --max-bytes BYTES --json
 
   Reads T3 Code's local `statev2.sqlite` strictly read-only through
@@ -86,12 +86,12 @@ T3 HOST EXCHANGE VIEW
   with `tapes exchange <thread> --from <message-id> --prompts 1`. Missing or
   unreadable handoff data leaves the ordinary exchange available.
 
-  Host delegates (`--delegates`, `--delegate-status STATUS`): reads
-  `orchestration_v2_projection_subagents` across all provider spans of the T3
-  thread (probing its required columns up front and refusing by name when
-  missing) and emits additive `delegates_summary` (counts by `status`,
-  `app_owned`, `provider_native`, `other_origin`, and a fixed
-  `drill_down_command`) plus `delegates` (timestamps `started_at`,
+  Host delegates (`--delegates`, `--delegate-status STATUS`,
+  `--max-delegates N`): reads `orchestration_v2_projection_subagents` across
+  all provider spans of the T3 thread (probing its required columns up front
+  and refusing by name when missing) and emits additive `delegates_summary`
+  (counts by `status`, `app_owned`, `provider_native`, `other_origin`, and a
+  fixed `drill_down_command`) plus `delegates` (timestamps `started_at`,
   `completed_at`, `updated_at`, `completion_delivery_state`, parent and child
   provider thread IDs, resolved `child_link`/`child_title`/`child_native_sessions`,
   and `native_lineage: true` iff `origin == "provider_native"`). Delegate rows
@@ -99,12 +99,14 @@ T3 HOST EXCHANGE VIEW
   statuses), newest-first within each group, in both JSON and human output.
   `--delegate-status STATUS` implies `--delegates` and filters `delegates` to
   that status while `delegates_summary` retains thread-wide totals across all
-  statuses. When `--max-bytes` is tight, active and newer delegates are
-  retained first while lower-priority rows are dropped, `delegates_summary`
-  retains thread-wide totals, and `truncation.delegates_omitted_by_byte_budget`
-  records the cut. These rows are mutable host state (`basis: "t3-projection"`),
-  NOT native stop-evidence: `tapes lineage` (`tapes-lineage/5`) never reads
-  them.
+  statuses. `--max-delegates N` (default 32 on the CLI) caps how many delegate
+  rows are returned while `delegates_summary` retains thread-wide totals and
+  `truncation.delegates_omitted_by_limit` records the cap. When `--max-bytes`
+  is tight, active and newer delegates are retained first while lower-priority
+  rows are dropped, `delegates_summary` retains thread-wide totals, and
+  `truncation.delegates_omitted_by_byte_budget` records the cut. These rows are
+  mutable host state (`basis: "t3-projection"`), NOT native stop-evidence:
+  `tapes lineage` (`tapes-lineage/5`) never reads them.
 
 
 ANTIGRAVITY ACP AND CLI
@@ -113,12 +115,13 @@ ANTIGRAVITY ACP AND CLI
   tapes show <native-id> --harness antigravity --full
   tapes workset <native-id> --harness antigravity --bundle <directory>
 
-  T3-managed profiles live under
+  Multi-account T3-managed profiles each live under
   userdata/providers/antigravity/<profile>/antigravity-acp in the T3 home;
-  standalone CLI sessions live under $GEMINI_HOME/antigravity-cli or
-  ~/.gemini/antigravity-cli (when running inside an isolated T3 ACP profile,
-  tapes ignores the T3-injected GEMINI_HOME and still reads
-  ~/.gemini/antigravity-cli). Both layouts store
+  standalone CLI sessions live under standalone $ANTIGRAVITY_APP_DATA_DIR,
+  $GEMINI_HOME/antigravity-cli, or ~/.gemini/antigravity-cli (when running
+  inside an isolated T3 ACP profile, tapes ignores T3-injected
+  ANTIGRAVITY_APP_DATA_DIR and GEMINI_HOME paths under the T3 profile tree and
+  still reads ~/.gemini/antigravity-cli). Both layouts store
   conversations/<id>.db (corroborating the UUID in trajectory_meta.cascade_id)
   and brain/<id>/.system_generated/logs/transcript_full.jsonl.
   The short transcript and chunks are alternate projections of that recording.
@@ -150,13 +153,14 @@ ANTIGRAVITY ACP AND CLI
   id.
 
   A projected Antigravity child thread can have a task reference in place of
-  a native session reference. Its exact launch run must belong to the
-  parent's active Antigravity provider instance. For detached launches the
-  parent descriptor names the child and its `spawnStepIndex`. Parallel
-  subagent launches in one turn share that batch's trailing `spawnStepIndex`,
-  so provenance matches the child's inbox launch tool call ID within the
-  contiguous tool-step batch ending at `spawnStepIndex`, and both
-  conversation databases must corroborate their IDs in the same profile.
+  a native session reference. Its launch run resolves historical children
+  across provider switches by exact run and provider-thread provenance,
+  matching across T3 profiles and the standalone CLI store. For detached
+  launches the parent descriptor names the child and its `spawnStepIndex`.
+  Parallel subagent launches in one turn share that batch's trailing
+  `spawnStepIndex`, so provenance matches the child's inbox launch tool call
+  ID within the contiguous tool-step batch ending at `spawnStepIndex`, and
+  both conversation databases must corroborate their IDs in the same store.
   Parent worksets include children with that native evidence. Missing or
   conflicting evidence refuses the child link and is reported in the parent
   workset's lineage coverage. The T3 listing index uses provider-thread

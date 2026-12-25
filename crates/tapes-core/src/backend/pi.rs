@@ -427,24 +427,24 @@ impl Backend for PiBackend {
             }
             let id = value["id"].as_str().map(str::to_owned);
             let parent = value["parentId"].as_str().map(str::to_owned);
-            if let Some(id) = &id {
+            if let Some(id) = id {
                 positions.insert(id.clone(), (entries, parent.clone()));
+                last = Some((entries, id, parent));
             }
-            last = Some((entries, id, parent));
             entries += 1;
             Ok(false)
         })?;
         let mut active = HashSet::new();
         let mut active_ids = HashSet::new();
         let mut current = last;
-        while let Some((position, Some(id), parent)) = current.take() {
+        while let Some((position, id, parent)) = current.take() {
             if !active_ids.insert(id) {
                 break;
             }
             active.insert(position);
             current = parent.and_then(|parent| {
                 let (position, grandparent) = positions.get(&parent)?;
-                Some((*position, Some(parent), grandparent.clone()))
+                Some((*position, parent, grandparent.clone()))
             });
         }
         drop(positions);
@@ -769,7 +769,8 @@ impl PiEntries {
         let mut active = Vec::new();
         let mut seen = HashSet::new();
         let mut rooted = false;
-        let mut current = entries.len().checked_sub(1);
+        let leaf = entries.iter().rposition(|entry| entry.id.is_some());
+        let mut current = leaf;
         while let Some(position) = current {
             let entry = &entries[position];
             let Some(id) = entry.id.as_deref() else {
@@ -786,7 +787,7 @@ impl PiEntries {
                 .and_then(|parent| positions.get(parent).copied());
         }
         active.reverse();
-        let coverage = branch_coverage(rooted, entries.last().map(|entry| entry.end), &gaps);
+        let coverage = branch_coverage(rooted, leaf.map(|position| entries[position].end), &gaps);
         PiRecording {
             entries,
             active,
@@ -988,6 +989,12 @@ fn read_transcript(path: &Path, read_bytes: u64, expected: &str) -> Result<PiTra
                 .is_some_and(|id| !active_ids.contains(id))
         })
         .count();
+    let spans_by_entry = read
+        .values
+        .iter()
+        .zip(&read.spans)
+        .map(|(value, span)| (std::ptr::from_ref(value), *span))
+        .collect::<HashMap<_, _>>();
     let mut turns = Vec::new();
     let mut last_turn = None;
     let mut thinking = None;
@@ -996,11 +1003,7 @@ fn read_transcript(path: &Path, read_bytes: u64, expected: &str) -> Result<PiTra
         if parsed.is_empty() {
             count_unmapped(&mut unmapped, value);
         }
-        let span = read
-            .values
-            .iter()
-            .position(|candidate| std::ptr::eq(candidate, *value))
-            .and_then(|source_index| read.spans.get(source_index).copied());
+        let span = spans_by_entry.get(&std::ptr::from_ref(*value)).copied();
         super::attach_record_refs(
             &mut parsed,
             &format!("file:{}", path.display()),
@@ -1202,7 +1205,7 @@ fn apply_recording_usage(
         .values
         .iter()
         .zip(&read.spans)
-        .rfind(|(value, _)| value["type"] != "session")
+        .rfind(|(value, _)| value["type"] != "session" && value["id"].as_str().is_some())
         .map(|(_, span)| span.end);
     let mut consumption = PiConsumption::default();
     let mut billing = PiBilling::default();
@@ -1645,11 +1648,18 @@ fn pi_consumed(entry: &Value) -> Option<PiConsumed> {
     let assistant = entry["type"] == "message" && message["role"] == "assistant";
     let usage = match entry["type"].as_str()? {
         "message"
-            if assistant || (message["role"] == "toolResult" && message.get("usage").is_some()) =>
+            if assistant
+                || (message["role"] == "toolResult"
+                    && message.get("usage").is_some_and(|usage| !usage.is_null())) =>
         {
             &message["usage"]
         }
-        "compaction" | "branch_summary" | "usage" => &entry["usage"],
+        "compaction" | "branch_summary"
+            if entry.get("usage").is_some_and(|usage| !usage.is_null()) =>
+        {
+            &entry["usage"]
+        }
+        "usage" => &entry["usage"],
         _ => return None,
     };
     let response = assistant
@@ -1950,7 +1960,11 @@ fn active_branch<'a>(entries: &[&'a Value]) -> (Vec<&'a Value>, bool) {
     let mut path = Vec::new();
     let mut seen = HashSet::new();
     let mut rooted = false;
-    let mut current = entries.last().copied();
+    let mut current = entries
+        .iter()
+        .rev()
+        .copied()
+        .find(|entry| entry["id"].as_str().is_some());
     while let Some(entry) = current {
         let Some(id) = entry["id"].as_str() else {
             break;
@@ -2275,5 +2289,214 @@ fn pi_result_event(message: &Value) -> ToolEvent {
         artifact_consumptions: Vec::new(),
         exit: None,
         self_contained: false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn compaction_and_branch_summary_without_usage_preserve_by_model() {
+        let assistant = json!({
+            "type": "message",
+            "id": "assistant-1",
+            "parentId": "user-1",
+            "timestamp": "2026-01-14T10:00:01Z",
+            "message": {
+                "role": "assistant",
+                "provider": "fixture-provider",
+                "model": "pi-model-a",
+                "usage": {
+                    "input": 10,
+                    "output": 20,
+                    "reasoning": 0,
+                    "cacheRead": 0,
+                    "cacheWrite": 0,
+                    "totalTokens": 30,
+                    "cost": {"total": 0.05}
+                },
+                "content": [{"type": "text", "text": "Done."}]
+            }
+        });
+        let compaction_absent = json!({
+            "type": "compaction",
+            "id": "compact-1",
+            "parentId": "assistant-1",
+            "timestamp": "2026-01-14T10:00:02Z",
+            "summary": "Compacted."
+        });
+        let branch_summary_null = json!({
+            "type": "branch_summary",
+            "id": "summary-1",
+            "parentId": "compact-1",
+            "timestamp": "2026-01-14T10:00:03Z",
+            "summary": "Branch summary.",
+            "usage": null
+        });
+        let compaction_with_usage = json!({
+            "type": "compaction",
+            "id": "compact-2",
+            "parentId": "summary-1",
+            "timestamp": "2026-01-14T10:00:04Z",
+            "summary": "Compacted with usage.",
+            "usage": {
+                "input": 5,
+                "output": 2,
+                "reasoning": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "totalTokens": 7,
+                "cost": {"total": 0.01}
+            }
+        });
+
+        assert!(pi_consumed(&compaction_absent).is_none());
+        assert!(pi_consumed(&branch_summary_null).is_none());
+        assert!(!pi_unread_usage(&compaction_absent));
+        assert!(!pi_unread_usage(&branch_summary_null));
+        assert!(pi_consumed(&compaction_with_usage).is_some());
+
+        let result = pi_usage(&[&assistant, &compaction_absent, &branch_summary_null]);
+        let models = result.by_model.expect("by_model should stay populated");
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].model, "pi-model-a");
+        assert_eq!(models[0].request_count, Some(1));
+        assert_eq!(result.tokens.as_ref().and_then(|t| t.input), Some(10));
+        assert_eq!(result.tokens.as_ref().and_then(|t| t.output), Some(20));
+        assert!(result.cost_coverage.is_none());
+    }
+
+    #[test]
+    fn trailing_idless_entry_preserves_active_branch_and_record_spans() {
+        let temporary = tempfile::TempDir::with_prefix("tapes-pi-trailing-idless-").unwrap();
+        let session_id = "11111111-1111-4111-8111-111111111111";
+        let path = temporary
+            .path()
+            .join(format!("2026-01-14T10-00-00-000Z_{session_id}.jsonl"));
+        let lines = [
+            json!({
+                "type": "session",
+                "version": 3,
+                "id": session_id,
+                "timestamp": "2026-01-14T10:00:00Z",
+                "cwd": "/fixtures/project"
+            }),
+            json!({
+                "type": "model_change",
+                "id": "model-1",
+                "parentId": null,
+                "timestamp": "2026-01-14T10:00:00Z",
+                "provider": "fixture-provider",
+                "modelId": "pi-model-a"
+            }),
+            json!({
+                "type": "message",
+                "id": "user-1",
+                "parentId": "model-1",
+                "timestamp": "2026-01-14T10:00:01Z",
+                "message": {"role": "user", "content": "Inspect."}
+            }),
+            json!({
+                "type": "message",
+                "id": "assistant-1",
+                "parentId": "user-1",
+                "timestamp": "2026-01-14T10:00:02Z",
+                "message": {
+                    "role": "assistant",
+                    "provider": "fixture-provider",
+                    "model": "pi-model-a",
+                    "usage": {
+                        "input": 10,
+                        "output": 20,
+                        "reasoning": 0,
+                        "cacheRead": 0,
+                        "cacheWrite": 0,
+                        "totalTokens": 30,
+                        "cost": {"total": 0.05}
+                    },
+                    "content": [{"type": "text", "text": "Inspected."}]
+                }
+            }),
+            json!({
+                "type": "custom",
+                "customType": "tapes.note",
+                "timestamp": "2026-01-14T10:00:03Z",
+                "data": {"note": "trailing without id"}
+            }),
+        ];
+        let body = lines
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        std::fs::write(&path, &body).unwrap();
+
+        let refs = lines[1..].iter().collect::<Vec<_>>();
+        let (active, rooted) = active_branch(&refs);
+        assert!(rooted);
+        assert_eq!(active.len(), 3);
+
+        let backend = PiBackend::new(temporary.path());
+        let session = backend.locate(session_id).unwrap().unwrap();
+        assert_eq!(
+            session.model.as_ref().map(|m| m.id.as_str()),
+            Some("pi-model-a")
+        );
+        let bounded = backend.transcript(&session, 10).unwrap();
+        assert_eq!(bounded.turns.len(), 2);
+        assert_eq!(bounded.turns[0].text, "Inspect.");
+        assert_eq!(bounded.turns[1].text, "Inspected.");
+        assert!(bounded.turns[0]
+            .record_ref
+            .as_ref()
+            .and_then(|r| r.span)
+            .is_some());
+        assert!(bounded.turns[1]
+            .record_ref
+            .as_ref()
+            .and_then(|r| r.span)
+            .is_some());
+        assert_eq!(
+            bounded.session.accounting.as_ref().map(|a| a.coverage),
+            Some(AccountingCoverage::Session)
+        );
+
+        let mut streamed_turns = Vec::new();
+        let streamed = backend
+            .stream_transcript_with(
+                &session,
+                None,
+                super::super::StreamOptions { timeline: false },
+                &mut |turn| {
+                    streamed_turns.push(turn);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(streamed_turns.len(), 2);
+        assert_eq!(streamed_turns[1].text, "Inspected.");
+        let folded = streamed.folded_for(&session).unwrap();
+        assert_eq!(folded.tokens.as_ref().and_then(|t| t.output), Some(20));
+        assert_eq!(
+            folded.accounting.as_ref().map(|a| a.coverage),
+            Some(AccountingCoverage::Session)
+        );
+
+        let key_options = crate::usage::ConsumptionKeyOptions { limit: 100 };
+        let bounded_keys = backend
+            .consumption_event_keys(&session, None, key_options)
+            .unwrap();
+        assert_eq!(bounded_keys.coverage, Some(AccountingCoverage::Session));
+        assert_eq!(bounded_keys.returned, 1);
+
+        let full_read = streamed.read_evidence(session.source.producer.clone());
+        let full_keys = backend
+            .consumption_event_keys(&session, Some(&full_read), key_options)
+            .unwrap();
+        assert_eq!(full_keys.coverage, Some(AccountingCoverage::Session));
+        assert_eq!(full_keys.returned, 1);
     }
 }
