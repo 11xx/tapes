@@ -767,19 +767,21 @@ impl PriceTable {
     }
 
     /// Every row that names a variant-qualified model id (`<id>-<variant>` or
-    /// `<id>#<variant>`), by id or alias, without falling back to `id`.
+    /// `<id>#<variant>`), by id or alias, without falling back to `id`. When
+    /// `id` ends in `-YYYYMMDD` and no row names the dated variant form, the
+    /// undated base id's variant rows answer.
     fn variant_rows<'a>(
         &'a self,
         id: &str,
         variant: &str,
     ) -> Option<impl Iterator<Item = &'a ModelPrice> + 'a> {
-        let hyphen = format!("{id}-{variant}");
-        let hash = format!("{id}#{variant}");
-        self.index
-            .get(&hyphen)
-            .or_else(|| undated(&hyphen).and_then(|undated| self.index.get(undated)))
-            .or_else(|| self.index.get(&hash))
-            .or_else(|| undated(&hash).and_then(|undated| self.index.get(undated)))
+        let lookup = |base: &str| {
+            self.index
+                .get(&format!("{base}-{variant}"))
+                .or_else(|| self.index.get(&format!("{base}#{variant}")))
+        };
+        lookup(id)
+            .or_else(|| undated(id).and_then(lookup))
             .map(|positions| positions.iter().map(|position| &self.models[*position]))
     }
 
@@ -2264,5 +2266,64 @@ pub fn price_spans(usage: &mut crate::usage::SpanUsage, table: &PriceTable) {
         .chain([&mut usage.remainder, &mut usage.whole])
     {
         price_view(view, table);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dated_model_id_resolves_undated_variant_rows_without_losing_tiering() {
+        let table = PriceTable::parse(
+            r#"
+schema = "tapes-price-table/1"
+currency = "USD"
+
+[[models]]
+id = "claude-opus-4-6"
+effective = 2026-01-01
+source = "fixture"
+per_million = { output = 10.0 }
+
+[[models]]
+id = "claude-opus-4-6#high"
+effective = 2026-01-01
+source = "fixture"
+per_million = { output = 25.0 }
+
+[[models]]
+id = "gpt-5-fast"
+effective = 2026-01-01
+source = "fixture"
+per_million = { output = 30.0 }
+
+[[models]]
+id = "gpt-5-20260201#fast"
+effective = 2026-02-01
+source = "fixture"
+per_million = { output = 40.0 }
+"#,
+        )
+        .unwrap();
+
+        assert!(table.has_variant_row("claude-opus-4-6-20260101", "high"));
+        let rows = table.rows_for("claude-opus-4-6-20260101", Some("high"));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, "claude-opus-4-6#high");
+        assert_eq!(rows[0].per_million.output, Some(25.0));
+
+        assert!(table.has_variant_row("gpt-5-20260101", "fast"));
+        let hyphen_rows = table.rows_for("gpt-5-20260101", Some("fast"));
+        assert_eq!(hyphen_rows.len(), 1);
+        assert_eq!(hyphen_rows[0].id, "gpt-5-fast");
+
+        // An exact dated variant row takes precedence over the undated variant row.
+        let exact_dated = table.rows_for("gpt-5-20260201", Some("fast"));
+        assert_eq!(exact_dated.len(), 1);
+        assert_eq!(exact_dated[0].id, "gpt-5-20260201#fast");
+
+        // An 8-digit variant string must not strip the variant and match the base model row.
+        assert!(!table.has_variant_row("claude-opus-4-6", "20260101"));
     }
 }

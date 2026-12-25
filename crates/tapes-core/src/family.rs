@@ -1014,11 +1014,15 @@ fn member_figure(
                 last: Some(*ordinal),
             })
             .collect();
-        backend
+        let mut remainder = backend
             .stream_spans(&member.session, &read, &spans)?
             .billed_as_whole()
             .remainder
-            .0
+            .0;
+        if let Some(detail) = remainder.usage_detail.as_mut() {
+            detail.unexplained = None;
+        }
+        remainder
     };
     Ok(Figure {
         whole,
@@ -1046,15 +1050,17 @@ struct ClaudeFamily {
 }
 
 impl ClaudeFamily {
-    fn observe_parent(&mut self, whole: &Session) {
-        let detail = whole.usage_detail.as_ref();
-        if detail.is_some_and(|detail| detail.unexplained.is_some()) {
-            self.chain = detail.and_then(|detail| detail.recorded_chain.clone());
-        }
-        self.total_counts_subagents = whole
+    fn observe_parent(&mut self, counted: &Session) {
+        self.total_counts_subagents = counted
             .accounting
             .as_ref()
             .is_some_and(|accounting| accounting.basis == AccountingBasis::RecordedTotal);
+        if self.total_counts_subagents {
+            let detail = counted.usage_detail.as_ref();
+            if detail.is_some_and(|detail| detail.unexplained.is_some()) {
+                self.chain = detail.and_then(|detail| detail.recorded_chain.clone());
+            }
+        }
     }
 
     fn observe_subagent(&mut self, whole: &Session) {
@@ -1157,7 +1163,7 @@ fn measure(
                         family.observe_subagent(&figure.whole);
                         in_parent_total = family.total_counts_subagents;
                     } else {
-                        family.observe_parent(&figure.whole);
+                        family.observe_parent(&figure.counted);
                         parent_figure.insert(key, taken.len());
                     }
                 }
@@ -1311,5 +1317,255 @@ fn measure(
         totals: everything.totals,
         partitions,
         withheld,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use serde_json::json;
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::backend::claude::ClaudeBackend;
+
+    fn write_jsonl(root: &Path, relative: &str, lines: &[Value]) {
+        let path = root.join(relative);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let body: Vec<String> = lines.iter().map(Value::to_string).collect();
+        fs::write(path, body.join("\n") + "\n").unwrap();
+    }
+
+    #[test]
+    fn continuing_claude_parent_retains_subagent_consumption_when_using_remainder() {
+        let temporary = TempDir::with_prefix("tapes-family-continuing-subagent-").unwrap();
+        let root = temporary.path();
+        let earlier = "30000000-0000-4000-8000-0000000000c1";
+        let continuing = "30000000-0000-4000-8000-0000000000c2";
+        let agent = "a0123456789abcdef";
+
+        write_jsonl(
+            root,
+            &format!("projects/-fixtures-project/{earlier}.jsonl"),
+            &[
+                json!({
+                    "type": "user",
+                    "sessionId": earlier,
+                    "uuid": "earlier-user",
+                    "timestamp": "2026-01-10T10:00:01Z",
+                    "cwd": "/fixtures/project",
+                    "entrypoint": "cli",
+                    "message": {"role": "user", "content": [{"type": "text", "text": "Start."}]}
+                }),
+                json!({
+                    "type": "assistant",
+                    "sessionId": earlier,
+                    "uuid": "earlier-reply",
+                    "requestId": "req_earlier",
+                    "timestamp": "2026-01-10T10:00:30Z",
+                    "cwd": "/fixtures/project",
+                    "entrypoint": "cli",
+                    "message": {
+                        "role": "assistant",
+                        "id": "msg_req_earlier",
+                        "model": "claude-opus-5-5",
+                        "stop_reason": "end_turn",
+                        "content": [{"type": "text", "text": "ok"}],
+                        "usage": {
+                            "input_tokens": 1,
+                            "output_tokens": 4,
+                            "cache_read_input_tokens": 10,
+                            "cache_creation_input_tokens": 2
+                        }
+                    }
+                }),
+            ],
+        );
+
+        let cost_state = json!({
+            "type": "cost-state",
+            "sessionId": continuing,
+            "totalCostUSD": 0.5,
+            "totalAPIDuration": 4000,
+            "totalAPIDurationWithoutRetries": 3900,
+            "totalToolDuration": 2000,
+            "totalLinesAdded": 0,
+            "totalLinesRemoved": 0,
+            "totalDuration": 600_000,
+            "startTime": 1_792_576_800_000_i64,
+            "hasUnknownModelCost": false,
+            "modelUsage": {
+                "claude-opus-5-5": {
+                    "inputTokens": 3,
+                    "outputTokens": 12,
+                    "thinkingTokens": 0,
+                    "cacheReadInputTokens": 30,
+                    "cacheCreationInputTokens": 6,
+                    "webSearchRequests": 0,
+                    "costUSD": 0.25
+                },
+                "claude-haiku-5-5": {
+                    "inputTokens": 6,
+                    "outputTokens": 50,
+                    "thinkingTokens": 0,
+                    "cacheReadInputTokens": 500,
+                    "cacheCreationInputTokens": 100,
+                    "webSearchRequests": 0,
+                    "costUSD": 0.25
+                }
+            }
+        });
+        write_jsonl(
+            root,
+            &format!("projects/-fixtures-project/{continuing}.jsonl"),
+            &[
+                json!({
+                    "type": "system",
+                    "subtype": "compact_boundary",
+                    "logicalParentUuid": "earlier-reply",
+                    "uuid": "boundary",
+                    "parentUuid": null,
+                    "sessionId": continuing,
+                    "timestamp": "2026-01-10T10:20:00Z",
+                    "cwd": "/fixtures/project",
+                    "content": "Conversation compacted"
+                }),
+                json!({
+                    "type": "assistant",
+                    "sessionId": continuing,
+                    "uuid": "preserved-reply",
+                    "requestId": "req_earlier",
+                    "isSidechain": false,
+                    "timestamp": "2026-01-10T10:00:30Z",
+                    "cwd": "/fixtures/project",
+                    "entrypoint": "cli",
+                    "message": {
+                        "role": "assistant",
+                        "id": "msg_req_earlier",
+                        "model": "claude-opus-5-5",
+                        "stop_reason": "end_turn",
+                        "content": [{"type": "text", "text": "ok"}],
+                        "usage": {
+                            "input_tokens": 1,
+                            "output_tokens": 4,
+                            "cache_read_input_tokens": 10,
+                            "cache_creation_input_tokens": 2
+                        }
+                    }
+                }),
+                json!({
+                    "type": "assistant",
+                    "sessionId": continuing,
+                    "uuid": "continuing-reply",
+                    "requestId": "req_continuing",
+                    "timestamp": "2026-01-10T10:21:00Z",
+                    "cwd": "/fixtures/project",
+                    "entrypoint": "cli",
+                    "message": {
+                        "role": "assistant",
+                        "id": "msg_req_continuing",
+                        "model": "claude-opus-5-5",
+                        "stop_reason": "end_turn",
+                        "content": [{"type": "text", "text": "ok"}],
+                        "usage": {
+                            "input_tokens": 2,
+                            "output_tokens": 8,
+                            "cache_read_input_tokens": 20,
+                            "cache_creation_input_tokens": 4
+                        }
+                    }
+                }),
+                cost_state.clone(),
+                cost_state,
+            ],
+        );
+
+        write_jsonl(
+            root,
+            &format!("projects/-fixtures-project/{continuing}/subagents/agent-{agent}.jsonl"),
+            &[
+                json!({
+                    "type": "user",
+                    "sessionId": continuing,
+                    "uuid": "agent-user",
+                    "isSidechain": true,
+                    "agentId": agent,
+                    "timestamp": "2026-01-10T10:22:00Z",
+                    "cwd": "/fixtures/project",
+                    "entrypoint": "cli",
+                    "message": {"role": "user", "content": [{"type": "text", "text": "Inspect."}]}
+                }),
+                json!({
+                    "type": "assistant",
+                    "sessionId": continuing,
+                    "uuid": "agent-reply",
+                    "requestId": "req_subagent",
+                    "isSidechain": true,
+                    "agentId": agent,
+                    "timestamp": "2026-01-10T10:22:30Z",
+                    "cwd": "/fixtures/project",
+                    "entrypoint": "cli",
+                    "message": {
+                        "role": "assistant",
+                        "id": "msg_req_subagent",
+                        "model": "claude-haiku-5-5",
+                        "stop_reason": "end_turn",
+                        "content": [{"type": "text", "text": "ok"}],
+                        "usage": {
+                            "input_tokens": 6,
+                            "output_tokens": 50,
+                            "cache_read_input_tokens": 500,
+                            "cache_creation_input_tokens": 100
+                        }
+                    }
+                }),
+            ],
+        );
+        fs::write(
+            root.join(format!(
+                "projects/-fixtures-project/{continuing}/subagents/agent-{agent}.meta.json"
+            )),
+            r#"{"agentType":"fixture-reader","description":"Read","spawnDepth":1}"#,
+        )
+        .unwrap();
+
+        let backends: Vec<Box<dyn Backend>> =
+            vec![Box::new(ClaudeBackend::new(root.join("projects")))];
+        let family = family_usage_with_backends(
+            &backends,
+            Selection::Id(continuing),
+            FamilyOptions {
+                continuations: true,
+                prices: None,
+            },
+        )
+        .unwrap();
+
+        let continuing_row = family
+            .sessions
+            .iter()
+            .find(|session| session.id == continuing)
+            .unwrap();
+        assert_eq!(continuing_row.shared_requests, 1);
+
+        let subagent_id = format!("{continuing}::{agent}");
+        let subagent_row = family
+            .sessions
+            .iter()
+            .find(|session| session.id == subagent_id)
+            .unwrap();
+        assert!(
+            !subagent_row.counted_in_parent_total,
+            "a continuing parent counted by summed remainder does not hold its subagents"
+        );
+        assert_eq!(family.totals.sessions, 3);
+        let disjoint = family.totals.disjoint.as_ref().unwrap();
+        assert_eq!(disjoint.uncached_input, Some(1 + 2 + 6));
+        assert_eq!(disjoint.cache_read, Some(10 + 20 + 500));
+        assert_eq!(disjoint.output, Some(4 + 8 + 50));
+        assert!(continuing_row.usage.unexplained.is_none());
+        assert!(family.totals.unexplained.is_none());
+        assert!(family.agents.iter().any(|row| row.role == Role::Subagent));
     }
 }

@@ -63,7 +63,10 @@ pub struct TimedUse {
 
 impl TimedUse {
     pub fn total(&self) -> u64 {
-        self.uncached_input + self.cache_read + self.cache_write + self.output
+        self.uncached_input
+            .saturating_add(self.cache_read)
+            .saturating_add(self.cache_write)
+            .saturating_add(self.output)
     }
 }
 
@@ -107,25 +110,28 @@ pub struct Spent {
 
 impl Spent {
     fn add(&mut self, request: &TimedUse) {
-        self.uncached_input += request.uncached_input;
-        self.cache_read += request.cache_read;
-        self.cache_write += request.cache_write;
-        self.output += request.output;
-        self.reasoning += request.reasoning;
+        self.uncached_input = self.uncached_input.saturating_add(request.uncached_input);
+        self.cache_read = self.cache_read.saturating_add(request.cache_read);
+        self.cache_write = self.cache_write.saturating_add(request.cache_write);
+        self.output = self.output.saturating_add(request.output);
+        self.reasoning = self.reasoning.saturating_add(request.reasoning);
     }
 
     pub fn total(&self) -> u64 {
-        self.uncached_input + self.cache_read + self.cache_write + self.output
+        self.uncached_input
+            .saturating_add(self.cache_read)
+            .saturating_add(self.cache_write)
+            .saturating_add(self.output)
     }
 }
 
 impl std::ops::AddAssign for Spent {
     fn add_assign(&mut self, other: Self) {
-        self.uncached_input += other.uncached_input;
-        self.cache_read += other.cache_read;
-        self.cache_write += other.cache_write;
-        self.output += other.output;
-        self.reasoning += other.reasoning;
+        self.uncached_input = self.uncached_input.saturating_add(other.uncached_input);
+        self.cache_read = self.cache_read.saturating_add(other.cache_read);
+        self.cache_write = self.cache_write.saturating_add(other.cache_write);
+        self.output = self.output.saturating_add(other.output);
+        self.reasoning = self.reasoning.saturating_add(other.reasoning);
     }
 }
 
@@ -140,12 +146,37 @@ pub enum Weighting {
 }
 
 /// A percent as observations bound it: `estimate` apportions the observed
-/// rises as written, and the bounds allow for their rounding.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
+/// rises as written, and the bounds allow for their rounding. Non-finite
+/// values (such as an open upper bound) are omitted when serialized rather
+/// than emitted as JSON `null`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct PercentBounds {
     pub estimate: f64,
     pub at_least: f64,
     pub at_most: f64,
+}
+
+impl Serialize for PercentBounds {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let fields = usize::from(self.estimate.is_finite())
+            + usize::from(self.at_least.is_finite())
+            + usize::from(self.at_most.is_finite());
+        let mut state = serializer.serialize_struct("PercentBounds", fields)?;
+        if self.estimate.is_finite() {
+            state.serialize_field("estimate", &self.estimate)?;
+        }
+        if self.at_least.is_finite() {
+            state.serialize_field("at_least", &self.at_least)?;
+        }
+        if self.at_most.is_finite() {
+            state.serialize_field("at_most", &self.at_most)?;
+        }
+        state.end()
+    }
 }
 
 impl std::ops::Add for PercentBounds {
@@ -287,7 +318,7 @@ impl Apportionment {
     ) -> Self {
         let mut ordered = observations
             .iter()
-            .filter(|observation| observation.pool == pool)
+            .filter(|observation| observation.pool == pool && observation.used_percent.is_finite())
             .collect::<Vec<_>>();
         ordered.sort_by(|left, right| {
             left.at
@@ -682,10 +713,10 @@ pub struct Quantiles {
 
 impl Quantiles {
     pub fn of(values: &[f64]) -> Option<Self> {
-        if values.is_empty() {
+        let mut sorted: Vec<f64> = values.iter().copied().filter(|v| v.is_finite()).collect();
+        if sorted.is_empty() {
             return None;
         }
-        let mut sorted = values.to_vec();
         sorted.sort_by(f64::total_cmp);
         let count = sorted.len();
         let median = if count % 2 == 1 {
@@ -715,7 +746,14 @@ pub struct TokensPerPercent {
 
 impl TokensPerPercent {
     pub fn of(tokens: u64, percent: PercentBounds) -> Option<Self> {
-        let ratio = |percent: f64| (percent > 0.0).then(|| tokens as f64 / percent);
+        let ratio = |percent: f64| {
+            if percent.is_finite() && percent > 0.0 {
+                let value = tokens as f64 / percent;
+                value.is_finite().then_some(value)
+            } else {
+                None
+            }
+        };
         Some(Self {
             estimate: ratio(percent.estimate)?,
             at_least: ratio(percent.at_most),
@@ -927,4 +965,99 @@ pub enum Fit {
     Yes,
     Maybe,
     No,
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn non_finite_percent_bounds_are_omitted_instead_of_serializing_null() {
+        let open_upper = PercentBounds {
+            estimate: 12.5,
+            at_least: 0.0,
+            at_most: f64::INFINITY,
+        };
+        assert_eq!(
+            serde_json::to_value(open_upper).unwrap(),
+            json!({ "estimate": 12.5, "at_least": 0.0 })
+        );
+
+        let non_finite = PercentBounds {
+            estimate: f64::NAN,
+            at_least: f64::NEG_INFINITY,
+            at_most: f64::INFINITY,
+        };
+        assert_eq!(serde_json::to_value(non_finite).unwrap(), json!({}));
+
+        let finite = PercentBounds {
+            estimate: 3.5,
+            at_least: 2.0,
+            at_most: 5.0,
+        };
+        assert_eq!(
+            serde_json::to_value(finite).unwrap(),
+            json!({ "estimate": 3.5, "at_least": 2.0, "at_most": 5.0 })
+        );
+
+        let flattened = Allowance {
+            kind: ALLOWANCE_KIND,
+            window: QuotaKind::Primary,
+            window_minutes: Some(300),
+            plan: Some("plus".to_owned()),
+            percent: open_upper,
+            output_weighted: open_upper,
+            coverage: AllowanceCoverage::default(),
+        };
+        let value = serde_json::to_value(flattened).unwrap();
+        assert_eq!(value["estimate"], 12.5);
+        assert_eq!(value["at_least"], 0.0);
+        assert!(value.get("at_most").is_none(), "{value}");
+        assert!(value["output_weighted"].get("at_most").is_none(), "{value}");
+    }
+
+    #[test]
+    fn tokens_per_percent_and_quantiles_guard_against_non_finite_values() {
+        let ratio = TokensPerPercent::of(
+            1_000,
+            PercentBounds {
+                estimate: 1.0,
+                at_least: 0.0,
+                at_most: f64::INFINITY,
+            },
+        )
+        .unwrap();
+        assert_eq!(ratio.estimate, 1_000.0);
+        assert_eq!(ratio.at_least, None);
+        assert_eq!(ratio.at_most, None);
+        let serialized = serde_json::to_value(ratio).unwrap();
+        assert_eq!(serialized, json!({ "estimate": 1_000.0 }));
+
+        assert!(TokensPerPercent::of(
+            1_000,
+            PercentBounds {
+                estimate: f64::NAN,
+                at_least: 0.0,
+                at_most: 1.0,
+            },
+        )
+        .is_none());
+        assert!(TokensPerPercent::of(
+            u64::MAX,
+            PercentBounds {
+                estimate: f64::MIN_POSITIVE,
+                at_least: 0.0,
+                at_most: 1.0,
+            },
+        )
+        .is_none());
+
+        assert!(Quantiles::of(&[f64::NAN, f64::INFINITY]).is_none());
+        let q = Quantiles::of(&[f64::NAN, 10.0, f64::INFINITY, 20.0]).unwrap();
+        assert_eq!(q.count, 2);
+        assert_eq!(q.median, 15.0);
+        assert_eq!(q.max, 20.0);
+    }
 }

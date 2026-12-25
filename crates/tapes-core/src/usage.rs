@@ -1867,6 +1867,9 @@ struct Tally {
     /// Some sessions were added by an exact union of their events, which
     /// carries no model evidence to price by.
     unioned: bool,
+    /// A unioned session carried unexplained recorded-total usage, which
+    /// cannot be summed across overlapping recordings.
+    unioned_unexplained: bool,
     /// Each added session's part of its recorded total that no request
     /// explains.
     unexplained: Vec<Unexplained>,
@@ -1977,14 +1980,31 @@ impl Tally {
         amounts: &ConsumptionAmounts,
     ) {
         let mut harness = None;
-        let mut count = 0;
+        let mut token_sessions = 0;
+        let mut cost_sessions = 0;
         self.unioned = true;
         for session in sessions {
             self.add_facts(session);
             harness.get_or_insert(session.harness());
-            count += 1;
+            if session.tokens.is_some() {
+                token_sessions += 1;
+            }
+            if session.estimated_cost().is_some() {
+                cost_sessions += 1;
+            }
+            if session
+                .usage_detail
+                .as_ref()
+                .is_some_and(|detail| detail.unexplained.is_some())
+            {
+                self.unioned_unexplained = true;
+            }
         }
-        self.disjoint.sessions += count;
+        self.disjoint.sessions += if token_sessions > 0 {
+            token_sessions
+        } else {
+            usize::from(amounts.events > 0)
+        };
         self.measurement_completeness
             .merge(&amounts.measurement_completeness);
         if let Some(harness) = harness {
@@ -1995,7 +2015,7 @@ impl Tally {
         }
         if let Some(cost) = &amounts.cost {
             self.cost_usd += cost.usd;
-            self.cost_counted += count;
+            self.cost_counted += cost_sessions.max(1);
         }
     }
 
@@ -2099,20 +2119,24 @@ impl Tally {
                 .estimate
                 .filter(|_| !self.unioned)
                 .and_then(EstimateSum::finish),
-            unexplained: Unexplained::sum(&self.unexplained).map(|mut unexplained| {
-                let mut estimates = self.unexplained_estimates;
-                for (placed, entries) in [
-                    (true, &mut unexplained.by_model),
-                    (false, &mut unexplained.unplaced),
-                ] {
-                    for entry in entries {
-                        entry.list_price_estimate = estimates
-                            .remove(&(placed, entry.model.clone()))
-                            .and_then(EstimateSum::finish);
-                    }
-                }
-                unexplained
-            }),
+            unexplained: (!self.unioned_unexplained)
+                .then(|| {
+                    Unexplained::sum(&self.unexplained).map(|mut unexplained| {
+                        let mut estimates = self.unexplained_estimates;
+                        for (placed, entries) in [
+                            (true, &mut unexplained.by_model),
+                            (false, &mut unexplained.unplaced),
+                        ] {
+                            for entry in entries {
+                                entry.list_price_estimate = estimates
+                                    .remove(&(placed, entry.model.clone()))
+                                    .and_then(EstimateSum::finish);
+                            }
+                        }
+                        unexplained
+                    })
+                })
+                .flatten(),
         }
     }
 }
@@ -2777,7 +2801,9 @@ fn summarize(
 }
 
 fn withhold_estimate(tally: &mut UsageTally, reason: EstimateWithheld) {
-    if tally.list_price_estimate.take().is_some() && !tally.list_price_withheld.contains(&reason) {
+    let had_estimate =
+        tally.list_price_estimate.take().is_some() || !tally.list_price_withheld.is_empty();
+    if had_estimate && !tally.list_price_withheld.contains(&reason) {
         tally.list_price_withheld.push(reason);
     }
 }
@@ -2871,11 +2897,14 @@ impl Domains {
         if self.native.len() > 1 {
             tally.tokens = None;
             tally.cost = None;
+            tally.cost_coverage = None;
+            tally.unexplained = None;
             tally.measurement_coverage.clear();
             tally.mixed_accounting = true;
         }
         if self.accounting.len() > 1 {
             tally.disjoint = None;
+            tally.unexplained = None;
             withhold_estimate(tally, EstimateWithheld::MixedAccounting);
         }
         if self.unioned {
@@ -2890,6 +2919,7 @@ impl Domains {
             tally.tokens = None;
             tally.cost = None;
             tally.disjoint = None;
+            tally.unexplained = None;
             withhold_estimate(tally, EstimateWithheld::IdentityUnestablished);
             tally.measurement_coverage.clear();
         }
@@ -3553,5 +3583,119 @@ mod partition_tests {
             .groups
             .iter()
             .all(|group| !group.tally.identity_unestablished && group.tally.tokens.is_some()));
+    }
+
+    fn unexplained_fixture(model: &str, tokens: Tokens) -> Unexplained {
+        Unexplained {
+            explained_by: Some(crate::unexplained::ExplainedBy::SessionRequests),
+            by_model: vec![crate::unexplained::UnexplainedModel {
+                model: model.to_owned(),
+                tokens,
+                list_price_estimate: None,
+            }],
+            placement: None,
+            unplaced: Vec::new(),
+            unplaced_reasons: Vec::new(),
+        }
+    }
+
+    fn fixture_price_table() -> PriceTable {
+        PriceTable::parse(
+            r#"
+schema = "tapes-price-table/1"
+currency = "USD"
+
+[[models]]
+id = "claude-fixture"
+effective = 2026-01-01
+source = "fixture"
+per_million = { uncached_input = 1.0, cache_read = 0.1, cache_write_5m = 1.25, cache_write_1h = 2.0, output = 5.0 }
+"#,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn withheld_overlap_does_not_double_count_unexplained_usage() {
+        let mut first = holding_request(
+            identified("claude", "first", native(10, 20, 0, 30, 40)),
+            "req-shared",
+        );
+        first.model = Some(Model {
+            id: "claude-fixture".to_owned(),
+            variant: None,
+        });
+        first
+            .usage_detail
+            .get_or_insert_with(UsageDetail::default)
+            .unexplained = Some(unexplained_fixture(
+            "claude-fixture",
+            native(5, 10, 0, 15, 20),
+        ));
+
+        let mut second = first.clone();
+        second.id = "second".to_owned();
+
+        let table = fixture_price_table();
+        let sessions = [first, second];
+        let overlap = Overlap::of(&sessions, &mut |_| None);
+        let (aggregate, partitions) =
+            partitioned_aggregate_priced(&sessions, &[], &overlap, Some(&table));
+        assert!(aggregate.totals.identity_unestablished);
+        assert!(aggregate.totals.unexplained.is_none());
+        assert!(aggregate.totals.list_price_estimate.is_none());
+        assert_eq!(
+            aggregate.totals.list_price_withheld,
+            vec![EstimateWithheld::IdentityUnestablished]
+        );
+        assert!(partitions[0].tally.unexplained.is_none());
+    }
+
+    #[test]
+    fn mixed_domains_withhold_unexplained_cost_coverage_and_retain_all_withhold_reasons() {
+        let mut recorded_first = holding_request(
+            identified("claude", "first", native(10, 20, 0, 30, 40)),
+            "req-shared",
+        );
+        recorded_first.model = Some(Model {
+            id: "claude-fixture".to_owned(),
+            variant: None,
+        });
+        recorded_first.cost = Some(Cost { usd: 0.0 });
+        recorded_first
+            .usage_detail
+            .get_or_insert_with(UsageDetail::default)
+            .unexplained = Some(unexplained_fixture(
+            "claude-fixture",
+            native(5, 10, 0, 15, 20),
+        ));
+
+        let mut recorded_second = recorded_first.clone();
+        recorded_second.id = "second".to_owned();
+
+        let mut summed = identified("claude", "third", native(10, 20, 0, 30, 40));
+        summed.model = Some(Model {
+            id: "claude-fixture".to_owned(),
+            variant: None,
+        });
+        summed.cost = Some(Cost { usd: 0.5 });
+        summed.accounting.as_mut().unwrap().basis = AccountingBasis::SummedRequests;
+
+        let table = fixture_price_table();
+        let sessions = [recorded_first, recorded_second, summed];
+        let overlap = Overlap::of(&sessions, &mut |_| None);
+        let (aggregate, _) = partitioned_aggregate_priced(&sessions, &[], &overlap, Some(&table));
+        assert!(aggregate.totals.mixed_accounting);
+        assert!(aggregate.totals.cost.is_none());
+        assert!(aggregate.totals.cost_coverage.is_none());
+        assert!(aggregate.totals.unexplained.is_none());
+        assert!(aggregate.totals.list_price_estimate.is_none());
+        assert_eq!(
+            aggregate.totals.list_price_withheld,
+            vec![
+                EstimateWithheld::MixedAccounting,
+                EstimateWithheld::IdentityUnestablished,
+            ]
+        );
     }
 }

@@ -775,21 +775,51 @@ pub fn turn_records(turn: &Turn) -> impl Iterator<Item = EventRecord> {
     call.into_iter().chain(result)
 }
 
+fn hash_str(hasher: &mut Sha256, value: &str) {
+    hasher.update((value.len() as u64).to_le_bytes());
+    hasher.update(value.as_bytes());
+}
+
+fn hash_opt_str(hasher: &mut Sha256, value: Option<&str>) {
+    match value {
+        Some(value) => {
+            hasher.update([1u8]);
+            hash_str(hasher, value);
+        }
+        None => hasher.update([0u8]),
+    }
+}
+
 fn event_identity(turn: &Turn, kind: &EventKind) -> Option<String> {
     let reference = turn.record_ref.as_ref()?;
-    let coordinate = format!(
-        "{}\0{:?}\0{:?}\0{:?}\0{}\0{:?}",
-        reference.domain,
-        reference.span,
-        reference.native_id,
-        reference.pointer,
-        reference.part_index,
-        kind
-    );
-    Some(format!(
-        "sha256:{:x}",
-        Sha256::digest(coordinate.as_bytes())
-    ))
+    let mut hasher = Sha256::new();
+    hasher.update(b"tapes-event-id/1");
+    hash_str(&mut hasher, &reference.domain);
+    match reference.span {
+        Some(span) => {
+            hasher.update([1u8]);
+            hasher.update(span.start.to_le_bytes());
+            hasher.update(span.end.to_le_bytes());
+        }
+        None => hasher.update([0u8]),
+    }
+    hash_opt_str(&mut hasher, reference.native_id.as_deref());
+    hash_opt_str(&mut hasher, reference.pointer.as_deref());
+    hasher.update((reference.part_index as u64).to_le_bytes());
+    match reference.content_part_index {
+        Some(index) => {
+            hasher.update([1u8]);
+            hasher.update((index as u64).to_le_bytes());
+        }
+        None => hasher.update([0u8]),
+    }
+    let kind_tag: &[u8] = match kind {
+        EventKind::ToolCall => b"tool-call",
+        EventKind::ToolResult => b"tool-result",
+    };
+    hasher.update((kind_tag.len() as u64).to_le_bytes());
+    hasher.update(kind_tag);
+    Some(format!("sha256:{:x}", hasher.finalize()))
 }
 
 /// The first of two pairing passes over one sequence of unpaired records.
@@ -3590,5 +3620,64 @@ mod tests {
             "a path /private/file and https://example.invalid/file"
         ));
         assert!(references.is_empty());
+    }
+
+    #[test]
+    fn event_identity_distinguishes_content_part_index_and_uses_canonical_encoding() {
+        let with_content_part = |content_part_index: Option<usize>| {
+            let mut t = turn(0, 10, event(EventKind::ToolCall, "call-1"));
+            let mut reference = record_at(42);
+            reference.native_id = Some("msg-1".to_owned());
+            reference.pointer = Some("/message/content".to_owned());
+            reference.content_part_index = content_part_index;
+            t.record_ref = Some(reference);
+            t
+        };
+
+        let none_id = event_identity(&with_content_part(None), &EventKind::ToolCall).unwrap();
+        let zero_id = event_identity(&with_content_part(Some(0)), &EventKind::ToolCall).unwrap();
+        let one_id = event_identity(&with_content_part(Some(1)), &EventKind::ToolCall).unwrap();
+        let result_id =
+            event_identity(&with_content_part(Some(0)), &EventKind::ToolResult).unwrap();
+
+        assert!(none_id.starts_with("sha256:"));
+        assert_ne!(none_id, zero_id);
+        assert_ne!(zero_id, one_id);
+        assert_ne!(none_id, one_id);
+        assert_ne!(zero_id, result_id);
+
+        // Changing revision does not change event_id across read windows.
+        let mut revised = with_content_part(Some(0));
+        revised.record_ref.as_mut().unwrap().revision = Some("rev-2".to_owned());
+        assert_eq!(
+            event_identity(&revised, &EventKind::ToolCall).unwrap(),
+            zero_id
+        );
+
+        // Length-prefixed encoding prevents boundary ambiguity across adjacent fields.
+        let mut a = turn(0, 10, event(EventKind::ToolCall, "call-a"));
+        a.record_ref = Some(RecordRef {
+            domain: "d".to_owned(),
+            revision: None,
+            span: None,
+            native_id: Some("ab".to_owned()),
+            pointer: Some("c".to_owned()),
+            part_index: 0,
+            content_part_index: None,
+        });
+        let mut b = turn(0, 10, event(EventKind::ToolCall, "call-b"));
+        b.record_ref = Some(RecordRef {
+            domain: "d".to_owned(),
+            revision: None,
+            span: None,
+            native_id: Some("a".to_owned()),
+            pointer: Some("bc".to_owned()),
+            part_index: 0,
+            content_part_index: None,
+        });
+        assert_ne!(
+            event_identity(&a, &EventKind::ToolCall),
+            event_identity(&b, &EventKind::ToolCall)
+        );
     }
 }

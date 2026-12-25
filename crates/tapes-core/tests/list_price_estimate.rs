@@ -348,14 +348,29 @@ fn a_summary_adds_estimates_only_where_disjoint_categories_add() {
     assert!(close(&totals["at_most"], (682.4 + 100.4 + 500.0) / 1e6));
     assert!(reasons(totals, "cache_write").contains(&"unlisted-model".to_owned()));
 
-    let mixed = summary(vec![
+    let mixed_only = summary(vec![
+        Box::new(PiBackend::new(fixtures("pi"))),
+        Box::new(CodexBackend::new(fixtures("codex"))),
+    ]);
+    assert!(mixed_only["totals"]["list_price_estimate"].is_null());
+    assert!(mixed_only["totals"]["identity_unestablished"].is_null());
+    assert_eq!(
+        mixed_only["totals"]["list_price_withheld"],
+        json!(["mixed-accounting"])
+    );
+
+    let mixed_and_unestablished = summary(vec![
         Box::new(ClaudeBackend::new(fixtures("claude"))),
         Box::new(CodexBackend::new(fixtures("codex"))),
     ]);
-    assert!(mixed["totals"]["list_price_estimate"].is_null());
+    assert!(mixed_and_unestablished["totals"]["list_price_estimate"].is_null());
     assert_eq!(
-        mixed["totals"]["list_price_withheld"],
-        json!(["mixed-accounting"])
+        mixed_and_unestablished["totals"]["identity_unestablished"],
+        json!(true)
+    );
+    assert_eq!(
+        mixed_and_unestablished["totals"]["list_price_withheld"],
+        json!(["mixed-accounting", "identity-unestablished"])
     );
 
     let copies = summary(vec![Box::new(ClaudeBackend::new(fixtures(

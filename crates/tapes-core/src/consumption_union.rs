@@ -191,15 +191,25 @@ fn distinct_events<'a>(
     for key in &fork.keys {
         match &key.copy_of {
             Some(copy) => {
-                let held = parent.keys.iter().any(|candidate| {
-                    candidate.recording_entry.as_ref() == Some(copy)
-                        && candidate.entry_digest == key.entry_digest
-                });
+                let mut found_entry = false;
+                let mut matched_digest = false;
+                for candidate in &parent.keys {
+                    if candidate.recording_entry.as_ref() == Some(copy) {
+                        found_entry = true;
+                        if key.entry_digest.is_some() && candidate.entry_digest == key.entry_digest
+                        {
+                            matched_digest = true;
+                            break;
+                        }
+                    }
+                }
                 let off_branch = parent.selection == AccountingSelection::ActiveBranch
                     && fork.selection == AccountingSelection::ActiveBranch;
-                if !held && off_branch {
+                if matched_digest {
+                    // Already counted from the parent.
+                } else if !found_entry && off_branch {
                     events.push(key);
-                } else if !held {
+                } else {
                     withheld.insert(UnionWithheld::UnverifiedCopies);
                 }
             }
@@ -251,7 +261,11 @@ fn amounts(events: &[&ConsumptionEventKey]) -> Option<ConsumptionAmounts> {
     for measurement in &measurements {
         completeness.merge(&measurement.measurement_completeness);
         if let Some(coverage) = &measurement.cost_coverage {
-            let total = cost_coverage.get_or_insert_with(CostCoverage::default);
+            let total = cost_coverage.get_or_insert(CostCoverage {
+                complete: true,
+                ..CostCoverage::default()
+            });
+            total.complete &= coverage.complete;
             total.zero_written_requests += coverage.zero_written_requests;
             total.zero_written_observations += coverage.zero_written_observations;
         }
@@ -364,5 +378,150 @@ fn bounds(first: &ConsumptionEventKeys, second: &ConsumptionEventKeys) -> Consum
                 at_most: (first_whole && second_whole)
                     .then(|| first_cost.unwrap_or(0.0) + second_cost.unwrap_or(0.0)),
             }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{AccountingBasis, InputConvention, OutputConvention, TokenConvention};
+    use crate::usage::{
+        ConsumptionCopyCoverage, ConsumptionEventMeasurement, ConsumptionKeyKind,
+        ConsumptionKeyOmissions, ConsumptionRecordingEntry,
+    };
+
+    fn measured_key(
+        session_id: &str,
+        entry_id: &str,
+        digest: &str,
+        copy_of: Option<(&str, &str)>,
+        input: u64,
+        cost_usd: f64,
+    ) -> ConsumptionEventKey {
+        ConsumptionEventKey {
+            kind: ConsumptionKeyKind::RecordingEntry,
+            provider: None,
+            response_id: None,
+            provider_account_namespace: None,
+            recording_entry: Some(ConsumptionRecordingEntry {
+                session_id: session_id.to_owned(),
+                entry_id: entry_id.to_owned(),
+            }),
+            entry_digest: Some(digest.to_owned()),
+            copy_of: copy_of.map(|(session, entry)| ConsumptionRecordingEntry {
+                session_id: session.to_owned(),
+                entry_id: entry.to_owned(),
+            }),
+            measurement: Some(ConsumptionEventMeasurement {
+                disjoint: Some(DisjointTokens {
+                    convention: TokenConvention {
+                        input: InputConvention::ExcludesCache,
+                        output: OutputConvention::IncludesReasoning,
+                    },
+                    uncached_input: Some(input),
+                    cache_read: Some(0),
+                    cache_write: Some(CacheWrites::default()),
+                    output: Some(0),
+                    reasoning: None,
+                    total: Some(input),
+                    measurement_completeness: MeasurementCompleteness::default(),
+                    missing: Vec::new(),
+                }),
+                cost: Some(Cost { usd: cost_usd }),
+                cost_coverage: None,
+                measurement_completeness: MeasurementCompleteness::default(),
+            }),
+        }
+    }
+
+    fn active_selection(
+        session_id: &str,
+        forked_from: Option<&str>,
+        keys: Vec<ConsumptionEventKey>,
+    ) -> ConsumptionEventKeys {
+        let count = keys.len();
+        ConsumptionEventKeys {
+            session_id: Some(session_id.to_owned()),
+            forked_from: forked_from.map(str::to_owned),
+            basis: AccountingBasis::SummedRequests,
+            selection: AccountingSelection::ActiveBranch,
+            keys,
+            observed: Some(count),
+            returned: count,
+            omissions: ConsumptionKeyOmissions::default(),
+            coverage: Some(AccountingCoverage::Session),
+            unreadable_records: Some(0),
+            unrecognized_usage: Some(0),
+            unavailable: None,
+            copy_coverage: Some(ConsumptionCopyCoverage::Session),
+            copy_conflicts: 0,
+        }
+    }
+
+    #[test]
+    fn digest_mismatched_active_branch_copy_is_withheld_instead_of_double_counted() {
+        let parent = active_selection(
+            "parent",
+            None,
+            vec![measured_key(
+                "parent",
+                "e1",
+                "sha256:parent",
+                None,
+                100,
+                1.0,
+            )],
+        );
+        let fork = active_selection(
+            "fork",
+            Some("parent"),
+            vec![measured_key(
+                "fork",
+                "e1",
+                "sha256:mutated",
+                Some(("parent", "e1")),
+                100,
+                1.0,
+            )],
+        );
+
+        let union = parent.union(&fork);
+        assert!(union.amounts.is_none());
+        assert_eq!(union.withheld, vec![UnionWithheld::UnverifiedCopies]);
+    }
+
+    #[test]
+    fn off_branch_verified_copy_on_active_branch_is_counted_once() {
+        let parent = active_selection(
+            "parent",
+            None,
+            vec![measured_key(
+                "parent",
+                "e-active",
+                "sha256:active",
+                None,
+                100,
+                1.0,
+            )],
+        );
+        let fork = active_selection(
+            "fork",
+            Some("parent"),
+            vec![measured_key(
+                "fork",
+                "e-off-branch",
+                "sha256:off",
+                Some(("parent", "e-abandoned")),
+                50,
+                0.5,
+            )],
+        );
+
+        let union = parent.union(&fork);
+        assert!(union.withheld.is_empty(), "{union:?}");
+        let amounts = union.amounts.unwrap();
+        assert_eq!(amounts.events, 2);
+        assert_eq!(amounts.disjoint.uncached_input, Some(150));
+        assert_eq!(amounts.cost.unwrap().usd, 1.5);
     }
 }

@@ -639,15 +639,33 @@ fn copy_member(
 }
 
 fn read_span(path: &Path, span: ByteSpan) -> std::result::Result<Vec<u8>, String> {
+    if span.end < span.start {
+        return Err(format!(
+            "{}: invalid byte span {}..{}",
+            path.display(),
+            span.start,
+            span.end
+        ));
+    }
+    let length = span.end - span.start;
+    if length > MAX_MEMBER_BYTES {
+        return Err(format!(
+            "{}: span {}..{} holds {length} bytes, over the {} bound",
+            path.display(),
+            span.start,
+            span.end,
+            crate::byte_size::ByteSize::new(MAX_MEMBER_BYTES)
+        ));
+    }
     let mut file = crate::backend::open_regular_file(path)
         .map_err(|error| format!("{}: {error}", path.display()))?;
     file.seek(SeekFrom::Start(span.start))
         .map_err(|error| error.to_string())?;
     let mut bytes = Vec::new();
-    file.take(span.end.saturating_sub(span.start))
+    file.take(length)
         .read_to_end(&mut bytes)
         .map_err(|error| error.to_string())?;
-    if (bytes.len() as u64) < span.end - span.start {
+    if (bytes.len() as u64) < length {
         return Err(format!(
             "{} ends before the record's span {}..{}; the input changed",
             path.display(),
@@ -658,11 +676,21 @@ fn read_span(path: &Path, span: ByteSpan) -> std::result::Result<Vec<u8>, String
     Ok(bytes)
 }
 
-/// A whole member, read to its end so the archive's checksum is verified.
+/// A whole member, read to its end within [`MAX_MEMBER_BYTES`] so the archive's
+/// size and CRC32 checksum are verified.
 #[cfg(feature = "zip")]
 fn read_member(
     archive: &Path,
     member: &str,
+) -> std::result::Result<(Vec<u8>, MemberFacts), String> {
+    read_member_bounded(archive, member, MAX_MEMBER_BYTES)
+}
+
+#[cfg(feature = "zip")]
+fn read_member_bounded(
+    archive: &Path,
+    member: &str,
+    max_bytes: u64,
 ) -> std::result::Result<(Vec<u8>, MemberFacts), String> {
     let file = crate::backend::open_regular_file(archive)
         .map_err(|error| format!("{}: {error}", archive.display()))?;
@@ -675,19 +703,54 @@ fn read_member(
         size: entry.size(),
         crc32: entry.crc32(),
     };
-    if facts.size > MAX_MEMBER_BYTES {
+    if facts.size > max_bytes {
         return Err(format!(
             "member {member} decompresses to {} bytes, over the {} bound",
             facts.size,
-            crate::byte_size::ByteSize::new(MAX_MEMBER_BYTES)
+            crate::byte_size::ByteSize::new(max_bytes)
         ));
     }
-    let mut bytes = Vec::with_capacity(usize::try_from(facts.size).unwrap_or(0));
+    let capacity = usize::try_from(facts.size.min(1024 * 1024)).unwrap_or(0);
+    let mut bytes = Vec::with_capacity(capacity);
     (&mut entry)
-        .take(MAX_MEMBER_BYTES + 1)
+        .take(max_bytes.saturating_add(1))
         .read_to_end(&mut bytes)
         .map_err(|error| format!("member {member} failed verification: {error}"))?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(format!(
+            "member {member} decompressed past the {} bound",
+            crate::byte_size::ByteSize::new(max_bytes)
+        ));
+    }
+    if bytes.len() as u64 != facts.size {
+        return Err(format!(
+            "member {member} failed verification: declared {} bytes, decompressed {}",
+            facts.size,
+            bytes.len()
+        ));
+    }
+    let actual_crc32 = crc32(&bytes);
+    if actual_crc32 != facts.crc32 {
+        return Err(format!(
+            "member {member} failed verification: crc32 {actual_crc32:08x} \
+             does not match declared {:08x}",
+            facts.crc32
+        ));
+    }
     Ok((bytes, facts))
+}
+
+#[cfg(feature = "zip")]
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffff_u32;
+    for &byte in bytes {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+        }
+    }
+    !crc
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -928,5 +991,83 @@ mod tests {
         fs::write(&source, b"[{\"id\":\"b\"}]").unwrap();
         let error = copy_record(&Source::File(source), span, &recorded, root).unwrap_err();
         assert!(error.contains("the input changed"), "{error}");
+    }
+
+    #[test]
+    fn zip_member_bound_rejects_spoofed_size_and_verifies_crc32() {
+        assert_eq!(crc32(b"123456789"), 0xcbf4_3926);
+
+        let temporary = scratch("spoofed-bound");
+        let root = temporary.path();
+        let archive = root.join("spoofed.zip");
+        let body = vec![b'a'; 128];
+        let mut writer = zip::ZipWriter::new(File::create(&archive).unwrap());
+        writer
+            .start_file(
+                "bomb.dat",
+                zip::write::SimpleFileOptions::default()
+                    .compression_method(zip::CompressionMethod::Deflated),
+            )
+            .unwrap();
+        writer.write_all(&body).unwrap();
+        writer.finish().unwrap();
+
+        // Declared size over the bound is refused immediately.
+        let declared_err = read_member_bounded(&archive, "bomb.dat", 64).unwrap_err();
+        assert!(declared_err.contains("over the"), "{declared_err}");
+
+        // Valid member within the bound succeeds and matches its CRC32.
+        let (read_bytes, facts) = read_member_bounded(&archive, "bomb.dat", 256).unwrap();
+        assert_eq!(read_bytes, body);
+        assert_eq!(crc32(&read_bytes), facts.crc32);
+
+        // Spoof uncompressed size in local and central headers to 16 bytes so the
+        // pre-read header check passes while actual decompression exceeds 64 bytes.
+        let mut raw = fs::read(&archive).unwrap();
+        let local = raw
+            .windows(4)
+            .position(|window| window == [0x50, 0x4b, 0x03, 0x04])
+            .unwrap();
+        raw[local + 22..local + 26].copy_from_slice(&16u32.to_le_bytes());
+        let central = raw
+            .windows(4)
+            .position(|window| window == [0x50, 0x4b, 0x01, 0x02])
+            .unwrap();
+        raw[central + 24..central + 28].copy_from_slice(&16u32.to_le_bytes());
+        fs::write(&archive, raw).unwrap();
+
+        let spoofed_err = read_member_bounded(&archive, "bomb.dat", 64).unwrap_err();
+        assert!(
+            spoofed_err.contains("decompressed past the")
+                || spoofed_err.contains("failed verification"),
+            "{spoofed_err}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod span_tests {
+    use tempfile::TempDir;
+
+    use super::*;
+
+    #[test]
+    fn read_span_rejects_reversed_and_oversized_spans() {
+        let temporary = TempDir::with_prefix("tapes-evidence-span-").unwrap();
+        let source = temporary.path().join("record.json");
+        fs::write(&source, b"{}").unwrap();
+
+        let reversed = read_span(&source, ByteSpan { start: 2, end: 1 }).unwrap_err();
+        assert!(reversed.contains("invalid byte span"), "{reversed}");
+
+        let oversized = read_span(
+            &source,
+            ByteSpan {
+                start: 0,
+                end: MAX_MEMBER_BYTES + 1,
+            },
+        )
+        .unwrap_err();
+        assert!(oversized.contains("over the"), "{oversized}");
     }
 }
