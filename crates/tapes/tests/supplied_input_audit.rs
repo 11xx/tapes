@@ -1555,3 +1555,82 @@ fn chatgpt_exporter_markdown_and_html_zip_archives_skip_oversized_unrelated_html
     assert!(copied.ends_with(".md"), "{copied}");
     assert_eq!(fs::read(evidence.join(copied)).unwrap(), md_bytes);
 }
+
+#[test]
+fn events_supplied_input_isolates_from_installed_stores_and_terminates_json() {
+    let root = TempRoot::new("events-supplied-isolation");
+    let export = root.path().join("conversations.json");
+    fs::write(&export, conversation("supplied-only-session", "hello")).unwrap();
+
+    let codex_home = root.path().join("codex");
+    let codex_dir = codex_home.join("sessions/2026/01/01");
+    fs::create_dir_all(&codex_dir).unwrap();
+    let installed_id = "00000000-0000-0000-0000-000000000001";
+    fs::write(
+        codex_dir.join(format!("rollout-2026-01-01T10-00-00-{installed_id}.jsonl")),
+        include_str!(
+            "fixtures/codex/rollout-2026-01-01T10-00-00-00000000-0000-0000-0000-000000000001.jsonl"
+        ),
+    )
+    .unwrap();
+    let fake_home = root.path().join("home");
+    fs::create_dir_all(&fake_home).unwrap();
+
+    let run_isolated = |args: &[&str]| -> Output {
+        let mut command = tapes();
+        command.args(args);
+        command.env("HOME", &fake_home);
+        command.env("CODEX_HOME", &codex_home);
+        command.env("CLAUDE_CONFIG_DIR", root.path().join("no-claude"));
+        command.env("PI_CODING_AGENT_DIR", root.path().join("no-pi"));
+        command.env("XDG_DATA_HOME", root.path().join("no-xdg"));
+        command.output().unwrap()
+    };
+
+    let export_arg = export.display().to_string();
+
+    let selection_out = run_isolated(&["events", "--input", &export_arg, "--json"]);
+    assert!(
+        selection_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&selection_out.stderr)
+    );
+    assert!(
+        selection_out.stdout.ends_with(b"\n"),
+        "multi-session events JSON must end with a trailing newline"
+    );
+    let selection: Value = serde_json::from_slice(&selection_out.stdout).unwrap();
+    assert_eq!(selection["schema"], "tapes-events-selection/4");
+    let sessions = selection["sessions"].as_array().unwrap();
+    assert_eq!(sessions.len(), 1, "{selection}");
+    assert_eq!(sessions[0]["session"]["id"], "supplied-only-session");
+
+    let count_out = run_isolated(&[
+        "events",
+        "supplied-only-session",
+        "--input",
+        &export_arg,
+        "--count",
+        "--json",
+    ]);
+    let counted = successful_json(count_out);
+    let counted_sessions = counted["sessions"].as_array().unwrap();
+    assert_eq!(counted_sessions.len(), 1, "{counted}");
+    assert_eq!(
+        counted_sessions[0]["session"]["id"],
+        "supplied-only-session"
+    );
+
+    let installed_count = run_isolated(&[
+        "events",
+        installed_id,
+        "--input",
+        &export_arg,
+        "--count",
+        "--json",
+    ]);
+    assert!(
+        !installed_count.status.success(),
+        "installed session must never be readable through events --input"
+    );
+}

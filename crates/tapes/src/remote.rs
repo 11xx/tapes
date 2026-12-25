@@ -120,6 +120,25 @@ impl Settings {
     }
 }
 
+/// Reject destinations that are empty, look like ssh options, or carry ASCII
+/// control characters.
+pub fn validate_destination(destination: &str) -> std::result::Result<(), String> {
+    if destination.is_empty() {
+        return Err("remote destination cannot be empty".to_owned());
+    }
+    if destination.starts_with('-') {
+        return Err(format!(
+            "remote destination {destination:?} cannot start with '-'"
+        ));
+    }
+    if destination.bytes().any(|byte| byte.is_ascii_control()) {
+        return Err(format!(
+            "remote destination {destination:?} cannot contain ASCII control characters"
+        ));
+    }
+    Ok(())
+}
+
 /// A named replica: where a query goes, not what it holds.
 pub struct Replica {
     destination: String,
@@ -127,11 +146,12 @@ pub struct Replica {
 }
 
 impl Replica {
-    pub fn new(destination: &str, settings: Settings) -> Self {
-        Self {
+    pub fn new(destination: &str, settings: Settings) -> std::result::Result<Self, Unavailable> {
+        validate_destination(destination).map_err(|cause| Unavailable::new(destination, cause))?;
+        Ok(Self {
             destination: destination.to_owned(),
             settings,
-        }
+        })
     }
 
     /// Ask the replica's own `tapes` and read its JSON answer. `args` names
@@ -280,7 +300,7 @@ impl Replica {
         )
     }
 
-    fn spawn(&self, remote_command: &str) -> std::result::Result<Child, Unavailable> {
+    fn ssh_command(&self, remote_command: &str) -> Command {
         let mut command = Command::new(&self.settings.program);
         if self.settings.batch_mode {
             // Default ssh reads a host-key question or a password from
@@ -288,7 +308,8 @@ impl Replica {
             // its own, so that read stops the transport until the deadline
             // and the prompt would be reported as the replica being slow.
             // BatchMode turns the prompt into an immediate failure instead.
-            command.arg("-o").arg("BatchMode=yes");
+            // `--` ends ssh option parsing before the destination operand.
+            command.arg("-o").arg("BatchMode=yes").arg("--");
         }
         command
             .arg(&self.destination)
@@ -296,6 +317,13 @@ impl Replica {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        command
+    }
+
+    fn spawn(&self, remote_command: &str) -> std::result::Result<Child, Unavailable> {
+        validate_destination(&self.destination)
+            .map_err(|cause| Unavailable::new(&self.destination, cause))?;
+        let mut command = self.ssh_command(remote_command);
         // A transport that leaves descendants holding stdout open would
         // otherwise outlive its own exit. Isolating its process group lets
         // timeout and bound cleanup close those inherited writers.
@@ -348,18 +376,24 @@ impl Replica {
 /// quoted, because a destination and a command are one shell word list: an
 /// argument carrying a space, a quote, or a metacharacter must reach the
 /// remote `tapes` as the caller wrote it, and nothing in a title or a search
-/// string may be interpreted there. `json` appends the flag that asks for a
-/// schema object, for a command whose answer is one.
-/// The replica's command line. It runs offline, so a remote read never
-/// refreshes the replica's price table; a replica that predates the
-/// variable ignores it, where an unknown flag would fail.
+/// string may be interpreted there. `json` inserts `--json` right after the
+/// subcommand so it always precedes any `--` or positional session argument.
+/// The replica runs offline, so a remote read never refreshes the replica's
+/// price table; a replica that predates the variable ignores it, where an
+/// unknown flag would fail.
 fn remote_command(args: &[OsString], json: bool) -> std::result::Result<String, String> {
     let mut command = String::from("env TAPES_OFFLINE=1 tapes");
-    for arg in args {
+    if let Some((subcommand, rest)) = args.split_first() {
         command.push(' ');
-        command.push_str(&quote(arg)?);
-    }
-    if json {
+        command.push_str(&quote(subcommand)?);
+        if json {
+            command.push_str(" --json");
+        }
+        for arg in rest {
+            command.push(' ');
+            command.push_str(&quote(arg)?);
+        }
+    } else if json {
         command.push_str(" --json");
     }
     Ok(command)
@@ -530,15 +564,102 @@ mod tests {
     #[test]
     fn a_remote_command_runs_offline_quotes_every_word_and_asks_for_json() {
         // Claim: the replica's command runs with TAPES_OFFLINE=1 and quotes
-        // every word. Rejects a remote read refreshing the replica's price
+        // every word, placing --json after the subcommand before options and
+        // positionals. Rejects a remote read refreshing the replica's price
         // table and writing its data directory.
-        let command = remote_command(&args(&["show", "a b", "--title", "it's"]), true).unwrap();
+        let command = remote_command(&args(&["show", "--title=it's", "a b"]), true).unwrap();
         assert_eq!(
             command,
-            "env TAPES_OFFLINE=1 tapes 'show' 'a b' '--title' 'it'\\''s' --json"
+            "env TAPES_OFFLINE=1 tapes 'show' --json '--title=it'\\''s' 'a b'"
         );
         let plain = remote_command(&args(&["export", "a b"]), false).unwrap();
         assert_eq!(plain, "env TAPES_OFFLINE=1 tapes 'export' 'a b'");
+    }
+
+    #[test]
+    fn remote_command_places_json_before_double_dash_and_positional() {
+        let command = remote_command(&args(&["show", "--tail=1", "--", "-session"]), true).unwrap();
+        assert_eq!(
+            command,
+            "env TAPES_OFFLINE=1 tapes 'show' --json '--tail=1' '--' '-session'"
+        );
+    }
+
+    #[test]
+    fn destination_validation_rejects_empty_leading_hyphen_and_controls() {
+        for bad in [
+            "",
+            "-",
+            "-oProxyCommand=id",
+            "host\nname",
+            "host\rname",
+            "host\0name",
+            "host\tname",
+            "host\x7fname",
+        ] {
+            assert!(validate_destination(bad).is_err(), "{bad:?}");
+            let settings = Settings {
+                program: OsString::from("ssh"),
+                batch_mode: true,
+                max_bytes: DEFAULT_MAX_BYTES,
+                deadline: DEFAULT_DEADLINE,
+            };
+            assert!(Replica::new(bad, settings).is_err(), "{bad:?}");
+        }
+        for good in [
+            "replica-host",
+            "user@host.example.com",
+            "user@192.0.2.1",
+            "host-with-dash",
+        ] {
+            assert!(validate_destination(good).is_ok(), "{good:?}");
+        }
+    }
+
+    #[test]
+    fn ssh_command_passes_double_dash_only_in_batch_mode() {
+        let batch_replica = Replica::new(
+            "replica-host",
+            Settings {
+                program: OsString::from("ssh"),
+                batch_mode: true,
+                max_bytes: DEFAULT_MAX_BYTES,
+                deadline: DEFAULT_DEADLINE,
+            },
+        )
+        .unwrap();
+        let batch_cmd = batch_replica.ssh_command("env TAPES_OFFLINE=1 tapes 'list' --json");
+        let batch_args: Vec<&OsStr> = batch_cmd.get_args().collect();
+        assert_eq!(
+            batch_args,
+            vec![
+                OsStr::new("-o"),
+                OsStr::new("BatchMode=yes"),
+                OsStr::new("--"),
+                OsStr::new("replica-host"),
+                OsStr::new("env TAPES_OFFLINE=1 tapes 'list' --json"),
+            ]
+        );
+
+        let custom_replica = Replica::new(
+            "replica-host",
+            Settings {
+                program: OsString::from("/custom/ssh"),
+                batch_mode: false,
+                max_bytes: DEFAULT_MAX_BYTES,
+                deadline: DEFAULT_DEADLINE,
+            },
+        )
+        .unwrap();
+        let custom_cmd = custom_replica.ssh_command("env TAPES_OFFLINE=1 tapes 'list' --json");
+        let custom_args: Vec<&OsStr> = custom_cmd.get_args().collect();
+        assert_eq!(
+            custom_args,
+            vec![
+                OsStr::new("replica-host"),
+                OsStr::new("env TAPES_OFFLINE=1 tapes 'list' --json"),
+            ]
+        );
     }
 
     #[test]

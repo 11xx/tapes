@@ -808,6 +808,10 @@ impl ReadArgs {
     }
 
     fn backends(&self, input: &InputArgs) -> Result<Vec<Box<dyn Backend>>> {
+        if input.supplied() {
+            self.refuse_supplied(input)?;
+            return input.backends();
+        }
         if input.native() {
             return input.native_backends(
                 self.read_bytes
@@ -3407,16 +3411,7 @@ impl ChangeAsk {
         let Some(source) = &self.commits_from else {
             return Ok(None);
         };
-        let text = if source == "-" {
-            let mut text = String::new();
-            std::io::Read::read_to_string(&mut std::io::stdin(), &mut text).map_err(|error| {
-                anyhow!("--commits-from - could not read standard input: {error}")
-            })?;
-            text
-        } else {
-            std::fs::read_to_string(source)
-                .map_err(|error| anyhow!("--commits-from {source} could not be read: {error}"))?
-        };
+        let text = read_commits_from(source, MAX_COMMITS_FROM_BYTES)?;
         let revisions = text
             .lines()
             .map(str::trim)
@@ -3430,6 +3425,65 @@ impl ChangeAsk {
         };
         Ok(Some(ChangeSelection::List { source, revisions }))
     }
+}
+
+const MAX_COMMITS_FROM_BYTES: usize = 4 * 1024 * 1024;
+
+fn open_regular_commits_file(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let file = std::fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    if metadata.is_dir() {
+        return Err(std::io::Error::from_raw_os_error(libc::EISDIR));
+    }
+    if !metadata.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "commit list source is not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
+fn read_bounded_utf8<R: std::io::Read>(reader: R, label: &str, max_bytes: usize) -> Result<String> {
+    use std::io::Read as _;
+
+    let mut bytes = Vec::new();
+    let limit = (max_bytes as u64).saturating_add(1);
+    reader
+        .take(limit)
+        .read_to_end(&mut bytes)
+        .map_err(|error| anyhow!("--commits-from {label} could not be read: {error}"))?;
+    if bytes.len() > max_bytes {
+        return Err(anyhow!(
+            "--commits-from {label} exceeds the {} limit",
+            human_bytes(max_bytes as u64)
+        ));
+    }
+    String::from_utf8(bytes)
+        .map_err(|error| anyhow!("--commits-from {label} is not valid UTF-8: {error}"))
+}
+
+fn read_commits_from(source: &str, max_bytes: usize) -> Result<String> {
+    if source == "-" {
+        return read_bounded_utf8(std::io::stdin().lock(), "-", max_bytes);
+    }
+    let file = open_regular_commits_file(Path::new(source))
+        .map_err(|error| anyhow!("--commits-from {source} could not be read: {error}"))?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| anyhow!("--commits-from {source} could not be read: {error}"))?;
+    if metadata.len() > max_bytes as u64 {
+        return Err(anyhow!(
+            "--commits-from {source} exceeds the {} limit",
+            human_bytes(max_bytes as u64)
+        ));
+    }
+    read_bounded_utf8(file, source, max_bytes)
 }
 
 /// Answer a change view, refusing what does not combine with one.
@@ -3610,6 +3664,9 @@ fn dispatch(cli: Cli) -> Result<()> {
         return Ok(());
     };
     let remote = command.remote_destination().map(str::to_owned);
+    if let Some(destination) = remote.as_deref() {
+        remote::validate_destination(destination).map_err(misuse)?;
+    }
     if let Some(selector) = command.selector_mut() {
         apply_self(selector, remote.as_deref())?;
         apply_t3(selector, remote.as_deref())?;
@@ -4385,12 +4442,6 @@ fn dispatch(cli: Cli) -> Result<()> {
             json,
         } => {
             selection.validate_input()?;
-            let latest_warnings = if full {
-                selection.latest_warnings(&selection.input.backends()?)?
-            } else {
-                selection.latest_warnings(&read.backends(&selection.input)?)?
-            };
-            print_selection_warnings(&latest_warnings);
             if full {
                 refuse_full_supplied(&selection.input)?;
             }
@@ -4399,16 +4450,23 @@ fn dispatch(cli: Cli) -> Result<()> {
                     "--input is not supported by child; supplied exports have no child store"
                 ));
             }
+            let child_backends = if full {
+                selection.input.backends()?
+            } else {
+                read.backends(&selection.input)?
+            };
+            let latest_warnings = selection.latest_warnings(&child_backends)?;
+            print_selection_warnings(&latest_warnings);
             let child = if full {
                 agent_tapes_core::child::read_full_with_backends(
-                    &selection.input.backends()?,
+                    &child_backends,
                     selection.selection(),
                     &reference,
                     tail,
                 )?
             } else {
                 agent_tapes_core::child::read_with_backends(
-                    &read.backends(&selection.input)?,
+                    &child_backends,
                     selection.selection(),
                     &reference,
                     tail,
@@ -4469,14 +4527,27 @@ fn dispatch(cli: Cli) -> Result<()> {
                 return Err(anyhow!("--after-occurrence is not supported by events"));
             }
             read.refuse_supplied(&selection.input)?;
+            if full {
+                refuse_full_supplied(&selection.input)?;
+            }
+            selection.validate_window()?;
+            if selection.single().is_none() && !selection.has_set_selection() {
+                return Err(anyhow!(
+                    "events needs a session ID, --latest, or an explicit selection such as --here"
+                ));
+            }
             let by_latest = selection.latest;
             let options = agent_tapes_core::event::EventOptions { full_arguments };
-            let event_backends = if full {
+            let event_backends = if selection.input.supplied() || full {
                 selection.input.backends()?
             } else {
                 read.backends(&selection.input)?
             };
-            let latest_warnings = selection.latest_warnings(&event_backends)?;
+            let latest_warnings = if selection.input.supplied() {
+                Vec::new()
+            } else {
+                selection.latest_warnings(&event_backends)?
+            };
             print_selection_warnings(&latest_warnings);
             let filter = agent_tapes_core::event::EventFilter {
                 names: &name,
@@ -4484,14 +4555,7 @@ fn dispatch(cli: Cli) -> Result<()> {
                 programs: &program,
                 command: command.as_deref(),
             };
-            if full {
-                refuse_full_supplied(&selection.input)?;
-            }
-            selection.validate_window()?;
             if selection.single().is_none() || count {
-                if selection.single().is_none() && !selection.has_set_selection() {
-                    return Err(anyhow!("events needs a session ID, --latest, or an explicit selection such as --here"));
-                }
                 return events_selection(
                     &selection,
                     &event_backends,
@@ -4506,24 +4570,15 @@ fn dispatch(cli: Cli) -> Result<()> {
             if full {
                 return events_full(&selection, tail, &filter, json, by_latest, options);
             }
-            let mut events = if selection.input.supplied() {
-                let backends = selection.input.backends()?;
-                agent_tapes_core::events_with_options_with_backends(
-                    &backends,
-                    selection.single().expect("single selection"),
-                    tail.unwrap_or(usize::MAX),
-                    options,
-                )?
-            } else {
-                let mut events = agent_tapes_core::events_with_options_with_backends(
-                    &event_backends,
-                    selection.single().expect("single selection"),
-                    tail.unwrap_or(usize::MAX),
-                    options,
-                )?;
+            let mut events = agent_tapes_core::events_with_options_with_backends(
+                &event_backends,
+                selection.single().expect("single selection"),
+                tail.unwrap_or(usize::MAX),
+                options,
+            )?;
+            if !selection.input.supplied() {
                 liveness::annotate(std::slice::from_mut(&mut events.session));
-                events
-            };
+            }
             events.retain(&filter);
             if json {
                 print_json(&events, &selection.input)?;
@@ -4539,22 +4594,25 @@ fn dispatch(cli: Cli) -> Result<()> {
         } => {
             selection.validate_input()?;
             read.refuse_supplied(&selection.input)?;
-            let lineage_backends = if full {
+            if full {
+                refuse_full_supplied(&selection.input)?;
+            }
+            let lineage_backends = if selection.input.supplied() || full {
                 selection.input.backends()?
             } else {
                 read.backends(&selection.input)?
             };
-            let latest_warnings = selection.latest_warnings(&lineage_backends)?;
+            let latest_warnings = if selection.input.supplied() {
+                Vec::new()
+            } else {
+                selection.latest_warnings(&lineage_backends)?
+            };
             print_selection_warnings(&latest_warnings);
             let lineage = if full {
-                refuse_full_supplied(&selection.input)?;
                 agent_tapes_core::lineage_full_with_backends(
-                    &selection.input.backends()?,
+                    &lineage_backends,
                     selection.selection(),
                 )?
-            } else if selection.input.supplied() {
-                let backends = selection.input.backends()?;
-                agent_tapes_core::lineage_with_backends(&backends, selection.selection())?
             } else {
                 agent_tapes_core::lineage_with_backends(&lineage_backends, selection.selection())?
             };
@@ -4628,19 +4686,26 @@ fn dispatch(cli: Cli) -> Result<()> {
             if full {
                 refuse_full_supplied(&query.input)?;
             }
-            let single_backends = if full {
-                query.input.backends()?
-            } else {
-                read.backends(&query.input)?
-            };
-            let latest_warnings = query.latest_warnings(&single_backends)?;
+            let installed_backends = (!query.input.supplied())
+                .then(|| {
+                    if full {
+                        query.input.backends()
+                    } else {
+                        read.backends(&query.input)
+                    }
+                })
+                .transpose()?;
+            let latest_warnings = installed_backends.as_deref().map_or_else(
+                || Ok(Vec::new()),
+                |backends| query.latest_warnings(backends),
+            )?;
             print_selection_warnings(&latest_warnings);
             if let Some(one) = query.single() {
                 let prices = prices.table()?;
                 let prices = prices.as_ref();
                 let stats = if full {
                     agent_tapes_core::stats_full_priced_with_backends(
-                        &query.input.backends()?,
+                        installed_backends.as_deref().expect("installed backends"),
                         one,
                         idle,
                         prices,
@@ -4650,7 +4715,7 @@ fn dispatch(cli: Cli) -> Result<()> {
                     agent_tapes_core::stats_priced_with_backends(&backends, one, idle, prices)?
                 } else {
                     agent_tapes_core::stats_priced_with_backends(
-                        &single_backends,
+                        installed_backends.as_deref().expect("installed backends"),
                         one,
                         idle,
                         prices,
@@ -4670,7 +4735,7 @@ fn dispatch(cli: Cli) -> Result<()> {
                 }
                 let summary = if full {
                     agent_tapes_core::stats_summary::with_backends_and_idle(
-                        &query.input.backends()?,
+                        installed_backends.as_deref().expect("installed backends"),
                         &query.set(),
                         SessionRead::Whole,
                         idle,
@@ -4685,7 +4750,7 @@ fn dispatch(cli: Cli) -> Result<()> {
                     )?
                 } else {
                     agent_tapes_core::stats_summary::with_backends_and_idle(
-                        &read.backends(&query.input)?,
+                        installed_backends.as_deref().expect("installed backends"),
                         &query.set(),
                         SessionRead::Bounded,
                         idle,
@@ -4850,12 +4915,19 @@ fn dispatch(cli: Cli) -> Result<()> {
             if full {
                 refuse_full_supplied(&query.input)?;
             }
-            let single_backends = if full {
-                query.input.backends()?
-            } else {
-                read.backends(&query.input)?
-            };
-            let latest_warnings = query.latest_warnings(&single_backends)?;
+            let installed_backends = (!query.input.supplied())
+                .then(|| {
+                    if full {
+                        query.input.backends()
+                    } else {
+                        read.backends(&query.input)
+                    }
+                })
+                .transpose()?;
+            let latest_warnings = installed_backends.as_deref().map_or_else(
+                || Ok(Vec::new()),
+                |backends| query.latest_warnings(backends),
+            )?;
             print_selection_warnings(&latest_warnings);
             if let Some(one) = query.single() {
                 let usage = if let Some(span) = span {
@@ -4869,7 +4941,7 @@ fn dispatch(cli: Cli) -> Result<()> {
                 } else if full {
                     if series.is_some() || reconcile || event_keys.is_some() {
                         agent_tapes_core::usage_with_options_with_backends(
-                            &query.input.backends()?,
+                            installed_backends.as_deref().expect("installed backends"),
                             one,
                             UsageOptions {
                                 full: true,
@@ -4879,14 +4951,17 @@ fn dispatch(cli: Cli) -> Result<()> {
                             },
                         )?
                     } else {
-                        agent_tapes_core::usage_full_with_backends(&query.input.backends()?, one)?
+                        agent_tapes_core::usage_full_with_backends(
+                            installed_backends.as_deref().expect("installed backends"),
+                            one,
+                        )?
                     }
                 } else if query.input.supplied() {
                     let backends = query.input.backends()?;
                     agent_tapes_core::usage_with_backends(&backends, one)?
                 } else if series.is_some() || reconcile || event_keys.is_some() {
                     agent_tapes_core::usage_with_options_with_backends(
-                        &single_backends,
+                        installed_backends.as_deref().expect("installed backends"),
                         one,
                         UsageOptions {
                             full: false,
@@ -4896,7 +4971,10 @@ fn dispatch(cli: Cli) -> Result<()> {
                         },
                     )?
                 } else {
-                    agent_tapes_core::usage_with_backends(&single_backends, one)?
+                    agent_tapes_core::usage_with_backends(
+                        installed_backends.as_deref().expect("installed backends"),
+                        one,
+                    )?
                 };
                 let mut usage = usage;
                 if let Some(table) = prices {
@@ -5010,7 +5088,7 @@ fn dispatch(cli: Cli) -> Result<()> {
                     agent_tapes_core::usage_summary_priced(&backends, &query.set(), &by, prices)?
                 } else {
                     agent_tapes_core::usage_summary_priced(
-                        &read.backends(&query.input)?,
+                        installed_backends.as_deref().expect("installed backends"),
                         &query.set(),
                         &by,
                         prices,
@@ -5044,8 +5122,13 @@ fn dispatch(cli: Cli) -> Result<()> {
         } => {
             selection.validate_input()?;
             read.refuse_supplied(&selection.input)?;
-            let brief_backends = read.backends(&selection.input)?;
-            let latest_warnings = selection.latest_warnings(&brief_backends)?;
+            let installed_backends = (!selection.input.supplied())
+                .then(|| read.backends(&selection.input))
+                .transpose()?;
+            let latest_warnings = installed_backends.as_deref().map_or_else(
+                || Ok(Vec::new()),
+                |backends| selection.latest_warnings(backends),
+            )?;
             print_selection_warnings(&latest_warnings);
             let prices = prices.table()?;
             let brief = if selection.input.supplied() {
@@ -5058,7 +5141,7 @@ fn dispatch(cli: Cli) -> Result<()> {
                 )?
             } else {
                 let mut brief = agent_tapes_core::brief_priced_with_backends(
-                    &brief_backends,
+                    installed_backends.as_deref().expect("installed backends"),
                     selection.selection(),
                     tail,
                     prices.as_ref(),
@@ -5275,12 +5358,19 @@ fn dispatch(cli: Cli) -> Result<()> {
             } else {
                 agent_tapes_core::ExportRead::Bounded
             };
-            let single_backends = if full {
-                query.input.backends()?
-            } else {
-                read.backends(&query.input)?
-            };
-            let latest_warnings = query.latest_warnings(&single_backends)?;
+            let installed_backends = (!query.input.supplied())
+                .then(|| {
+                    if full {
+                        query.input.backends()
+                    } else {
+                        read.backends(&query.input)
+                    }
+                })
+                .transpose()?;
+            let latest_warnings = installed_backends.as_deref().map_or_else(
+                || Ok(Vec::new()),
+                |backends| query.latest_warnings(backends),
+            )?;
             print_selection_warnings(&latest_warnings);
             if let Some(one) = query.single() {
                 let bundle = if query.input.supplied() {
@@ -5294,7 +5384,7 @@ fn dispatch(cli: Cli) -> Result<()> {
                     )?
                 } else {
                     agent_tapes_core::export_with_backends(
-                        &single_backends,
+                        installed_backends.as_deref().expect("installed backends"),
                         one,
                         bundle.as_deref(),
                         view,
@@ -5316,7 +5406,7 @@ fn dispatch(cli: Cli) -> Result<()> {
                     )?
                 } else {
                     agent_tapes_core::export_selection_with_backends(
-                        &read.backends(&query.input)?,
+                        installed_backends.as_deref().expect("installed backends"),
                         &query.set(),
                         bundle.as_deref(),
                         view,
@@ -5324,7 +5414,7 @@ fn dispatch(cli: Cli) -> Result<()> {
                     )?
                 };
                 print_selection_manifest(&export);
-                print_unplaced_note(export.manifest.unplaced.as_ref(), export.manifest.scanned);
+                eprint_unplaced_note(export.manifest.unplaced.as_ref(), export.manifest.scanned);
                 if export.every_session_failed() {
                     return Err(anyhow!(
                         "no selected session could be exported; {} names each failure",
@@ -5405,7 +5495,18 @@ impl RemoteArgs {
     }
 
     fn value(&mut self, name: &str, value: impl AsRef<OsStr>) -> &mut Self {
-        self.raw(name).raw(value)
+        let mut combined = OsString::from(name);
+        combined.push("=");
+        combined.push(value.as_ref());
+        self.0.push(combined);
+        self
+    }
+
+    fn positional(&mut self, value: &str) -> &mut Self {
+        if value.starts_with('-') {
+            self.raw("--");
+        }
+        self.raw(value)
     }
 
     fn value_if(&mut self, name: &str, value: Option<impl AsRef<OsStr>>) -> &mut Self {
@@ -5512,9 +5613,6 @@ fn remote_show_args(
     let mut args = RemoteArgs::default();
     args.raw("show");
     args.value_if("--turn-chars", turn_chars.map(|limit| limit.to_string()));
-    if let Some(session) = selection.session.as_deref() {
-        args.raw(session);
-    }
     args.value_if("--title", selection.title.as_deref());
     args.flag_if("--latest", selection.latest);
     for exclude in &selection.exclude {
@@ -5524,6 +5622,9 @@ fn remote_show_args(
     args.scope(&selection.scope);
     remote_read_args(&mut args, read, tail, turn_range, kinds, full);
     args.flag_if("--exchange", exchange);
+    if let Some(session) = selection.session.as_deref() {
+        args.positional(session);
+    }
     args.into_vec()
 }
 
@@ -5543,9 +5644,6 @@ fn remote_export_args(
 ) -> Vec<OsString> {
     let mut args = RemoteArgs::default();
     args.raw("export");
-    if let Some(session) = query.session.as_deref() {
-        args.raw(session);
-    }
     args.value_if("--title", query.title.as_deref());
     args.flag_if("--latest", query.latest);
     for exclude in &query.exclude {
@@ -5564,6 +5662,9 @@ fn remote_export_args(
     args.scope(&query.scope);
     args.value_if("--bundle", bundle);
     remote_read_args(&mut args, read, None, None, kinds, full);
+    if let Some(session) = query.session.as_deref() {
+        args.positional(session);
+    }
     args.into_vec()
 }
 
@@ -5603,7 +5704,7 @@ fn remote_transport(
             format!("the local transport cannot be configured: {error:#}"),
         )
     })?;
-    Ok(remote::Replica::new(destination, settings))
+    remote::Replica::new(destination, settings)
 }
 
 fn remote_list(
@@ -9530,10 +9631,11 @@ fn print_availability_note(result: &agent_tapes_core::SessionList) {
     print_unplaced_note(result.unplaced.as_ref(), result.scanned);
 }
 
-fn print_unplaced_note(unplaced: Option<&agent_tapes_core::Unplaced>, scanned: usize) {
-    let Some(unplaced) = unplaced else {
-        return;
-    };
+fn format_unplaced_note(
+    unplaced: Option<&agent_tapes_core::Unplaced>,
+    scanned: usize,
+) -> Option<String> {
+    let unplaced = unplaced?;
     let examples = unplaced
         .examples
         .iter()
@@ -9550,10 +9652,22 @@ fn print_unplaced_note(unplaced: Option<&agent_tapes_core::Unplaced>, scanned: u
     } else {
         "directories"
     };
-    println!(
+    Some(format!(
         "Not placed: the bounded scan excluded {} distinct recorded {noun} among {scanned} inspected candidates; their sessions' membership in this project cannot be proven (examples: {examples}{more}). `tapes list --global --directory <substring>` reaches them.",
         unplaced.directories
-    );
+    ))
+}
+
+fn print_unplaced_note(unplaced: Option<&agent_tapes_core::Unplaced>, scanned: usize) {
+    if let Some(note) = format_unplaced_note(unplaced, scanned) {
+        println!("{note}");
+    }
+}
+
+fn eprint_unplaced_note(unplaced: Option<&agent_tapes_core::Unplaced>, scanned: usize) {
+    if let Some(note) = format_unplaced_note(unplaced, scanned) {
+        eprintln!("{note}");
+    }
 }
 
 /// What a listing could not reach, stated the same way wherever a listing
@@ -9751,7 +9865,7 @@ fn events_selection(
     } else {
         let discovery = agent_tapes_core::visit_event_sessions(backends, &query.set(), &mut emit)?;
         if json {
-            write!(
+            writeln!(
                 out,
                 "],\"discovery\":{}}}",
                 serde_json::to_string(&discovery)?
@@ -9759,7 +9873,10 @@ fn events_selection(
             out.flush()?;
             return Ok(());
         }
+        out.flush()?;
+        drop(out);
         print_availability_note(&discovery);
+        return Ok(());
     }
     if json {
         writeln!(out, "]}}")?;
@@ -10664,21 +10781,25 @@ fn render_exchange_human(
         }
     }
 
+    let mut exchanges_buf = String::new();
     if view.exchanges.is_empty() {
         let _ = writeln!(
-            out,
+            exchanges_buf,
             "\n(no classified operator prompts in the selected window)"
         );
     } else {
         let total = view.exchanges.len();
         for (idx, pair) in view.exchanges.iter().enumerate() {
-            let _ = writeln!(out, "\n--- Exchange {}/{total} ---", idx + 1);
-            render_exchange_message(&mut out, &pair.prompt, "operator");
+            let _ = writeln!(exchanges_buf, "\n--- Exchange {}/{total} ---", idx + 1);
+            render_exchange_message(&mut exchanges_buf, &pair.prompt, "operator");
             if let Some(assistant) = &pair.assistant {
-                let _ = writeln!(out);
-                render_exchange_message(&mut out, assistant, "assistant");
+                let _ = writeln!(exchanges_buf);
+                render_exchange_message(&mut exchanges_buf, assistant, "assistant");
             } else {
-                let _ = writeln!(out, "\n[assistant: none before next user-role message]");
+                let _ = writeln!(
+                    exchanges_buf,
+                    "\n[assistant: none before next user-role message]"
+                );
             }
             if !pair.intervening_by_origin.is_empty() {
                 let origins = pair
@@ -10687,27 +10808,29 @@ fn render_exchange_human(
                     .map(|(k, n)| format!("{k}={n}"))
                     .collect::<Vec<_>>()
                     .join(", ");
-                let _ = writeln!(out, "\n[Intervening inputs: {origins}]");
+                let _ = writeln!(exchanges_buf, "\n[Intervening inputs: {origins}]");
                 if let Some(later) = &pair.later_assistant {
                     let _ = writeln!(
-                        out,
+                        exchanges_buf,
                         "[Later thread activity may concern another task. Completion unconfirmed.]"
                     );
-                    render_exchange_message(&mut out, later, "later assistant");
+                    render_exchange_message(&mut exchanges_buf, later, "later assistant");
                 }
             }
         }
     }
 
+    let mut delegates_buf = String::new();
     if let Some(summary) = &view.delegates_summary {
         render_exchange_delegates(
-            &mut out,
+            &mut delegates_buf,
             summary,
             view.delegates.as_deref(),
             view.window.delegate_status.as_deref(),
         );
     }
 
+    let mut note_buf = String::new();
     if view.truncated {
         let t = &view.truncation;
         let mut parts = Vec::new();
@@ -10750,20 +10873,73 @@ fn render_exchange_human(
         if t.max_bytes_exceeded {
             parts.push("minimum envelope exceeded --max-bytes".to_owned());
         }
-        let _ = writeln!(out, "\nNote: Truncated: {}.", parts.join("; "));
+        let _ = writeln!(note_buf, "\nNote: Truncated: {}.", parts.join("; "));
     }
 
-    if out.len() > max_bytes {
-        let marker = format!("\n[output truncated to {max_bytes} bytes]\n");
-        let keep = max_bytes.saturating_sub(marker.len());
-        let mut boundary = keep.min(out.len());
-        while boundary > 0 && !out.is_char_boundary(boundary) {
-            boundary -= 1;
-        }
-        out.truncate(boundary);
-        out.push_str(&marker);
+    let total_len = out
+        .len()
+        .saturating_add(exchanges_buf.len())
+        .saturating_add(delegates_buf.len())
+        .saturating_add(note_buf.len());
+    if total_len <= max_bytes {
+        out.push_str(&exchanges_buf);
+        out.push_str(&delegates_buf);
+        out.push_str(&note_buf);
+        return out;
     }
-    out
+
+    let marker = format!("\n[output truncated to {max_bytes} bytes]\n");
+    let fixed_with_delegates = out
+        .len()
+        .saturating_add(marker.len())
+        .saturating_add(delegates_buf.len())
+        .saturating_add(note_buf.len());
+    if fixed_with_delegates <= max_bytes {
+        let body_budget = max_bytes - fixed_with_delegates;
+        out.push_str(truncate_utf8(&exchanges_buf, body_budget));
+        out.push_str(&marker);
+        out.push_str(&delegates_buf);
+        out.push_str(&note_buf);
+        return out;
+    }
+
+    let fixed_with_note = out
+        .len()
+        .saturating_add(marker.len())
+        .saturating_add(note_buf.len());
+    if fixed_with_note <= max_bytes {
+        let delegates_budget = max_bytes - fixed_with_note;
+        out.push_str(&marker);
+        out.push_str(truncate_utf8(&delegates_buf, delegates_budget));
+        out.push_str(&note_buf);
+        return out;
+    }
+
+    let marker_and_note = marker.len().saturating_add(note_buf.len());
+    if marker_and_note <= max_bytes {
+        let header_budget = max_bytes - marker_and_note;
+        let mut trimmed = truncate_utf8(&out, header_budget).to_owned();
+        trimmed.push_str(&marker);
+        trimmed.push_str(&note_buf);
+        return trimmed;
+    }
+
+    out.push_str(&exchanges_buf);
+    out.push_str(&delegates_buf);
+    out.push_str(&note_buf);
+    let keep = max_bytes.saturating_sub(marker.len());
+    let mut trimmed = truncate_utf8(&out, keep).to_owned();
+    let remaining = max_bytes.saturating_sub(trimmed.len());
+    trimmed.push_str(truncate_utf8(&marker, remaining));
+    trimmed
+}
+
+fn truncate_utf8(text: &str, max_bytes: usize) -> &str {
+    let mut boundary = max_bytes.min(text.len());
+    while boundary > 0 && !text.is_char_boundary(boundary) {
+        boundary -= 1;
+    }
+    &text[..boundary]
 }
 
 fn render_exchange_message(
@@ -11772,5 +11948,264 @@ mod tests {
             rendered.contains("cos-observation-only: history not observed by COS is unknown"),
             "{rendered}"
         );
+    }
+
+    #[test]
+    fn remote_args_formats_values_with_equals_and_orders_positional_last() {
+        let mut args = RemoteArgs::default();
+        args.raw("list").value("--search", "-foo");
+        assert_eq!(
+            args.into_vec(),
+            vec![OsString::from("list"), OsString::from("--search=-foo")]
+        );
+
+        let cli = Cli::try_parse_from([
+            "tapes",
+            "show",
+            "--tail",
+            "5",
+            "--turn-chars",
+            "120",
+            "--",
+            "-hyphen-id",
+        ])
+        .unwrap();
+        let Some(Command::Show {
+            selection,
+            read,
+            tail,
+            turns,
+            exchange,
+            kinds,
+            full,
+            turn_chars,
+            ..
+        }) = cli.command
+        else {
+            panic!("expected show command");
+        };
+        let forwarded = remote_show_args(
+            &selection, &read, tail, turns, exchange, &kinds, full, turn_chars,
+        );
+        assert_eq!(
+            forwarded,
+            vec![
+                OsString::from("show"),
+                OsString::from("--turn-chars=120"),
+                OsString::from("--tail=5"),
+                OsString::from("--"),
+                OsString::from("-hyphen-id"),
+            ]
+        );
+
+        let cli = Cli::try_parse_from([
+            "tapes",
+            "export",
+            "--bundle",
+            "/tmp/out",
+            "--",
+            "-hyphen-id",
+        ])
+        .unwrap();
+        let Some(Command::Export {
+            query,
+            read,
+            kinds,
+            full,
+            bundle,
+            ..
+        }) = cli.command
+        else {
+            panic!("expected export command");
+        };
+        let forwarded = remote_export_args(&query, &read, &kinds, full, bundle.as_deref());
+        assert_eq!(
+            forwarded,
+            vec![
+                OsString::from("export"),
+                OsString::from("--bundle=/tmp/out"),
+                OsString::from("--"),
+                OsString::from("-hyphen-id"),
+            ]
+        );
+    }
+
+    #[test]
+    fn render_exchange_human_preserves_delegates_and_truncation_note_under_max_bytes() {
+        use agent_tapes_core::t3_exchange::{
+            DelegateSummary, ExchangeCounts, ExchangeDelegate, ExchangeMessage, ExchangePair,
+            ExchangeThread, ExchangeTruncation, ExchangeView, ExchangeWindow, EXCHANGE_BASIS,
+            EXCHANGE_SCHEMA,
+        };
+        use std::collections::BTreeMap;
+
+        let mut by_status = BTreeMap::new();
+        by_status.insert("running".to_owned(), 1);
+        let view = ExchangeView {
+            schema: EXCHANGE_SCHEMA.to_owned(),
+            basis: EXCHANGE_BASIS.to_owned(),
+            read_at: Utc::now(),
+            database: PathBuf::from("/tmp/statev2.sqlite"),
+            caveat: "mutable host projection".to_owned(),
+            native_command: None,
+            thread: ExchangeThread {
+                thread_id: "thread-1".to_owned(),
+                environment_id: None,
+                link: "t3-thread://v2/env/thread-1".to_owned(),
+                title: "budget test".to_owned(),
+                default_provider: None,
+                active_provider_thread_id: None,
+                deleted: false,
+                native_sessions: Vec::new(),
+            },
+            counts: ExchangeCounts {
+                total_messages: 2,
+                non_user_messages: 1,
+                user_role_messages: 1,
+                operator: 1,
+                ..Default::default()
+            },
+            window: ExchangeWindow {
+                prompts_requested: 1,
+                prompts_returned: 1,
+                operator_prompts_in_range: 3,
+                omitted_before: 2,
+                omitted_after: 0,
+                from: None,
+                to: None,
+                delegate_status: None,
+                turn_chars: 4000,
+                max_bytes: 1800,
+            },
+            truncated: true,
+            truncation: ExchangeTruncation {
+                window_omitted: 2,
+                ..Default::default()
+            },
+            operator_index: Vec::new(),
+            provider_handoff: None,
+            exchanges: vec![ExchangePair {
+                prompt: ExchangeMessage {
+                    message_id: "m1".to_owned(),
+                    role: "user".to_owned(),
+                    classification: Some("operator".to_owned()),
+                    created_at: "2026-01-01T00:00:00Z".to_owned(),
+                    created_by: None,
+                    creation_source: None,
+                    input_intent: None,
+                    sender_thread_id: None,
+                    scheduled_task_id: None,
+                    delegated_completion: None,
+                    notification: None,
+                    provider_thread_id: None,
+                    provider_turn_id: None,
+                    native_item_ref: None,
+                    text: "a".repeat(3000),
+                    text_truncated: None,
+                    text_chars: None,
+                },
+                assistant: Some(ExchangeMessage {
+                    message_id: "m2".to_owned(),
+                    role: "assistant".to_owned(),
+                    classification: None,
+                    created_at: "2026-01-01T00:00:05Z".to_owned(),
+                    created_by: None,
+                    creation_source: None,
+                    input_intent: None,
+                    sender_thread_id: None,
+                    scheduled_task_id: None,
+                    delegated_completion: None,
+                    notification: None,
+                    provider_thread_id: None,
+                    provider_turn_id: None,
+                    native_item_ref: None,
+                    text: "b".repeat(3000),
+                    text_truncated: None,
+                    text_chars: None,
+                }),
+                intervening_by_origin: BTreeMap::new(),
+                later_assistant: None,
+            }],
+            delegates_summary: Some(DelegateSummary {
+                total: 1,
+                by_status,
+                app_owned: 1,
+                provider_native: 0,
+                other_origin: 0,
+                drill_down_command: "tapes exchange --delegates thread-1".to_owned(),
+            }),
+            delegates: Some(vec![ExchangeDelegate {
+                subagent_id: "sub-preserved".to_owned(),
+                child_thread_id: None,
+                origin: "app_owned".to_owned(),
+                native_lineage: false,
+                driver: Some("codex".to_owned()),
+                provider_instance_id: None,
+                status: "running".to_owned(),
+                started_at: Some("2026-01-01T00:00:01Z".to_owned()),
+                completed_at: None,
+                updated_at: "2026-01-01T00:00:02Z".to_owned(),
+                completion_delivery_state: None,
+                parent_provider_thread_id: None,
+                child_provider_thread_id: None,
+                child_link: None,
+                child_title: None,
+                child_deleted: None,
+                child_native_sessions: Vec::new(),
+            }]),
+        };
+
+        let rendered = render_exchange_human(&view, 1800);
+        assert!(
+            rendered.len() <= 1800,
+            "rendered {} bytes > 1800",
+            rendered.len()
+        );
+        assert!(
+            rendered.contains("[output truncated to 1800 bytes]"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("Host delegates (basis: t3-projection"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("sub-preserved"), "{rendered}");
+        assert!(
+            rendered.contains("Note: Truncated: 2 operator prompt(s) outside window."),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn commits_from_bounds_size_and_refuses_non_regular_files() {
+        let within = read_bounded_utf8(&b"abc123\n"[..], "test", 16).unwrap();
+        assert_eq!(within, "abc123\n");
+
+        let err = read_bounded_utf8(&b"0123456789abcdefX"[..], "test", 16).unwrap_err();
+        assert!(err.to_string().contains("exceeds"), "{err:#}");
+
+        let dir = tempfile::tempdir().unwrap();
+        assert!(open_regular_commits_file(dir.path()).is_err());
+
+        let fifo_path = dir.path().join("commits.fifo");
+        let fifo_cstr = std::ffi::CString::new(fifo_path.as_os_str().as_encoded_bytes()).unwrap();
+        let rc = unsafe { libc::mkfifo(fifo_cstr.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo failed: {}", std::io::Error::last_os_error());
+        let fifo_err = open_regular_commits_file(&fifo_path).unwrap_err();
+        assert_eq!(fifo_err.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn read_args_backends_isolates_supplied_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let export = dir.path().join("conversations.json");
+        std::fs::write(&export, "[]").unwrap();
+        let input = InputArgs {
+            input: vec![export],
+            ..InputArgs::default()
+        };
+        let backends = ReadArgs::default().backends(&input).unwrap();
+        assert_eq!(backends.len(), 1);
+        assert_eq!(backends[0].harness(), "input");
     }
 }

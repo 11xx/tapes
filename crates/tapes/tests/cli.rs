@@ -12115,6 +12115,7 @@ impl RemoteReplica {
             format!(
                 "#!/bin/sh\nfor argument in \"$@\"; do printf '%s\\n' \"$argument\" >> '{}'; done\n\
                  while [ \"$1\" = '-o' ]; do shift 2; done\n\
+                 if [ \"$1\" = '--' ]; then shift; fi\n\
                  destination=$1\nshift\nprintf '%s\\n' \"$destination\" >> '{}'\n\
                  printf '%s\\n' \"$1\" >> '{}'\nprintf '%s\\n' 'replica transport note' >&2\n\
                  unset XDG_DATA_HOME\nexport TAPES_OFFLINE=1\nexport HOME='{}'\nexport CODEX_HOME='{}'\n\
@@ -12270,7 +12271,7 @@ fn list_remote_answers_from_the_replica_and_names_it() {
     );
     assert_eq!(
         replica.queried(),
-        vec!["env TAPES_OFFLINE=1 tapes 'list' '--global' '--sort' 'newest' --json"],
+        vec!["env TAPES_OFFLINE=1 tapes 'list' --json '--global' '--sort=newest'"],
         "the replica was not asked with the caller's arguments"
     );
     assert_eq!(replica.destinations(), vec!["replica-host"]);
@@ -12278,7 +12279,7 @@ fn list_remote_answers_from_the_replica_and_names_it() {
         replica.argv(),
         vec![
             "replica-host",
-            "env TAPES_OFFLINE=1 tapes 'list' '--global' '--sort' 'newest' --json"
+            "env TAPES_OFFLINE=1 tapes 'list' --json '--global' '--sort=newest'"
         ],
         "a program named through TAPES_SSH received options it did not ask for"
     );
@@ -12356,7 +12357,7 @@ fn show_remote_never_joins_the_local_liveness_registry() {
     assert_eq!(
         replica.queried(),
         vec![format!(
-            "env TAPES_OFFLINE=1 tapes 'show' '{CODEX_ONE_ID}' '--tail' '1' --json"
+            "env TAPES_OFFLINE=1 tapes 'show' --json '--tail=1' '{CODEX_ONE_ID}'"
         )]
     );
 
@@ -12476,8 +12477,9 @@ fn the_default_ssh_is_invoked_non_interactively() {
         vec![
             "-o",
             "BatchMode=yes",
+            "--",
             "replica-host",
-            "env TAPES_OFFLINE=1 tapes 'list' '--global' '--sort' 'newest' --json"
+            "env TAPES_OFFLINE=1 tapes 'list' --json '--global' '--sort=newest'"
         ]
     );
 
@@ -12677,8 +12679,8 @@ fn a_remote_query_carries_the_callers_arguments_intact() {
     assert_eq!(
         replica.queried(),
         vec![
-            "env TAPES_OFFLINE=1 tapes 'show' '--title' 'Title with '\\''quotes'\\'', $HOME, `ticks`, and \"double\"' \
-             '--read-bytes' '1048576' '--only' 'operator,assistant' --json"
+            "env TAPES_OFFLINE=1 tapes 'show' --json '--title=Title with '\\''quotes'\\'', $HOME, `ticks`, and \"double\"' \
+             '--read-bytes=1048576' '--only=operator,assistant'"
                 .to_owned()
         ]
     );
@@ -12766,7 +12768,7 @@ fn export_remote_runs_the_replica_export_and_tags_every_path() {
     assert_eq!(
         replica.queried(),
         vec![format!(
-            "env TAPES_OFFLINE=1 tapes 'export' '{CODEX_ONE_ID}' '--bundle' '{}'",
+            "env TAPES_OFFLINE=1 tapes 'export' '--bundle={}' '{CODEX_ONE_ID}'",
             bundles.display()
         )]
     );
@@ -13334,7 +13336,7 @@ fn show_turn_chars_travels_to_the_replica_and_retains_cap_evidence() {
     );
     assert_eq!(value["turns"][0]["text_truncated"], true);
     assert!(value["turns"][0]["text_chars"].as_u64().unwrap() > 2);
-    assert!(replica.queried()[0].contains("'--turn-chars' '2'"));
+    assert!(replica.queried()[0].contains("'--turn-chars=2'"));
 }
 
 #[test]
@@ -13684,7 +13686,7 @@ fn remote_list_preserves_search_turn_depth() {
             .queried()
             .last()
             .unwrap()
-            .contains(&format!("'--search-turns' '{depth}'")));
+            .contains(&format!("'--search-turns={depth}'")));
     }
 }
 

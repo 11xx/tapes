@@ -12,6 +12,7 @@ use serde::Deserialize;
 
 const MAX_STATUS_BYTES: usize = 64 * 1024;
 const STATUS_TIMEOUT: Duration = Duration::from_millis(250);
+const CLOSED_PIPE_POLL: Duration = Duration::from_millis(5);
 
 #[derive(Debug, Deserialize)]
 struct Snapshot {
@@ -166,13 +167,11 @@ fn read_status(child: &mut Child, stdout: &mut ChildStdout) -> Option<(Vec<u8>, 
                 }
             }
         } else {
-            // stdout was closed before the helper exited. Keep its wall time
-            // bounded instead of falling into an unbounded wait.
-            let polled = unsafe { libc::poll(std::ptr::null_mut(), 0, timeout) };
-            if polled == -1 && io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
-                terminate_child(child);
-                return None;
-            }
+            // stdout was closed before the helper exited. Poll in short slices
+            // so a prompt exit finishes without sleeping out the remaining
+            // deadline, while keeping wall time bounded.
+            let remaining = Duration::from_millis(u64::try_from(timeout).unwrap_or(1));
+            std::thread::sleep(CLOSED_PIPE_POLL.min(remaining));
         }
     }
 }
@@ -204,6 +203,11 @@ fn terminate_child(child: &mut Child) {
 }
 
 pub fn annotate(sessions: &mut [Session]) {
+    if !sessions.iter().any(|session| {
+        session.source.kind == agent_tapes_core::model::SourceKind::InstalledRecording
+    }) {
+        return;
+    }
     let live = snapshot();
     for session in sessions {
         if session.source.kind == agent_tapes_core::model::SourceKind::InstalledRecording {
@@ -215,6 +219,11 @@ pub fn annotate(sessions: &mut [Session]) {
 /// The same join onto the sessions an endings report names, from one snapshot
 /// however many endings it holds.
 pub fn annotate_endings(endings: &mut [Ending]) {
+    if !endings.iter().any(|ending| {
+        ending.session.source.kind == agent_tapes_core::model::SourceKind::InstalledRecording
+    }) {
+        return;
+    }
     let live = snapshot();
     for ending in endings {
         if ending.session.source.kind == agent_tapes_core::model::SourceKind::InstalledRecording {
@@ -232,6 +241,14 @@ pub fn annotate_brief(brief: &mut Brief) {
 
 /// The same join onto every installed source of a workset.
 pub fn annotate_workset(workset: &mut agent_tapes_core::workset::Workset) {
+    let has_installed = workset.sources.iter().any(|source| {
+        source.source.as_ref().is_some_and(|descriptor| {
+            descriptor.kind == agent_tapes_core::model::SourceKind::InstalledRecording
+        })
+    });
+    if !has_installed {
+        return;
+    }
     let live = snapshot();
     for source in &mut workset.sources {
         let installed = source.source.as_ref().is_some_and(|descriptor| {
@@ -240,5 +257,47 @@ pub fn annotate_workset(workset: &mut agent_tapes_core::workset::Workset) {
         if installed {
             source.live = live.get(&source.session_id).cloned();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_status_finishes_promptly_after_early_stdout_eof() {
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", "printf '%s' '{\"threads\":[]}'; exec >&-; sleep 0.02"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setpgid(0, 0) == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = command.spawn().unwrap();
+        let mut stdout = child.stdout.take().unwrap();
+        let started = Instant::now();
+        let result = read_status(&mut child, &mut stdout);
+        let elapsed = started.elapsed();
+
+        let (bytes, status) = result.expect("child closing stdout before exit must still complete");
+        assert!(status.success(), "{status}");
+        assert_eq!(bytes, br#"{"threads":[]}"#);
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "early EOF stalled for {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn annotate_skips_empty_collections() {
+        annotate(&mut []);
+        annotate_endings(&mut []);
     }
 }
